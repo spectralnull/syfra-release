@@ -1,0 +1,40 @@
+name: Syfra no macOS
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: syfra-mac
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verificar pacote e controles sem credenciais
+        run: |
+          python3.11 -B tools/install.py --verify
+          python3.11 -B tests/contracts.py
+          python3.11 -B tests/smoke.py
+      - name: Compilar o aplicativo e verificar o motor nativo
+        run: |
+          python3.11 -I -B tools/install.py --no-open
+          codesign --verify --strict "$HOME/Applications/Syfra.app"
+          rev=$(/usr/libexec/PlistBuddy -c "Print :SyfraRelease" "$HOME/Applications/Syfra.app/Contents/Info.plist")
+          python="$HOME/Library/Application Support/Syfra/releases/$rev/venv/bin/python3"
+          "$python" -B tests/pool.py
+          "$python" -B tests/smoke.py
+          "$python" -B tests/native.py
