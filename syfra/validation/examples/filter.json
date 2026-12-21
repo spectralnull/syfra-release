@@ -1,0 +1,90 @@
+{
+  "schema": 1,
+  "kind": "synthetic",
+  "base": {
+    "filter-study": {
+      "version": "all",
+      "compiled": {
+        "fittedThrough": 9,
+        "thresholds": [
+          0,
+          0.1
+        ]
+      },
+      "model": "synthetic-counter.v1",
+      "data": [
+        {"id": "event-1", "at": 10, "known": 9, "settled": 15, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-2", "at": 20, "known": 19, "settled": 25, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-3", "at": 30, "known": 29, "settled": 35, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-4", "at": 40, "known": 39, "settled": 45, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-5", "at": 50, "known": 49, "settled": 55, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-6", "at": 60, "known": 59, "settled": 65, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-7", "at": 70, "known": 69, "settled": 75, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-8", "at": 80, "known": 79, "settled": 85, "eligible": false, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-9", "at": 90, "known": 89, "settled": 95, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-10", "at": 100, "known": 99, "settled": 105, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-11", "at": 110, "known": 109, "settled": 115, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-12", "at": 120, "known": 119, "settled": 125, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-13", "at": 130, "known": 129, "settled": 135, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-14", "at": 140, "known": 139, "settled": 145, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-15", "at": 150, "known": 149, "settled": 155, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-16", "at": 160, "known": 159, "settled": 165, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2}
+      ],
+      "policy": "one-unit",
+      "destination": "simulated"
+    }
+  },
+  "candidate": {
+    "filter-study": {
+      "version": "screen",
+      "compiled": {
+        "fittedThrough": 9,
+        "thresholds": [
+          0.5,
+          0.9
+        ]
+      },
+      "model": "synthetic-counter.v1",
+      "data": [
+        {"id": "event-1", "at": 10, "known": 9, "settled": 15, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-2", "at": 20, "known": 19, "settled": 25, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-3", "at": 30, "known": 29, "settled": 35, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-4", "at": 40, "known": 39, "settled": 45, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-5", "at": 50, "known": 49, "settled": 55, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-6", "at": 60, "known": 59, "settled": 65, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-7", "at": 70, "known": 69, "settled": 75, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-8", "at": 80, "known": 79, "settled": 85, "eligible": false, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-9", "at": 90, "known": 89, "settled": 95, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-10", "at": 100, "known": 99, "settled": 105, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-11", "at": 110, "known": 109, "settled": 115, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-12", "at": 120, "known": 119, "settled": 125, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-13", "at": 130, "known": 129, "settled": 135, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-14", "at": 140, "known": 139, "settled": 145, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2},
+        {"id": "event-15", "at": 150, "known": 149, "settled": 155, "eligible": true, "score": 0.7, "gross": 4, "cost": 0.2},
+        {"id": "event-16", "at": 160, "known": 159, "settled": 165, "eligible": true, "score": 0.3, "gross": -2, "cost": 0.2}
+      ],
+      "policy": "one-unit",
+      "destination": "simulated"
+    }
+  },
+  "protocol": {
+    "hypothesis": "score-filter",
+    "reference": "all",
+    "metric": "mean-paired-net",
+    "unit": "points",
+    "costs": "per-opportunity",
+    "budget": 2,
+    "fitEnd": 10,
+    "cut": 50,
+    "end": 170,
+    "seed": 45,
+    "stop": 12,
+    "block": 2,
+    "minimumBlocks": 5,
+    "attempts": 1,
+    "minimumEffect": 0.1,
+    "maxLoss": 4,
+    "explored": false,
+    "missing": "inconclusive"
+  }
+}

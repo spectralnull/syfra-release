@@ -1,0 +1,1 @@
+"""QuantInsight Lite · indicators."""

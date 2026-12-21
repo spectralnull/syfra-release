@@ -1,0 +1,80 @@
+diff --git a/docs/structure_flow/algomaker_bybit_factory.md b/docs/structure_flow/algomaker_bybit_factory.md
+index 69ecd8d..2e8bf97 100644
+--- a/docs/structure_flow/algomaker_bybit_factory.md
++++ b/docs/structure_flow/algomaker_bybit_factory.md
+@@ -2,6 +2,8 @@
+
+ O preset gera um trabalho por contrato cripto perpétuo linear, negociável e liquidado em USDT. A identificação usa o símbolo nativo e o catálogo V5 paginado. Cada backtest independente de estratégia × contrato parte de **1.000 USDT**. Uma simulação de carteira compartilhando 1.000 USDT entre posições simultâneas exigiria uma regra de alocação própria. [Descoberta, classificação e catálogo gravado](bybit_factory_universe.md) · [Bybit Instruments Info](https://bybit-exchange.github.io/docs/v5/market/instrument)
+
++O validador `screen_oos` também recebe `initial_capital` em USDT, `min_profit_factor` exclusivo e `max_drawdown_pct` inclusivo para campanhas com perfil próprio. Ele verifica a equity inicial declarada e usa frações exatas para os dois limites. Os valores padrão deste preset são 1.000 USDT, 1,30 e 20%.
++
+ ### Preset por pivôs e critérios do Factory
+
+ | Campo | Contrato com o Factory |
+diff --git a/src/quantinsight/structure_flow/bybit_factory.py b/src/quantinsight/structure_flow/bybit_factory.py
+index 248979e..8d40c68 100644
+--- a/src/quantinsight/structure_flow/bybit_factory.py
++++ b/src/quantinsight/structure_flow/bybit_factory.py
+@@ -255,8 +255,9 @@ def bind_entries(strategy, *, liquidity_source="pivot", require_mss=True, decisi
+     return strategy.model_copy(update=changes)
+
+
+-def screen_oos(net_closed_pnls, mark_to_market_equity, *, complete):
+-    """Screen a complete independent OOS ledger starting at 1000 USDT with exact comparisons.
++def screen_oos(net_closed_pnls, mark_to_market_equity, *, complete, initial_capital=CAPITAL,
++               min_profit_factor="1.3", max_drawdown_pct=20):
++    """Screen an independent OOS ledger with exact PF (exclusive) and drawdown (inclusive) thresholds.
+
+     PnLs must include fills, fees and allocated funding. Equity includes unrealized PnL and all costs.
+     Display ratios are secondary to the exact cross-products used to decide the gates.
+@@ -276,11 +277,14 @@ def screen_oos(net_closed_pnls, mark_to_market_equity, *, complete):
+         return str(Decimal(number.numerator) / Decimal(number.denominator))
+
+     report = {"outcome": "UNAVAILABLE", "reasons": [], "profit_factor": None, "max_drawdown_pct": None}
++    capital, threshold, ceiling = amounts((initial_capital, min_profit_factor, max_drawdown_pct))
++    if capital <= 0 or threshold <= 0 or not 0 <= ceiling <= 100:
++        raise ValueError("Invalid initial capital, profit factor threshold or drawdown ceiling")
+     if not complete:
+         report["reasons"].append("incomplete_oos_ledger")
+         return report
+     pnl, equity = amounts(net_closed_pnls), amounts(mark_to_market_equity)
+-    if len(equity) < 2 or equity[0] != CAPITAL:
++    if len(equity) < 2 or equity[0] != capital:
+         report["reasons"].append("missing_equity_path_or_wrong_initial_capital")
+     else:
+         peak, dd = equity[0], Fraction(0)
+@@ -295,9 +299,9 @@ def screen_oos(net_closed_pnls, mark_to_market_equity, *, complete):
+         report["profit_factor"] = display(gains / losses)
+     if report["reasons"]:
+         return report
+-    if 10 * gains <= 13 * losses:
+-        report["reasons"].append("profit_factor_not_above_1.3")
+-    if 5 * dd > 1:
+-        report["reasons"].append("max_drawdown_exceeds_20_pct")
++    if gains <= threshold * losses:
++        report["reasons"].append(f"profit_factor_not_above_{display(threshold)}")
++    if 100 * dd > ceiling:
++        report["reasons"].append(f"max_drawdown_exceeds_{display(ceiling)}_pct")
+     report["outcome"] = "FAIL" if report["reasons"] else "PASS"
+     return report
+diff --git a/tests/test_bybit_structure_factory.py b/tests/test_bybit_structure_factory.py
+index 22a9531..f4235e9 100644
+--- a/tests/test_bybit_structure_factory.py
++++ b/tests/test_bybit_structure_factory.py
+@@ -67,6 +67,16 @@ def test_net_oos(pnls, equity, expected):
+     assert screen_oos(pnls, equity, complete=True)["outcome"] == expected
+
+
++def test_variable_oos_capital_and_thresholds_are_exact():
++    profile = dict(complete=True, initial_capital=2500, min_profit_factor="1.5", max_drawdown_pct=10)
++    assert screen_oos(["15", "-10"], [2500, 2250], **profile)["outcome"] == "FAIL"
++    assert screen_oos(["15.00000000000000000000000001", "-10"], [2500, 2250], **profile)["outcome"] == "PASS"
++    assert screen_oos([16, -10], [2500, "2249.999999999999999999999999999"], **profile)["outcome"] == "FAIL"
++    assert screen_oos([16, -10], [1000, 1001], **profile)["outcome"] == "UNAVAILABLE"
++    with pytest.raises(ValueError):
++        screen_oos([16, -10], [2500, 2500], complete=True, initial_capital=0)
++
++
+ def test_costs_and_missing_evidence():
+     assert screen_oos([], [], complete=False)["outcome"] == "UNAVAILABLE"
+     with pytest.raises(ValueError):

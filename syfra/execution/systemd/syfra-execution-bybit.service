@@ -1,0 +1,13 @@
+[Unit]
+Description=syfra dedicated Bybit execution worker
+After=network-online.target
+
+[Service]
+ExecStart=%h/Projects/SPECTRALNULL/syfra/execution/run-worker.sh bybit
+EnvironmentFile=-%h/.config/syfra/execution.env
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

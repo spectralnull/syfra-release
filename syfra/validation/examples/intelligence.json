@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "kind": "snapshot",
+  "base": {"selection-lab": {
+    "version": "matched.v1", "compiled": {"selector": "uniform"}, "destination": "archived-paper",
+    "data": {"panel": "8b73841dec96e12334bae87f9e5604e7626be6cc631a6bf742042903ce2cef45", "training": "93ba9b18dc13f61fed4be3f118cc2796b6e16d2626346773fc3e63853d9edeef"}
+  }},
+  "candidate": {"selection-lab": {
+    "version": "policies.v1", "compiled": {"selector": "predeclared"}, "destination": "archived-paper",
+    "data": {"panel": "8b73841dec96e12334bae87f9e5604e7626be6cc631a6bf742042903ce2cef45", "training": "93ba9b18dc13f61fed4be3f118cc2796b6e16d2626346773fc3e63853d9edeef"}
+  }},
+  "protocol": {
+    "hypothesis": "formation-vs-matched-uniform", "reference": "matched.v1",
+    "phase": "exploration", "explored": true, "priorSearchCount": null,
+    "source": "v6a-paper.v1", "windows": [1, 2, 3], "unit": "strategy-period", "currency": "USDT",
+    "metric": "probability-positive-net", "secondary": "mean-net",
+    "costs": "worker-fills-fees-funding-open-mark", "strata": ["window", "exit", "budget", "exposure", "terms"],
+    "slots": "frozen-approvals", "missing": "freeze-factory-for-undefined", "stop": "all-frozen-rows",
+    "directions": {
+      "pf": 1, "expectancy": 1, "drawdown": -1, "sharpe": 1, "sortino": 1, "calmar": 1,
+      "recovery": 1, "frequency": 1, "stability": 1, "concentration": -1, "costs": -1, "sensitivity": -1
+    },
+    "quantiles": 5, "redundantAbsRho": 0.85, "deterioration": "positive-to-nonpositive-hit-rho",
+    "combination": "top-expectancy-percent-then-lowest-drawdown", "grid": [50, 40, 60],
+    "tune": "prior-pooled-hit-rate-first-on-ties", "seed": 7331, "draws": 1000,
+    "comparisons": 34, "familyAlpha": 0.05, "minimumHitLift": 0, "minimumNetLift": 0,
+    "requireAllWindows": true, "confirmation": "reserved"
+  }
+}

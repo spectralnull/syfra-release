@@ -1,0 +1,497 @@
+diff --git a/monitor/paper.py b/monitor/paper.py
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -21,11 +21,13 @@
+ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_record
+ from strategy_rules import RULE_ID, RULE_CONFIG, SOURCE, required_source, rule_hash
+
+-from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits
++from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits, mss_paper_execution
+ from research_profile import DEFAULT_PROFILE, MSS_PRESET, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
+
+ D = Decimal
+ CAPITAL = D("1000")
++MSS_PAPER_EXECUTION = {"entryMode": "market", "exitMode": "market", "leverage": 1,
++                       "positionSizing": "margin_per_slot"}
+
+
+ def iso(ms):
+@@ -491,6 +493,10 @@
+             errors.append(str(e)[:250])
+     canonical = research["preset"] == SMA_PRESET
+     mss = research["preset"] == MSS_PRESET
++
++    def paper_enabled(policy):
++        return mss_paper_execution(policy, wallet_id) if mss else policy.get("paperEntries", True)
++
+     def selected(policy):
+         return ((not canonical or (policy.get("paperEntries",True) and policy.get("paperWalletId") == wallet_id
+                                    and bool(wallet_id))) and (policy["lastCommand"] or {}).get("action") != "reset"
+@@ -505,7 +511,7 @@
+         approved = []
+     def entry_allowed(entry, *, already_admitted=False):
+         current = gate.policy() if gate else policy
+-        return (selected(current) and entry["spec"]["campaign_id"] == campaign_id and
++        return (paper_enabled(current) and selected(current) and entry["spec"]["campaign_id"] == campaign_id and
+                 allows_entries(current, entry["signal"]["bar_end"], campaign_end, research,
+                                already_admitted=already_admitted))
+
+@@ -535,7 +541,7 @@
+         ready = True
+     members, definitions = publication_groups(db, approved if ready else (), campaign_id, end, errors,
+                                               admit=publish_allowed(policy))
+-    signals, failed_entries = {}, set()
++    signals, failed_entries, mss_attempted = {}, set(), set()
+     for spec in approved if ready else ():
+         if (st["positions"] or st.get("pending_entries")) and time.monotonic() - last_managed >= 10:
+             st = manage_positions(db, st, errors,feed=feed)
+@@ -547,7 +553,9 @@
+             st["enrolled"][key] = end
+             with db:
+                 save(db, st)
+-        paper_due = (not mss and end > st["enrolled"][key] and st["seen"].get(key, 0) < end and
++        seen_key = f"{campaign_id}/mss/{spec['symbol']}" if mss else key
++        paper_due = (paper_enabled(policy) and end > st["enrolled"][key] and
++                     st["seen"].get(seen_key, 0) < end and seen_key not in mss_attempted and
+                      allows_entries(policy, end, campaign_end, research))
+         publication = definitions.get(spec["strategy_id"])
+         if not paper_due and publication is None:
+@@ -561,12 +569,14 @@
+                 try:
+                     signals[group] = shared_signal(db, feed, {**spec, "strategy_def": definition},
+                                                    end, entry_key, members.get(group, ()), gate, publish_allowed,
+-                                                   paper_entries=policy.get("paperEntries", True))
++                                                   paper_entries=paper_enabled(policy))
+                 except Exception:
+                     failed_entries.add(group)
+                     raise
+             if not paper_due:
+                 continue
++            if mss:
++                mss_attempted.add(seen_key)
+             sig = signals[group]
+             decision_at = max(r["available_at"] for r in sig["receipts"].values())
+             reason = None
+@@ -603,12 +613,14 @@
+                         reason = "entry_window_expired"
+                     else:
+                         current = gate.policy() if gate else policy
+-                        effective = spec if canonical else paper_orders.with_execution_methods(spec, current.get("monitorExecution"))
++                        effective = {**spec, "paper_execution": MSS_PAPER_EXECUTION} if mss else spec
++                        if not canonical:
++                            effective = paper_orders.with_execution_methods(effective, current.get("monitorExecution"))
+                         enter(db,st,effective,sig,tick,observation)
+                 if reason:
+                     observation["paper_entry_reason"] = reason
+                 db.execute("INSERT INTO observations(value) VALUES (?)", (json.dumps(observation),))
+-                st["seen"][key] = sig["bar_end"]
++                st["seen"][seen_key] = sig["bar_end"]
+                 save(db, st)
+         except CapturePending:
+             # Share only final receipts. A subsequent poll can still observe this close.
+@@ -623,13 +635,14 @@
+             errors.append(f"Aquecimento dos pivôs: {str(error)[:180]}")
+     policy = gate.policy() if gate else policy
+     admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" or policy.get("monitorPaused") else
+-                 "signals_only" if mss or not policy.get("paperEntries", True) else
++                 "signals_only" if not paper_enabled(policy) else
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     portfolio = portfolio_view(db, st, errors)
+     status = ("degraded" if errors or portfolio["equity_usdt"] is None else
+               "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
+-    return {**portfolio, "rule_version":research["preset"] if canonical or mss else RULE_ID, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {**portfolio, "rule_version":research["preset"] if canonical or mss else RULE_ID, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "market_structure_shift_paper_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++            "mssPaperExecution":mss and mss_paper_execution(policy, wallet_id),
+             "admission_after_ms":max(policy["resumeAfterMs"], policy.get("monitorResumeAfterMs", 0)), "status":status,
+             "sweep_minutes": minutes, "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
+             "approved_count":len(approved)}
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -101,7 +101,9 @@
+         "INSERT OR IGNORE INTO live_signals.decisions VALUES (?,?,?,?,?,?)",
+         (*key, json.dumps(signal, allow_nan=False), json.dumps(variants, allow_nan=False)),
+     )
+-    if (stored.rowcount and spec.get("preset") != SMA_PRESET and "paper_execution" not in spec
++    preset = spec.get("preset")
++    if (stored.rowcount and preset != SMA_PRESET and "paper_execution" not in spec
++            and not (preset == MSS_PRESET and signal.get("paperEntries") is True)
+             and spec.get("sweep_minutes", 15) == 15):
+         side = signal.get("side")
+         receipt = signal["receipts"].get(side, {})
+@@ -144,7 +146,7 @@
+                 "listing_version": signal.get("listing_version"),
+                 "zone_source": spec["zone_source"],
+             }
+-            mss = spec.get("preset") == MSS_PRESET
++            mss = preset == MSS_PRESET
+             if not mss or db.execute("INSERT OR IGNORE INTO live_signals.mss_emissions VALUES (?,?,?)", key[:3]).rowcount:
+                 db.execute("INSERT INTO live_signals.live_signal_events(payload) VALUES (?)",
+                            (json.dumps(event, allow_nan=False),))
+diff --git a/monitor/test_mss_monitor.py b/monitor/test_mss_monitor.py
+--- a/monitor/test_mss_monitor.py
++++ b/monitor/test_mss_monitor.py
+@@ -1,4 +1,4 @@
+-from contextlib import closing
++from contextlib import closing, nullcontext
+ from decimal import Decimal as D
+ import gzip
+ import hashlib
+@@ -8,12 +8,13 @@
+ from tempfile import TemporaryDirectory
+ from types import SimpleNamespace
+ from unittest import TestCase
++from unittest.mock import patch
+
+ import mss_signal as mss
+ import paper
+ import signal_outbox
+ from mss_market import MssHistory
+-from research_profile import MSS_PRESET
++from research_profile import DEFAULT_PROFILE, MSS_DEFAULTS, MSS_PRESET, campaign_id, normalize_profile
+ from test_mss_signal import FIRST, rows
+
+
+@@ -87,3 +88,133 @@
+                 self.assertEqual(payloads[-1]["entry_window_seconds"], 120)
+                 self.assertIsNone(payloads[-1]["zone_source"])
+                 self.assertNotIn("exit_mode", payloads[-1])
++
++
++class MssPaperMonitorTest(TestCase):
++    wallet = "paper-mss"
++    symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "LINKUSDT", "DOTUSDT", "UNIUSDT")
++
++    def setUp(self):
++        temp = TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name)
++        self.db_path = self.root / "paper.sqlite3"
++        research = {**DEFAULT_PROFILE, **MSS_DEFAULTS}
++        research.pop("fixedQuoteUsdt")
++        self.profile = normalize_profile(research)
++        catalog = "a" * 64
++        self.campaign = campaign_id(catalog, self.profile)
++        self.policy = dict(paper.DEFAULT, intent="start", paperEntries=True, paperWalletId=self.wallet,
++                           researchProfile=self.profile, mssPaperExecution=True)
++        self.gate = SimpleNamespace(policy=lambda: dict(self.policy), lock=nullcontext)
++        self.closed = FIRST + mss.STEP_MS
++        self.now = self.closed + 20
++        self.feed = SimpleNamespace(mss_history=SimpleNamespace(ensure=lambda *_: None), signals=self.signal)
++        self.signals = []
++        self.quotes = []
++        clock = patch.object(paper, "milliseconds", side_effect=lambda: self.now)
++        quote = patch.object(paper, "quote", side_effect=self.quote)
++        for override in (clock, quote):
++            override.start()
++            self.addCleanup(override.stop)
++
++    def snapshot(self, symbols):
++        anchor = FIRST - 384 * mss.STEP_MS
++        approved = []
++        for symbol in symbols:
++            for hold in mss.HOLDS:
++                strategy = mss.native_strategy(symbol, hold)
++                approved.append(dict(
++                    symbol=symbol, campaign_id=self.campaign, preset=MSS_PRESET, rule_version=MSS_PRESET,
++                    source=mss.SOURCE, strategy_id=strategy.name, strategy_def=strategy.model_dump(mode="json"),
++                    zone_source=None, hold_bars=hold, timeframe="15m", sweep_minutes=15,
++                    tick_size=".001", quantity_step=".001", minimum_quantity=".001", minimum_notional_usdt="1",
++                    fee_bps=5.5, slippage_bps=2, strategy_parameters=self.profile["strategyParameters"],
++                    backtest_sizing="available_equity", rule_hash=mss.rule_hash(), history_sha256="fixture",
++                    history_start_ms=anchor, history_end_ms=FIRST, net_gains_usdt=str(hold), net_losses_usdt="1",
++                    max_drawdown_fraction=[0, 1], ledger_complete=True, outcome="PASS", trades=2))
++        profile = dict(rule_version=MSS_PRESET, catalog_id="a" * 64, research_profile=self.profile,
++                       history_start_ms=anchor, history_end_ms=FIRST)
++        (self.root / "factory.json").write_text(json.dumps(dict(campaign_id=self.campaign,
++                                                                profile=profile, approved=approved)))
++
++    def signal(self, spec):
++        symbol = spec["symbol"]
++        self.signals.append((symbol, self.closed))
++        short = symbol == "ETHUSDT"
++        side = "short" if short else "long"
++        receipts = {leg: dict(id=f"{symbol}-{leg}-{self.closed}", outcome="PASS" if leg == side else "FAIL",
++                              available_at=self.closed + 10, valid_until=self.closed + 120_001)
++                    for leg in ("long", "short")}
++        return dict(side=side, bar_end=self.closed, bybit_reference_price="100", receipts=receipts)
++
++    def quote(self, symbol):
++        self.quotes.append(symbol)
++        return dict(event=self.now, at=self.now, last="100", mark="100", bid="99.8", ask="100.2",
++                    next_funding=FIRST + 999 * mss.STEP_MS)
++
++    def cycle(self, db, wallet=None):
++        result = paper.cycle(db, self.feed, self.root, self.gate, wallet_id=wallet or self.wallet)
++        self.assertEqual(result["errors"], [])
++        return result
++
++    def next_close(self, bars=1):
++        self.closed += bars * mss.STEP_MS
++        self.now = self.closed + 20
++
++    def test_simulates_at_most_five_slots_and_one_hold_per_symbol_across_restart(self):
++        self.snapshot(self.symbols)
++        with closing(sqlite3.connect(self.db_path)) as db:
++            self.assertEqual(self.cycle(db)["fills"], [])
++            self.next_close()
++            result = self.cycle(db)
++            self.assertEqual(result["admission_state"], "accepting")
++            self.assertTrue(result["mssPaperExecution"])
++            self.assertEqual(len(result["positions"]), 5)
++            self.assertEqual(len(result["fills"]), 5)
++            self.assertEqual(len(result["orders"]), 5)
++            self.assertEqual({row["status"] for row in result["orders"]}, {"filled"})
++            self.assertEqual(set(self.quotes), {row["symbol"] for row in result["positions"]})
++            self.assertEqual(len(self.quotes), 5)
++            self.assertEqual(len(self.signals), 6)
++            for position in result["positions"]:
++                self.assertEqual(position["strategy_id"], mss.native_strategy(position["symbol"], 16).name)
++                self.assertEqual(position["exit_ms"], self.closed + 16 * mss.STEP_MS)
++                self.assertLessEqual(D(position["margin_usdt"]) + D(position["entry_fee"]), 200)
++                self.assertEqual(position["leverage"], "1")
++            self.assertEqual(db.execute("SELECT COUNT(*) FROM live_signals.live_signal_events").fetchone()[0], 0)
++            self.assertEqual(db.execute("SELECT COUNT(*) FROM live_signals.decisions").fetchone()[0], 6)
++        with closing(sqlite3.connect(self.db_path)) as db:
++            self.assertEqual(len(self.cycle(db)["fills"]), 5)
++            self.assertEqual(len(self.signals), 6)
++            self.policy["monitorPaused"] = True
++            self.next_close(16)
++            result = self.cycle(db)
++            self.assertEqual(result["admission_state"], "blocked")
++            self.assertEqual(result["positions"], [])
++            self.assertEqual(sum(row.get("reason") == "time_exit" for row in result["fills"]), 5)
++
++    def test_only_explicit_matching_paper_wallet_can_fill_and_expired_pulse_does_not_enter(self):
++        self.snapshot(self.symbols[:1])
++        for mode in ("live", "legacy", "other_wallet", "expired"):
++            with self.subTest(mode=mode), closing(sqlite3.connect(":memory:")) as db:
++                self.policy.update(paperEntries=mode != "live", mssPaperExecution=mode != "legacy")
++                wallet = self.wallet
++                if mode == "live":
++                    self.policy.pop("paperWalletId", None)
++                else:
++                    self.policy["paperWalletId"] = self.wallet
++                if mode == "other_wallet":
++                    wallet = "other"
++                self.cycle(db, wallet)
++                self.next_close()
++                if mode == "expired":
++                    self.now = self.closed + 120_001
++                result = self.cycle(db, wallet)
++                self.assertEqual(result["fills"], [])
++                self.assertEqual(result["mssPaperExecution"], mode == "expired")
++                self.assertEqual(result["admission_state"], "accepting" if mode == "expired" else "signals_only")
++                self.assertEqual(self.quotes, [])
++                actual_live = db.execute("""SELECT COUNT(*) FROM live_signals.live_signal_events
++                    WHERE json_extract(payload, '$.bar_end_ms')=?""", (self.closed,)).fetchone()[0]
++                self.assertEqual(actual_live, int(mode in ("live", "legacy")))
+diff --git a/ops/control.py b/ops/control.py
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -14,7 +14,7 @@
+ from uuid import UUID, uuid4
+
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, read_json, valid_monitor_execution
++from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, mss_paper_execution, read_json, valid_monitor_execution
+ from monitor.wallets import NAME as WALLET_NAME, selection as wallet_selection, selection_lock as wallet_selection_lock
+ from ops.cpu_list import physical_cpus, select_cpus
+ from research_profile import MSS_PRESET, SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+@@ -245,6 +245,7 @@
+                 monitorControlSupported=monitor_control_supported(root, policy, campaign_id, paper, supervisor),
+                 lastResetRevision=policy.get("lastResetRevision", 0),
+                 researchProfile=policy.get("researchProfile"), paperEntries=policy.get("paperEntries", True),
++                mssPaperExecution=mss_paper_execution(policy, policy.get("paperWalletId")),
+                 **({"paperWalletId":wallet} if wallet else {}),
+                 lastCommand=policy["lastCommand"], periodEnd=None if reset else target or period_of(factory) or None,
+                 factory=f, executor=p, admission=admission, error=unavailable or errors.get("supervisor"))
+@@ -391,6 +392,10 @@
+                 return 409, "Monitor already paused."
+             if obj["action"] != "pause-monitor" and not old.get("monitorPaused"):
+                 return 409, "Pause the Monitor first."
++            if (obj["action"] == "configure-monitor" and command.get("paperWalletId")
++                    and (old.get("researchProfile") or {}).get("preset") == MSS_PRESET
++                    and paper.get("market_structure_shift_paper_protocol") != 1):
++                return 409, "The running Monitor must load Market Structure Shift Paper execution."
+         if (old["lastCommand"] or {}).get("action") == "reset":
+             if verb == "command" and command["action"] != "reset":
+                 return 409, "Select a new research campaign after resetting the Factory."
+@@ -444,6 +449,9 @@
+                     return 409, f"The running {name} must load the SMA Crossover Paper preset."
+                 if mss and info.get("market_structure_shift_protocol") != 1:
+                     return 409, f"The running {name} must load the Market Structure Shift preset."
++                if (mss and wallet and name == "paper Monitor"
++                        and info.get("market_structure_shift_paper_protocol") != 1):
++                    return 409, "The running Monitor must load Market Structure Shift Paper execution."
+                 if two_hour_sweep and info.get("sweep_timeframe_protocol") != 1:
+                     return 409, f"The running {name} must load support for 2h Paper sweeps."
+                 if (paper or wallet) and info.get("paper_execution_protocol") != 1:
+diff --git a/ops/control_state.py b/ops/control_state.py
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -7,10 +7,16 @@
+ import sqlite3
+ import time
+
+-from research_profile import normalize_profile, same_profile
++from research_profile import MSS_PRESET, normalize_profile, same_profile
+
+ DEFAULT = dict(revision=0, intent=None, periodEnd=None, resumeAfterMs=0, lastCommand=None)
+ MONITOR_ACTIONS = ("pause-monitor", "resume-monitor", "configure-monitor")
++
++
++def mss_paper_execution(policy, wallet_id):
++    return (policy.get("mssPaperExecution") is True and policy.get("paperEntries", True) is True
++            and bool(wallet_id) and policy.get("paperWalletId") == wallet_id
++            and (policy.get("researchProfile") or {}).get("preset") == MSS_PRESET)
+
+
+ def valid_monitor_execution(value):
+@@ -97,6 +103,8 @@
+             at = time.time_ns() // 1_000_000 if now is None else now
+             action = command["action"]
+             intent = "start" if action in ("period", "research") else action
++            start_mss_paper = (action == "research" and command.get("paperEntries", True)
++                               and bool(command.get("paperWalletId")) and command["profile"]["preset"] == MSS_PRESET)
+             if action in MONITOR_ACTIONS:
+                 intent = old["intent"]
+             rev = old["revision"] + 1
+@@ -111,6 +119,9 @@
+                     policy["paperWalletId"] = command["paperWalletId"]
+                 if action == "configure-monitor":
+                     policy["monitorExecution"] = command["monitorExecution"]
++                    if (policy.get("paperEntries", True) and command.get("paperWalletId")
++                            and (policy.get("researchProfile") or {}).get("preset") == MSS_PRESET):
++                        policy["mssPaperExecution"] = True
+                 else:
+                     policy["monitorPaused"] = action == "pause-monitor"
+                     if action == "resume-monitor":
+@@ -118,7 +129,7 @@
+             else:
+                 policy.pop("factoryRevision", None)
+             if action in ("research", "period", "reset"):
+-                for key in ("monitorExecution", "monitorPaused", "monitorResumeAfterMs"):
++                for key in ("monitorExecution", "monitorPaused", "monitorResumeAfterMs", "mssPaperExecution"):
+                     policy.pop(key, None)
+             if action == "reset":
+                 policy.update(intent="pause", periodEnd=None, paperEntries=False,
+@@ -127,7 +138,8 @@
+                 policy.pop("paperWalletId", None)
+             if intent == "start" and (old["intent"] != "start" or action == "period" or
+                                       (action == "research" and (not same_research(old) or
+-                                       (not old.get("paperEntries", True) and command.get("paperEntries", True))))):
++                                       (not old.get("paperEntries", True) and command.get("paperEntries", True)) or
++                                       (start_mss_paper and old.get("mssPaperExecution") is not True)))):
+                 policy["resumeAfterMs"] = at
+             if action in ("period", "research"):
+                 policy["periodEnd"] = command["periodEnd"]
+@@ -137,6 +149,8 @@
+                     policy["paperWalletId"] = command["paperWalletId"]
+             if action == "research":
+                 policy["researchProfile"] = command["profile"]
++                if start_mss_paper:
++                    policy["mssPaperExecution"] = True
+             elif action == "period":
+                 policy.pop("researchProfile", None)
+             accepted = project(policy)
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -11,12 +11,79 @@
+
+ from ops.control import dispatch, ensure_unit, projection, reconcile
+ from ops.control_state import ControlGate, allows_entries, atomic_json
+-from research_profile import DEFAULT_PROFILE, campaign_id
++from research_profile import DEFAULT_PROFILE, MSS_DEFAULTS, MSS_PRESET, campaign_id
+
+ CATALOG = "a" * 64
+
+
+ class ResearchControllerTests(unittest.TestCase):
++    def mss_profile(self):
++        profile = {**self.profile, **MSS_DEFAULTS}
++        profile.pop("fixedQuoteUsdt")
++        return profile
++
++    def test_mss_paper_research_acceptance_proves_bound_opt_in(self):
++        wallet = "paper-mss"
++        profile = self.mss_profile()
++        code, capabilities = self.request("capabilities", None)
++        self.assertEqual(code, 200)
++        self.assertEqual(capabilities["registeredStrategies"][MSS_PRESET]["paperExecutionVersion"], 1)
++        command = self.selection(profile=profile, paperWalletId=wallet)
++        with patch("monitor.wallets.selection", return_value=(1, wallet, [wallet])):
++            self.assertEqual(self.request("research", {**command, "paperEntries": False})[0], 400)
++            code, receipt = self.request("research", command)
++        self.assertEqual(code, 202, receipt)
++        self.assertTrue(receipt["mssPaperExecution"])
++        self.assertEqual(receipt["paperWalletId"], wallet)
++        self.assertTrue(ControlGate(self.root).policy()["mssPaperExecution"])
++        self.assertEqual(self.request("receipt", {"requestId": command["requestId"]}), (200, receipt))
++
++    def test_existing_reference_mss_needs_explicit_configuration_to_enable_paper_orders(self):
++        wallet = "paper-mss"
++        profile = self.mss_profile()
++        code, receipt = self.request("research", self.selection(profile=profile))
++        self.assertEqual(code, 202, receipt)
++        self.assertFalse(receipt["mssPaperExecution"])
++        factory = self.status("completed", profile)
++        atomic_json(self.root / "factory.json", factory)
++        monitor = self.root / "monitor"
++        monitor.mkdir()
++        heartbeat = {"wallet_id": wallet}
++        atomic_json(monitor / "status.json", heartbeat)
++
++        def command(action, revision, **settings):
++            return self.request("command", dict(action=action, expectedRevision=revision, requestId=str(uuid4()),
++                                                campaignId=factory["campaign_id"], paperWalletId=wallet, **settings))
++
++        with (patch("ops.control.active_wallet", return_value=wallet),
++              patch("ops.control.monitor_control_supported", return_value=True)):
++            for action, revision in (("pause-monitor", 1), ("resume-monitor", 2), ("pause-monitor", 3)):
++                code, receipt = command(action, revision)
++                self.assertEqual(code, 202, receipt)
++                self.assertFalse(receipt["mssPaperExecution"])
++            methods = {"entry": {"mode": "market"}, "exit": {"mode": "market"}}
++            code, receipt = command("configure-monitor", 4, monitorExecution=methods)
++            self.assertEqual(code, 409)
++            self.assertIn("must load Market Structure Shift Paper", receipt["error"])
++            atomic_json(monitor / "status.json", {**heartbeat, "market_structure_shift_paper_protocol": 1})
++            code, receipt = command("configure-monitor", 4, monitorExecution=methods)
++            self.assertEqual(code, 202, receipt)
++            self.assertTrue(receipt["mssPaperExecution"])
++            self.assertTrue(receipt["monitorPaused"])
++            code, receipt = command("resume-monitor", 5)
++            self.assertEqual(code, 202, receipt)
++            self.assertFalse(receipt["monitorPaused"])
++            self.assertTrue(receipt["mssPaperExecution"])
++            self.assertEqual(receipt["campaignId"], factory["campaign_id"])
++            policy = ControlGate(self.root).policy()
++            cutoff = policy["monitorResumeAfterMs"]
++            self.assertFalse(allows_entries(policy, cutoff, self.today, profile))
++            self.assertTrue(allows_entries(policy, cutoff + 1, self.today, profile))
++        code, receipt = self.request("research", self.selection(6, profile=self.profile))
++        self.assertEqual(code, 202, receipt)
++        self.assertFalse(receipt["mssPaperExecution"])
++        self.assertNotIn("mssPaperExecution", ControlGate(self.root).policy())
++
+     def test_new_run_uses_separate_checkpoints_and_restore_reuses_the_original_run(self):
+         previous = dict(self.profile, runId=str(uuid4()))
+         fresh = dict(self.profile, runId=str(uuid4()))
+diff --git a/research_profile.py b/research_profile.py
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -340,9 +340,10 @@
+             "universe": "Bybit Linear USDT catalog or explicit symbols. Funding from recorded settlements.",
+         }, MSS_PRESET: {
+             "destinations": ["paper", "bingx"], "directions": ["long", "short"], "warmupBars": 384,
++            "paperExecutionVersion": 1,
+             "signal": "QuantInsight QI_MSS Balanced, valid closed 15m bullish_mss and bearish_mss pulses.",
+             "universe": "Bybit Linear USDT catalog or explicit symbols, intersected with BingX for execution.",
+-            "execution": "Paper publishes signals only. Live order execution uses the bound BingX account.",
++            "execution": "Paper can opt into simulated orders on its bound wallet. Live execution uses the bound BingX account.",
+         }},
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": [key for key in defaults if key != "fixedQuoteUsdt"],

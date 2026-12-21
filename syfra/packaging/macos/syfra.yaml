@@ -1,0 +1,30 @@
+arch: x86_64
+vmType: qemu
+images:
+- location: "https://cloud.debian.org/images/cloud/bookworm/20261026-2643/debian-12-genericcloud-amd64-20261026-2643.qcow2"
+  arch: x86_64
+  digest: "sha512:0464b5d4ae3aa4f658468d88da83af7857b71548b30d46dcb6282770955a747fb95a983476db90d25afd0653af607224c7ebd05122ab71faa106fd712aaad652"
+cpus: 4
+memory: "5GiB"
+disk: "48GiB"
+mounts: []
+ssh:
+  forwardAgent: false
+containerd:
+  system: false
+  user: false
+portForwards:
+- guestIP: "127.0.0.1"
+  guestPort: 18473
+  hostIP: "127.0.0.1"
+  hostPort: 18473
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  guestPortRange: [1, 65535]
+  ignore: true
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    printf '%s\n' 'syfra-paper-0219' > /etc/syfra-paper-instance

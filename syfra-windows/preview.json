@@ -1,0 +1,17 @@
+{
+  "name": "syfra-windows",
+  "version": "0.1.0-preview.6",
+  "mode": "observe",
+  "nodeVersion": "26.14.0",
+  "engineVersion": "0.0.219",
+  "enginePython": "cp311",
+  "enginePlatform": "win_amd64",
+  "syfraRevision": "3eaa22f0118f492cc68356f40dd4997021cdee55",
+  "syfraPackageLockSha256": "505e2d3629a5e80d9f55836ba1be9cf8b81853d2637c67a64efe4124608a4634",
+  "terminalPatchSha256": "32d297ea7c5492e55dfc5409fcab3e16929884585582d4dc6787ebb96b0a46ce",
+  "windowsEngineCandidates": [
+    "0.0.219",
+    "0.0.223"
+  ],
+  "windowsNodeExecutableSha256": "14c768f33959dd5678c37be4d8c31784f6821dedd3b7fe49831858d6d1345623"
+}

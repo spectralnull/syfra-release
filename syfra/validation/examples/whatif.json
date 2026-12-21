@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "kind": "snapshot",
+  "base": {"whatif-lab": {
+    "model": "v6a", "destination": "archived-paper", "version": "original",
+    "data": "83d4ec0f57cdad7c501792aa2f3339335026deafee1e9a35cec32e869eca6a55"
+  }},
+  "candidate": {"whatif-lab": {
+    "model": "v6a", "destination": "archived-paper", "version": "whatif@1",
+    "data": "83d4ec0f57cdad7c501792aa2f3339335026deafee1e9a35cec32e869eca6a55",
+    "compiled": {"whatIf": {"tests": [
+      {"removePct": 5, "mode": "informative"},
+      {"removeCount": 3, "mode": "informative"}
+    ]}}
+  }}
+}

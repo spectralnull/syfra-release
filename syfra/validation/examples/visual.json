@@ -1,0 +1,5 @@
+{
+  "schema": 1, "kind": "synthetic",
+  "base": {"orbit": {"compiled": {"mode": "still"}}},
+  "candidate": {"orbit": {"compiled": {"mode": "mining"}}}
+}

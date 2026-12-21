@@ -1,0 +1,120 @@
+diff --git a/monitor/paper.py b/monitor/paper.py
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -96,16 +96,27 @@
+         "fee_usdt": str(fee), "pnl_usdt": str(pnl), **extra}),))
+ 
+ 
+-def enter(db, st, spec, sig, q):
++def enter(db, st, spec, sig, q, observation=None):
++    def decline(reason):
++        if observation is not None:
++            observation["paper_entry_reason"] = reason
++        return False
++
+     side = sig["side"]
+     receipt = sig["receipts"][side]
+-    if q["event"] < receipt["available_at"] or q["at"] >= receipt["valid_until"] or q["next_funding"] <= q["at"]:
+-        return False
++    if q["event"] < receipt["available_at"]:
++        return decline("quote_before_signal")
++    if q["at"] >= receipt["valid_until"]:
++        return decline("entry_window_expired")
++    if q["next_funding"] <= q["at"]:
++        return decline("funding_due")
+     if "entry_window_seconds" in spec and max(q["at"], q["event"]) > sig["bar_end"] + 1000 * spec["entry_window_seconds"]:
+-        return False
++        return decline("entry_window_expired")
+     sym = spec["symbol"]
+-    if sym in st["positions"] or sig["bar_end"] == st["last_exit"].get(sym):
+-        return False
++    if sym in st["positions"]:
++        return decline("position_already_open")
++    if sig["bar_end"] == st["last_exit"].get(sym):
++        return decline("same_bar_reentry")
+     reserved = sum(D(p["quantity"]) * D(p["price"]) for p in st["positions"].values())
+     free = min(D(st["cash"]), marked_equity(st)) - reserved
+     price = fill_price(q["last"], side == "long", spec)
+@@ -114,7 +125,7 @@
+     qty = rounded(target / price, D(str(spec["quantity_step"])), False)
+     gross = qty * price
+     if min(price,qty) <= 0 or qty < D(str(spec["minimum_quantity"])) or gross < D(str(spec["minimum_notional_usdt"])):
+-        return False
++        return decline("insufficient_funds" if target < D(str(spec["fixed_quote_usdt"])) else "quantity_below_minimum")
+     fee = gross * fee_rate
+     zone_source = receipt.get("features", {}).get("zone_source")
+     adjust(st, -fee)
+@@ -365,20 +376,37 @@
+                 continue
+             sig = signals[group]
+             decision_at = max(r["available_at"] for r in sig["receipts"].values())
+-            eligible = (sig["side"] and sig["bar_end"] > max(st["enrolled"][key], st.get("selected_after_ms", 0)) and
+-                        spec["symbol"] not in st["positions"] and not st["funding"] and
+-                        all(milliseconds() - p["mark_at_ms"] < 90_000 for p in st["positions"].values()) and
+-                        milliseconds() - sig["bar_end"] <= spec["entry_window_seconds"] * 1000)
++            reason = None
++            if sig["side"]:
++                if sig["bar_end"] <= max(st["enrolled"][key], st.get("selected_after_ms", 0)):
++                    reason = "enrollment_bar"
++                elif spec["symbol"] in st["positions"]:
++                    reason = "position_already_open"
++                elif st["funding"]:
++                    reason = "funding_pending"
++                elif any(milliseconds() - p["mark_at_ms"] >= 90_000 for p in st["positions"].values()):
++                    reason = "stale_position_mark"
++                elif milliseconds() - sig["bar_end"] > spec["entry_window_seconds"] * 1000:
++                    reason = "entry_window_expired"
++            eligible = bool(sig["side"]) and reason is None
+             # Fetch the quote outside the admission lock. Revalidate intent and receipt after the I/O.
+             tick = quote(spec["symbol"]) if eligible else None
+             with (gate.lock() if gate and eligible else nullcontext()), db:
+-                db.execute("INSERT INTO observations(value) VALUES (?)", (json.dumps({
+-                    "strategy_id": spec["strategy_id"], "campaign_id": campaign_id, "symbol": spec["symbol"],
+-                    "time": iso(decision_at), **sig}),))
+-                if (tick and allows_entries(gate.policy() if gate else policy, sig["bar_end"], campaign_end, research)
+-                        and milliseconds() < min(sig["receipts"][sig["side"]]["valid_until"],
+-                                                 sig["bar_end"] + spec["entry_window_seconds"] * 1000 + 1)):
+-                    enter(db,st,spec,sig,tick)
++                observation = {"strategy_id": spec["strategy_id"], "campaign_id": campaign_id,
++                               "symbol": spec["symbol"], "time": iso(decision_at), **sig}
++                if eligible:
++                    if not tick:
++                        reason = "quote_unavailable"
++                    elif not allows_entries(gate.policy() if gate else policy, sig["bar_end"], campaign_end, research):
++                        reason = "admission_blocked"
++                    elif milliseconds() >= min(sig["receipts"][sig["side"]]["valid_until"],
++                                               sig["bar_end"] + spec["entry_window_seconds"] * 1000 + 1):
++                        reason = "entry_window_expired"
++                    else:
++                        enter(db,st,spec,sig,tick,observation)
++                if reason:
++                    observation["paper_entry_reason"] = reason
++                db.execute("INSERT INTO observations(value) VALUES (?)", (json.dumps(observation),))
+                 st["seen"][key] = sig["bar_end"]
+                 save(db, st)
+         except CapturePending:
+diff --git a/monitor/test_shared_entries.py b/monitor/test_shared_entries.py
+--- a/monitor/test_shared_entries.py
++++ b/monitor/test_shared_entries.py
+@@ -106,6 +106,21 @@
+         self.assertEqual(len(current), 4)
+         self.assertNotIn(ar, [row["receipts"] for row in current])
+ 
++    def test_paper_reason_records_admission_without_changing_shared_receipt_or_fill(self):
++        variants = [spec(), spec(hold=16)]
++        self.cycle(variants, END-market.STEP+500)
++        result = self.cycle(variants, END+500)
++        self.assertFalse(result["errors"])
++        opened, = result["fills"]
++        observations = result["observations"]
++        self.assertEqual(len(observations), 2)
++        self.assertEqual(observations[0]["receipts"], observations[1]["receipts"])
++        for row in observations:
++            if row["strategy_id"] == opened["strategy_id"]:
++                self.assertNotIn("paper_entry_reason", row)
++            else:
++                self.assertEqual(row["paper_entry_reason"], "position_already_open")
++
+     def test_later_enrollment_after_restart_waits_despite_persisted_sibling_receipt(self):
+         a,b = spec(),spec(hold=16)
+         self.cycle([a],END-market.STEP+800)

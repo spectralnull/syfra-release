@@ -1,0 +1,80 @@
+{
+  "date": "2026-12-21",
+  "timeZone": "America/Sao_Paulo",
+  "host": "Linux x86_64",
+  "python": "3.11.18",
+  "node": "v22.22.1",
+  "sources": {
+    "quantinsight-lite": {
+      "revision": "a1fbbbc7b9066ee126f4c817a625556f726a071f",
+      "inputCount": 100
+    },
+    "syfra": {
+      "revision": "1ddf272ccda3c34040f6c4ca21508993c6dc6b22",
+      "inputCount": 370
+    },
+    "zustmme": {
+      "revision": "4f0e63a7c98094020fb1d70803eab8ca20513589",
+      "inputCount": 65
+    }
+  },
+  "syfraWorkingTree": true,
+  "commonInputsChecked": 369,
+  "package": {
+    "file": "Syfra-mac-285e85adb72e.zip",
+    "sha256": "57f91445c4dcaac565cb19234463b155a14fd641a7651b0de5a8cf9598a1a2a1",
+    "runtimeSha256": "18a676abf36baca9f0403b187a562c446dc63a870407760b625a6efbee227354",
+    "files": 352,
+    "identicalRebuild": true
+  },
+  "license": {
+    "spdx": "MIT",
+    "copyright": "Copyright (c) 2026 SPECTRALNULL",
+    "sha256": "57b953405425cb370b6e1455a32f0a849d348a98bb5e5ef827235710b355e3f1"
+  },
+  "algoMaker": {
+    "version": "0.0.223",
+    "wheelSha256": "6bc15eb31cacd74b91b37ee6d16f32d24c03168535bdb98224f3ba0ce6f004cc",
+    "universal2Modules": 16,
+    "included": false
+  },
+  "tests": {
+    "contracts": 9,
+    "spawn": 1,
+    "factory": 5,
+    "monitor": 4,
+    "executionAndControl": 68,
+    "smoke": 1,
+    "browser": "Chrome 159.0.8154.112 on Linux, offline Actions, editor, Factory, Monitor, Setup and Replay",
+    "linuxWebAssetsIdentical": true
+  },
+  "syfra": {
+    "typecheck": "pass",
+    "tests": 503,
+    "validationTests": 78,
+    "matrix": "aac1d2fc960803f9cd22f2cabae9b82812a08fb528eca91dd4b2d4b6cfa5b95d",
+    "matrixAcceptance": "23/23",
+    "technical": "pass",
+    "jointValidation": "bd26ea248b11ace37a6d2a38172f8b4f7fd2a8424aaa37ba32bd4ff50dc241f2"
+  },
+  "reproduce": [
+    "python3.11 -B tools/build.py --release",
+    "python3.11 -B tools/install.py --verify",
+    "python3.11 -B tests/contracts.py",
+    "python3.11 -B tests/pool.py",
+    "python3.11 -B tests/regression.py",
+    "python3.11 -B tests/smoke.py",
+    "node tests/actions.browser.mjs <web>",
+    "node tests/actions.browser.mjs <web> --editor",
+    "node tests/factory.browser.mjs <web> --quick"
+  ],
+  "pending": [
+    "Swift, WKWebView, launchd, Seatbelt and local signing on macOS",
+    "native engine and license",
+    "agent login, sleep, resume and operational observation"
+  ],
+  "rollback": "Keep the previous release and use Instalar.command --restore with its ID as documented in README.md. Preserve current state.",
+  "economic": "not applicable",
+  "operational": "pending macOS acceptance",
+  "financialAuthorization": "none"
+}

@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "components": {
+    "stock-perpetuals": {
+      "paths": ["research/stock_catalog.py", "research/stock_universe.py", "research/stock_replay.py",
+                "research/stock_worker.py", "research/stock_monitor.py", "research/stock_native.py", "research/stock_mixed.py",
+                "research/stock_reference.py", "research/stock_reference.json",
+                "research/stock_bingx.py", "research/stock_bingx_worker.py",
+                "research/tests/test_stock_worker_bingx.py", "research/tests/test_bingx_tradfi.py",
+                "research/tests/fixtures/bingx_tradfi.json.gz",
+                "research/tests/test_stock_worker.py", "research/tests/test_stock_worker_parity.py",
+                "research/tests/test_stock_universe.py", "research/tests/test_stock_mixed.py",
+                "docs/exemplos/paper-bybit-v6a-cripto-acoes-2000-usdt.txt",
+                "docs/PESQUISA_PAPER_BYBIT_V6A_CRIPTO_ACOES_2000_USDT.txt",
+                "research/tests/test_stock_history.py", "research/tests/fixtures/stock_history.json.gz",
+                "research/tests/fixtures/stock_native_plan.json",
+                "execution/stock_orders.py", "execution/stock_replay.py", "execution/tests/test_stock_orders.py"],
+      "provides": "stock-perpetuals.v1", "capabilities": ["profile", "routing", "ledger", "stock-universe"],
+      "effects": ["decision", "destination", "risk"],
+      "consumes": {"runtime": "worker.v1", "research": "profile.v1", "execution": "ledger.v1"}
+    },
+    "notifications": {
+      "paths": ["execution/notification_events.py", "execution/notifications.py", "execution/tests/test_notifications.py"],
+      "provides": "position-notifications.v1", "capabilities": ["notifications"], "effects": ["monitor"],
+      "consumes": {"execution": "ledger.v1", "service-control": "service-control.v1", "runtime": "worker.v1",
+                   "notification-controls": "discord-settings.v1"}
+    },
+    "notification-controls": {
+      "paths": ["src/server/notifications.ts", "src/server/notifications.test.ts", "src/shell/Notifications.tsx", "src/shell/notifications.css"],
+      "provides": "discord-settings.v1", "capabilities": ["notification-settings"], "effects": ["visual", "technical"]
+    },
+    "strategy-monitor": {
+      "paths": ["validation/health_benchmark.py", "execution/strategy_health.py", "execution/tests/test_strategy_health.py", "validation/tests/health_runtime.py",
+                "execution/observe.py",
+                "execution/health_capture.py", "execution/health_service.py", "execution/health_flows.py",
+                "execution/capital.py", "execution/tests/test_capital.py",
+                "execution/system_context.py", "execution/tests/test_system_cycle.py",
+                "execution/shadow_study.py", "execution/health_projection.py", "execution/shadow_portfolio.py", "execution/tests/test_shadow_portfolio.py",
+                "execution/tests/test_observe_process.py", "execution/tests/test_health_study.py", "validation/capture_benchmark.py", "execution/tests/test_observe.py", "src/system/Health.tsx", "src/system/health.test.ts", "@worker/monitor/paper.py"],
+      "provides": "strategy-health.v1", "capabilities": ["strategy-monitor"], "effects": ["decision", "risk", "visual"],
+      "consumes": {"runtime": "worker.v1"}
+    },
+    "service-control": {
+      "paths": ["src/server/power.ts", "src/server/power.test.ts", "src/shell/PowerControls.tsx",
+                "src/shell/PowerControls.test.tsx", "src/shell/power.css", "tests/power.browser.mjs",
+                "execution/systemd/observe.sh", "execution/systemd/syfra-observe@.service", "research/power.py", "research/power_services.py", "research/scoped_control.py",
+                "research/tests/test_power.py"],
+      "provides": "service-control.v1", "capabilities": ["lifecycle"], "effects": ["technical", "visual", "risk"]
+    },
+    "research": {
+      "paths": ["research/backtest_leverage.py", "research/leveraged_ledger.py", "research/leverage_worker.py", "research/worker.py", "research/sweep_factory.py", "research/tests/test_sweep_v6_pipeline.py", "research/start_worker.sh", "research/tests/test_backtest_leverage.py", "research/validation.py", "research/interpreter.py", "research/mcp.py", "research/service.py", "research/tests/test_validation.py", "research/tests/test_roi_policy.py", "research/tests/test_whatif.py", "research/whatif_terms.py", "research/roi_terms.py", "research/destination.py", "research/replay_history.py", "research/tests/test_destination.py", "research/tests/paridade_bingx.txt", "research/*terms.py", "research/runtime/sweep-v6-bingx.patch", "research/runtime/sweep-sizing.patch", "research/runtime/*", "research/mss.py", "research/composition.py", "research/tests/test_composition.py", "research/mining.py", "research/tests/test_mining.py", "research/occ.py", "research/position_policy.py", "research/tests/test_occ_pipeline.py"],
+      "provides": "profile.v1", "capabilities": ["profile"], "effects": ["decision"],
+      "consumes": {"runtime": "worker.v1"}
+    },
+    "databank": {
+      "paths": ["tests/alg.browser.mjs","research/alg_campaign.py", "research/alg_contract.py", "research/alg_factory.py", "research/alg_market.py",
+                "research/imported_campaigns.py", "research/imported_monitor.py", "research/tests/test_imported_campaigns.py",
+                "research/alg_monitor.py", "research/alg_prompt.py", "research/alg_runtime.py",
+                "research/alg_roi.py", "research/tests/test_alg_portfolio.py", "execution/alg_consolidation.py",
+                "src/research/DatabankPortfolio.tsx", "src/research/DatabankPortfolio.test.tsx",
+                "research/databank*.py", "research/tests/test_databank*.py", "research/official_motor.py", "research/algomaker_license.py", "src/research/*atabank*"],
+      "provides": "native-report.v1", "capabilities": ["native"], "effects": ["decision"]
+    },
+    "ranking": {
+      "paths": ["research/sweep_validation/selection.py", "research/sweep_validation/portfolio.py", "execution/engine.py", "execution/tests/test_engine.py"],
+      "provides": "selection.v1", "capabilities": ["selection"], "effects": ["decision"],
+      "consumes": {"clock": "time.v1"}
+    },
+    "clock": {
+      "paths": ["execution/signal_outbox.py", "execution/tests/test_entry_window.py", "execution/runtime/publish-signals.patch"],
+      "provides": "time.v1", "capabilities": ["timing"], "effects": ["decision"]
+    },
+    "runtime": {
+      "paths": ["@worker/*", "@qi/*"], "provides": "worker.v1", "capabilities": ["worker"], "effects": ["decision"]
+    },
+    "campaign": {
+      "paths": ["execution/campaign*.py", "execution/research_binding.py", "execution/tests/test_campaign*.py", "research/campaign*.py", "research/imported_campaigns.py", "research/targets.py", "research/admission.py", "research/tests/test_account_admission.py", "research/tests/test_campaign_results.py"],
+      "provides": "policy.v1", "capabilities": ["routing"], "effects": ["destination", "decision"],
+      "consumes": {"research": "profile.v1"}
+    },
+    "execution": {
+      "paths": ["execution/bingx_recovery.py", "execution/tests/test_bingx_recovery.py", "execution/tests/test_bingx_sweep_transport.py",
+                "execution/roi_protection.py", "execution/*.py", "execution/tests/test_roi_protection.py", "execution/tests/test_venues.py", "execution/tests/test_quote_retries.py", "execution/tests/test_position_close.py", "execution/tests/test_net_paper.py", "execution/*.patch", "execution/*.sh", "execution/*.txt", "execution/systemd/*", "execution/accounts.example.json"],
+      "provides": "ledger.v1", "capabilities": ["ledger"], "effects": ["decision", "risk"],
+      "consumes": {"ranking": "selection.v1", "campaign": "policy.v1"}
+    },
+    "opportunity-lab": {
+      "paths": [], "provides": "opportunity.v1", "capabilities": ["event-study"], "effects": ["decision"]
+    },
+    "family-lab": {
+      "paths": [], "provides": "family-study.v1", "capabilities": ["family-study"], "effects": ["decision"]
+    },
+    "selection-lab": {
+      "paths": [], "provides": "selection-study.v1", "capabilities": ["intelligence"], "effects": ["decision"]
+    },
+    "whatif-lab": {
+      "paths": [], "provides": "whatif-fixture.v1", "capabilities": ["whatif-test"], "effects": []
+    },
+    "native-lab": {
+      "paths": [], "provides": "lab.v1", "capabilities": ["motor-lab"], "effects": []
+    },
+    "factory-history": {
+      "paths": [], "provides": "historical-panel.v1", "capabilities": ["historical-panel"], "effects": ["decision"]
+    },
+    "filter-study": {
+      "paths": [], "provides": "paired-study.v1", "capabilities": ["filter", "study"], "effects": ["decision"]
+    },
+    "experiments": {
+      "paths": ["docs/exemplos/sweep-*.json", "docs/sweep-*.json", "research/omex*.py", "research/sweep_validation/*", "research/sweep_report.mjs", "research/verify_sweep_memory.py", "research/tests/test_omex*.py"],
+      "provides": "study.v1", "capabilities": ["study"], "effects": ["decision"]
+    },
+    "broker": {
+      "paths": ["research/*.py"], "provides": "request.v1", "capabilities": ["profile"], "effects": ["destination", "decision"]
+    },
+    "diagnostics": {
+      "paths": ["diagnostics/*.py"], "provides": "health.v1", "capabilities": ["health"], "effects": ["monitor"]
+    },
+    "evidence-reader": {
+      "paths": ["src/validation/Opportunities.tsx", "src/validation/Discovery.tsx", "src/validation/Evidence.tsx", "src/validation/Evidence.test.tsx", "src/validation/evidence.css"],
+      "provides": "local-view.v1", "capabilities": ["evidence-view"], "effects": ["visual"]
+    },
+    "orbit": {
+      "paths": ["src/strategies/visual/StrategyOrb.test.tsx", "src/strategies/visual/orbitPaint.ts", "src/strategies/visual/discharge.ts", "src/strategies/visual/registry.ts", "tests/factory.browser.mjs", "src/strategies/visual/*"], "provides": "canvas.v1", "capabilities": ["orbit"], "effects": ["visual"]
+    },
+    "layout": {
+      "paths": ["src/workspace/*", "src/flow/flowLayout*", "src/strategies/strategyLayout*", "src/components/*", "src/tools/*", "public/*", "index.html", "src/shell/desktop.css"],
+      "provides": "layout.v1", "capabilities": ["workspace"], "effects": ["visual"]
+    },
+    "console": {
+      "paths": ["src/research/StockFields.tsx", "src/research/StockReport.tsx", "src/research/stockReport.css",
+                "src/research/stockUniverse.ts", "src/research/StockReport.test.tsx",
+                "src/research/RoiExitFields.tsx", "src/research/RoiExitFields.test.ts", "src/research/*", "src/research/WhatIfReport.tsx", "src/research/MiningReport.tsx", "src/research/MiningReport.test.tsx",
+                "src/research/miningServer.ts", "src/shell/*", "src/account/*", "src/server/*",
+                "tests/actions.browser.mjs", "src/strategies/control/OperationPanel.tsx", "src/strategies/control/*", "src/main.tsx"],
+      "provides": "console.v1", "capabilities": ["routing"], "effects": ["visual", "destination"]
+    },
+    "trading-ui": {
+      "paths": ["src/execution/EntryRecovery.tsx", "src/execution/OrderFields.tsx", "src/execution/RoiTarget.tsx", "src/execution/*", "src/flow/netClose.ts", "src/flow/netClose.test.ts",
+                "src/flow/wallet/gravityField.ts", "src/flow/*", "src/system/*", "src/strategies/SweepV6.test.tsx", "src/strategies/*", "src/diagnostics/*", "src/data/*", "tests/system.browser.mjs", "tests/flow.browser.mjs"],
+      "provides": "view.v1", "capabilities": ["risk-ui"], "effects": ["visual", "risk"]
+    },
+    "launcher": {
+      "paths": ["bin/syfra", "bin/tests/*.py"], "provides": "launcher.v1", "capabilities": ["startup"], "effects": ["technical"]
+    },
+    "distribution": {
+      "paths": ["packaging/macos/*", "releases/*.zip", "scripts/publish-release.sh", "@archive"], "provides": "kit.v1", "capabilities": ["package"], "effects": ["release"]
+    },
+    "frontend": {
+      "paths": ["package.json", "package-lock.json", "tsconfig.json", "vite.config.ts"],
+      "provides": "frontend.v1", "capabilities": ["build"], "effects": ["visual", "destination", "release"]
+    },
+    "validation": {
+      "paths": ["validation/roi_lab.py", "validation/alg_lab.py", "validation/examples/whatif.json", "validation/*"], "provides": "evidence.v1", "capabilities": ["validation"], "effects": ["technical"]
+    },
+    "documentation": {
+      "paths": ["README.md", "AGENTS.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/*.md", "docs/preview/*", ".gitignore",
+                "docs/exemplos/*.alg", "docs/exemplos/*.json", "docs/validacao/evidencias/*.json",
+                "docs/alg-*.json", "docs/alg-*.alg", "docs/occ-mining-*.json", "docs/composicao-*.json"],
+      "provides": "docs.v1", "capabilities": ["documents"], "effects": ["technical"]
+    }
+  }
+}

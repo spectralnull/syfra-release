@@ -1,0 +1,858 @@
+diff --git a/factory/bracket_ledger.py b/factory/bracket_ledger.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..870e56fcaac4382b102f29160622ed7444b895f2
+--- /dev/null
++++ b/factory/bracket_ledger.py
+@@ -0,0 +1,100 @@
++"""OOS accounting for a single, fixed sweep-wick 3R bracket with triggered market exits."""
++from decimal import Decimal as D, ROUND_FLOOR
++
++from ledger import FEE, campaign_screen, fill
++from market import STEP
++from sweep_bracket import exit_touch, levels
++
++
++def simulate_bracket(markets, extrema, native, spec, beginning, end, *, profile, input_issues=()):
++    prices, marks, rates, interval = markets
++    cash = D(str(profile["initialCapitalUsdt"]))
++    notional = D(str(profile["fixedQuoteUsdt"]))
++    equity, trades, funding, issues = [cash], [], [], set(input_issues)
++    position, last_mark = None, None
++    for ts in range(beginning, end, STEP):
++        row, mark, bounds = prices.get(ts), marks.get(ts), extrema.get(ts)
++        if row is None or mark is None or bounds is None:
++            issues.add("missing_last_or_mark")
++            break
++        opening, close = row
++        high, low = bounds
++        if not (low > 0 and low <= min(opening, close) <= max(opening, close) <= high):
++            issues.add("invalid_last_ohlc")
++            break
++        last_mark = mark[1]
++        if position and (ts in rates or ts % interval == 0):
++            if ts not in rates:
++                issues.add("missing_expected_settlement")
++            else:
++                paid = -position["qty"] * mark[0] * rates[ts]
++                position["funding"] += paid
++                cash += paid
++                funding.append(dict(settlement_ms=ts, mark=str(mark[0]), rate=str(rates[ts]),
++                                    signed_quantity=str(position["qty"]), usdt=str(paid)))
++
++        direction = native.get(ts - STEP) if ts > beginning and position is None else None
++        if direction:
++            side = "long" if direction > 0 else "short"
++            wick = extrema[ts - STEP][1 if direction > 0 else 0]
++            entry = fill(opening, direction, spec.tick_size)
++            if entry <= 0:
++                issues.add("nonpositive_fill")
++                break
++            qty = (notional / entry / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
++            if (qty >= spec.minimum_quantity and qty * entry >= spec.minimum_notional
++                    and cash >= qty * entry * (1 + FEE)):
++                fee = qty * entry * FEE
++                cash -= fee
++                position = dict(side=side, entry=entry, entry_ms=ts, signal_ms=ts - STEP,
++                                qty=qty * direction, fee=fee, funding=D(0))
++                try:
++                    position["stop"], position["target"] = levels(side, entry, wick, spec.tick_size)
++                except ValueError:
++                    # The entry would have filled, but this bar cannot establish the requested bracket.
++                    # Preserve its exposure at MARK and prevent admission of this incomplete simulation.
++                    issues.add("invalid_bracket_at_fill")
++                    equity.append(cash + position["qty"] * (mark[1] - entry))
++                    break
++
++        if position:
++            touched = exit_touch(position["side"], opening, high, low, position["stop"], position["target"])
++            if touched:
++                reason, trigger = touched
++                qty = position["qty"]
++                px = fill(trigger, -1 if qty > 0 else 1, spec.tick_size)
++                if px <= 0:
++                    issues.add("nonpositive_exit_fill")
++                    equity.append(cash + qty * (mark[1] - position["entry"]))
++                    break
++                exit_fee = abs(qty) * px * FEE
++                gain = qty * (px - position["entry"]) - exit_fee
++                cash += gain
++                trades.append(dict(signal_bar_open_ms=position["signal_ms"], entry_ms=position["entry_ms"],
++                                   exit_bar_open_ms=ts, exit_reason=reason, signed_quantity=str(qty),
++                                   entry=str(position["entry"]), stop=str(position["stop"]), target=str(position["target"]),
++                                   trigger=str(trigger), exit=str(px), entry_fee=str(position["fee"]),
++                                   exit_fee=str(exit_fee), funding=str(position["funding"]),
++                                   net_usdt=str(gain - position["fee"] + position["funding"])))
++                position = None
++        equity.append(cash + (position["qty"] * (mark[1] - position["entry"]) if position else 0))
++    through = beginning + (len(equity) - 1) * STEP
++    complete = not issues and through == end
++    open_mark = None
++    if position:
++        qty = position["qty"]
++        unrealized = qty * (last_mark - position["entry"])
++        net_marked = unrealized - position["fee"] + position["funding"]
++        open_mark = dict(side=position["side"], signal_bar_open_ms=position["signal_ms"], entry_ms=position["entry_ms"],
++                         signed_quantity=str(qty), entry=str(position["entry"]), entry_fee=str(position["fee"]),
++                         stop=str(position["stop"]) if "stop" in position else None,
++                         target=str(position["target"]) if "target" in position else None,
++                         mark=str(last_mark), mark_as_of_ms=through, gross_unrealized_usdt=str(unrealized),
++                         posted_funding_usdt=str(position["funding"]), net_marked_usdt=str(net_marked) if complete else None)
++    verdict = campaign_screen([p["net_usdt"] for p in trades], equity, complete=complete, profile=profile)
++    return dict(**verdict, trades=len(trades), ledger_complete=complete, data_issues=sorted(issues),
++                final_equity=str(equity[-1]) if complete else None, equity_through_ms=through,
++                open_position_at_oos_end=(position is not None) if complete else None,
++                open_net_marked_usdt=(open_mark["net_marked_usdt"] if open_mark else "0") if complete else None,
++                net_funding_usdt=str(sum((D(x["usdt"]) for x in funding), D(0))),
++                position_at_last_mark=open_mark, trade_ledger=trades, funding_ledger=funding, equity=[str(x) for x in equity])
+diff --git a/factory/campaign.py b/factory/campaign.py
+index 23d7df0fd2b93010c787039a4c6a4ea80cb69926..4883894b906654aacce0a2b3679a9c3384feef52 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -15,6 +15,8 @@ from market import DAY, STEP, capture, load, save
+ # Also support direct calls to factory/campaign.py from the supplied launcher.
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
++from factory.candidates import sweep_risk, sweep_strategy
++from sweep_bracket import EXIT_MODE
+ from ops.control_state import ControlGate, atomic_json
+ from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile
+
+@@ -41,22 +43,7 @@ def table(pages, *, funding=False):
+     return result
+
+
+-def sweep_risk(fixed_quote, hold=None):
+-    from mm_engine.strategy.ast import RiskConfig
+-    return RiskConfig(sizing="fixed_quote", fixed_quote=fixed_quote, exit_after_bars=hold)
+-
+-
+-def sweep_strategy(symbol, hold, fixed_quote):
+-    from mm_engine.strategy.ast import StrategyDef, SeriesNode, cmp_gt, const
+-    from strategy_rules import bind_entries
+-
+-    positive = cmp_gt(SeriesNode(field="close"), const(0))
+-    name = f"{symbol}:wick_sweep_t{hold}"
+-    return bind_entries(StrategyDef(name=name, long_only=False, entry_long=positive, entry_short=positive,
+-                                    risk=sweep_risk(fixed_quote, hold)))
+-
+-
+-def execution_policy(ident, fixed_quote, *, exact_leverage=False, max_positions=1):
++def execution_policy(ident, fixed_quote, *, exact_leverage=False, max_positions=1, exit_mode=None):
+     # fixed_quote bounds the campaign total and each order. At live authorization
+     # Syfra caps this total by available balance and divides it equally among slots.
+     risk = sweep_risk(fixed_quote)
+@@ -66,6 +53,7 @@ def execution_policy(ident, fixed_quote, *, exact_leverage=False, max_positions=
+         "universe": "bybit_linear_usdt_perpetuals", "balanceCap": "availableAtAuthorization",
+         "limits": {
+             "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": max_positions, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
++            **({"exitMode": exit_mode} if exit_mode is not None else {}),
+             **({"requireLeverage10x": True} if exact_leverage else {}),
+             "maxSlippageBps": str(SLIPPAGE_BPS), "maxSpreadBps": str(SLIPPAGE_BPS * 2),
+             "maxBasisBps": str(SLIPPAGE_BPS), "maxQuoteAgeMs": 1000,
+@@ -93,13 +81,16 @@ def campaign_profile(snapshot, requested=None):
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
+     days, window = effective["oosDays"], effective["entryWindowSeconds"]
+     ident = campaign_id(snapshot.snapshot_id, effective)
++    exit_mode = effective.get("exitMode")
+     return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective["fixedQuoteUsdt"],
+-                exact_leverage=effective.get("requireLeverage10x", False), max_positions=effective.get("maxPositions", 1)),
++                exact_leverage=effective.get("requireLeverage10x", False), max_positions=effective.get("maxPositions", 1),
++                exit_mode=exit_mode),
+                 **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+                 initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
+                 fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+-                holdings_bars=[8,16], sweep_minutes=15, zone_sources=RULE_CONFIG["zone_sources"],
++                **({"exit_mode": exit_mode} if exit_mode else {}),
++                holdings_bars=[] if exit_mode else [8,16], sweep_minutes=15, zone_sources=RULE_CONFIG["zone_sources"],
+                 rule_version=RULE_ID, entry_rule_parameters={**RULE_CONFIG, "decision_delay_ms":window * 1000,
+                                                           "entry_window_seconds":window},
+                 entry_rule_description=RULE_DESCRIPTION, entry_window_seconds=window,
+@@ -163,6 +154,10 @@ def run_symbol(state, symbol, profile, data_root):
+     plan = research.get("technicalSearch")
+     training_days = plan["trainingDays"] if plan else 0
+     capture_start = beginning - (4 + training_days) * DAY
++    bracket = research.get("exitMode") == EXIT_MODE
++    if bracket and spec.launch_time_ms > beginning:
++        return dict(symbol=symbol, zone_source=source, status="unavailable",
++                    reason="insufficient_listing_history_for_full_oos", strategies=[])
+     if plan and spec.launch_time_ms > capture_start:
+         return dict(symbol=symbol, zone_source=source, status="unavailable",
+                     reason="insufficient_listing_history_for_warmup_training_and_oos", strategies=[])
+@@ -175,6 +170,8 @@ def run_symbol(state, symbol, profile, data_root):
+     if times != list(range(raw_start, end, STEP)) or not rows:
+         return dict(symbol=symbol, zone_source=source, status="unavailable", reason="incomplete_contiguous_last_history", strategies=[])
+     prices = table(data["last"])
++    extrema = {ts: (Decimal(r.raw_payload[2]), Decimal(r.raw_payload[3]))
++               for ts, r in zip(times, rows)} if bracket else {}
+     marks = table(data["mark"])
+     rates = table(data["funding"], funding=True)
+     interval = next(int(row["fundingInterval"]) * 60_000 for p in wire["pages"]
+@@ -193,6 +190,10 @@ def run_symbol(state, symbol, profile, data_root):
+                 raise ValueError("research tape differs from captured Bybit listing")
+             frame, evidence, coverage = directional_frame(tape, bars, rows, beginning, profile.get("entry_window_seconds"))
+     def simulate_period(directions, hold, start, finish, *, input_issues=()):
++        if bracket:
++            from bracket_ledger import simulate_bracket
++            return simulate_bracket((prices, marks, rates, interval), extrema, directions, spec, start, finish,
++                                    profile=research, input_issues=input_issues)
+         return simulate(data, (prices, marks, rates, interval), directions, spec, hold, start, finish,
+                         profile=research, input_issues=input_issues)
+
+@@ -204,16 +205,20 @@ def run_symbol(state, symbol, profile, data_root):
+         )
+     else:
+         trials = []
+-        for hold in profile["holdings_bars"]:
++        for hold in ([None] if bracket else profile["holdings_bars"]):
+             strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"])
+             signals = evaluate_strategy(strategy, frame)
+             directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
+                           zip(times, signals["entry_long"], signals["entry_short"])}
+-            trials.append((strategy, hold, simulate_period(directions, hold, max(beginning, raw_start), end), {}))
++            metadata = {"exit_mode": EXIT_MODE} if bracket else {}
++            trials.append((strategy, hold, simulate_period(directions, hold, max(beginning, raw_start), end), metadata))
+     result, ledger = [], {}
+     for strategy, hold, verdict, metadata in trials:
+         key = strategy.name
+         ledger[key] = {f: verdict.pop(f) for f in ("equity","trade_ledger","funding_ledger")}
++        if bracket:
++            ledger[key]["position_at_last_mark"] = verdict.pop("position_at_last_mark")
++            ledger[key]["equity_through_ms"] = verdict["equity_through_ms"]
+         row = dict(id=key, strategy_id=key, campaign_id=profile["campaign_id"], symbol=symbol,
+                    hold_bars=hold, fixed_quote_usdt=profile["fixed_quote_usdt"], fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                    tick_size=str(spec.tick_size), quantity_step=str(spec.quantity_step),
+@@ -293,7 +298,10 @@ def publish_completed_policy(state):
+         seen = set()
+         for row in approved:
+             symbol, hold = row["symbol"], row["hold_bars"]
+-            if (symbol not in symbols or hold not in profile["holdings_bars"] or
++            correct_exit = (hold is None and row.get("exit_mode") == EXIT_MODE
++                            if research.get("exitMode") == EXIT_MODE
++                            else hold in profile["holdings_bars"] and row.get("exit_mode") is None)
++            if (symbol not in symbols or not correct_exit or
+                     row["campaign_id"] != ident or row["rule_version"] != RULE_ID or row["source"] != SOURCE or
+                     row["zone_source"] != required_source(symbol) or row["outcome"] != "PASS" or
+                     row["ledger_complete"] is not True or row["fixed_quote_usdt"] != research["fixedQuoteUsdt"] or
+diff --git a/factory/candidates.py b/factory/candidates.py
+index 5c09fb4e72d3c666b2ec0c4f65b0fc25c6ffc2f9..5b283ab71742b37b152a8846b98f88520bc4d9a4 100644
+--- a/factory/candidates.py
++++ b/factory/candidates.py
+@@ -2,6 +2,21 @@
+ from decimal import Decimal
+
+
++def sweep_risk(fixed_quote, hold=None):
++    from mm_engine.strategy.ast import RiskConfig
++    return RiskConfig(sizing="fixed_quote", fixed_quote=fixed_quote, exit_after_bars=hold)
++
++
++def sweep_strategy(symbol, hold, fixed_quote):
++    from mm_engine.strategy.ast import StrategyDef, SeriesNode, cmp_gt, const
++    from strategy_rules import bind_entries
++
++    positive = cmp_gt(SeriesNode(field="close"), const(0))
++    name = f"{symbol}:wick_sweep_3r" if hold is None else f"{symbol}:wick_sweep_t{hold}"
++    return bind_entries(StrategyDef(name=name, long_only=False, entry_long=positive, entry_short=positive,
++                                    risk=sweep_risk(fixed_quote, hold)))
++
++
+ def technical_strategy(symbol, hold, nominal, indicator, period):
+     from mm_engine.strategy.ast import IndicatorDecl, RiskConfig, SeriesNode, StrategyDef, cmp_gt, const, ref
+     from strategy_rules import bind_entries
+@@ -30,6 +45,8 @@ def technical_rules(plan):
+
+
+ def build_candidate(symbol, hold, nominal, rule, plan):
++    if hold is None and rule is None and plan is None:
++        return sweep_strategy(symbol, hold, nominal)
+     if rule not in technical_rules(plan):
+         raise ValueError("Native rule is outside the selected search.")
+     if "nativeEntry" in rule:
+diff --git a/factory/prepare_research.py b/factory/prepare_research.py
+index 0869f0c1b1ea8f5247dad19601ed495587908603..5b0d96c0807f7705bad90dcd750637715bacd839 100644
+--- a/factory/prepare_research.py
++++ b/factory/prepare_research.py
+@@ -9,6 +9,7 @@ from mm_engine.strategy.ast import StrategyDef
+ from quantinsight.structure_flow.common import canonical_hash
+ from research_profile import capabilities, normalize_profile
+ from strategy_rules import RULE_HASH, column
++from sweep_bracket import EXIT_MODE
+
+
+ def prepare(profile):
+@@ -21,7 +22,8 @@ def prepare(profile):
+         rules = technical_rules(plan)
+     else:
+         rules = []
+-    for hold in capabilities()["inherited"]["holdBars"]:
++    bracket = normalized.get("exitMode") == EXIT_MODE
++    for hold in ([None] if bracket else capabilities()["inherited"]["holdBars"]):
+         variants = [build_candidate("TEMPLATE", hold, nominal, rule, plan) for rule in rules]
+         if not plan or plan["compareSweep"]:
+             variants.append(sweep_strategy("TEMPLATE", hold, nominal))
+@@ -42,6 +44,14 @@ def prepare(profile):
+         kernel = "\n".join(inspect.getsource(fn) for fn in (mine, native_directions, native_confirmation, simulate, campaign_screen))
+         models = {"definitions": models, "plan": plan, "historyBars": NATIVE_HISTORY_BARS,
+                   "kernel": hashlib.sha256(kernel.encode()).hexdigest()}
++    if bracket:
++        import hashlib
++        import inspect
++        from bracket_ledger import simulate_bracket
++        from ledger import campaign_screen, fill
++        from sweep_bracket import exit_touch, levels
++        kernel = "\n".join(inspect.getsource(fn) for fn in (levels, exit_touch, simulate_bracket, fill, campaign_screen))
++        models = {"definitions": models, "exitMode": EXIT_MODE, "kernel": hashlib.sha256(kernel.encode()).hexdigest()}
+     return {"profile": normalized, "model": {
+         "engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
+         "ruleHash": RULE_HASH, "modelsHash": canonical_hash(models),
+diff --git a/factory/test_sweep_bracket.py b/factory/test_sweep_bracket.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..88aa9166a66fdf23d265a682bdd8f2712689ab6a
+--- /dev/null
++++ b/factory/test_sweep_bracket.py
+@@ -0,0 +1,148 @@
++import unittest
++from decimal import Decimal as D
++from types import SimpleNamespace
++
++from bracket_ledger import simulate_bracket
++from campaign import campaign_profile
++from candidates import build_candidate
++from market import STEP
++from prepare_research import prepare
++from research_profile import DEFAULT_PROFILE, capabilities, normalize_profile
++from sweep_bracket import EXIT_MODE, exit_touch, levels
++
++
++SPEC = SimpleNamespace(tick_size=D(".01"), quantity_step=D(".001"),
++                       minimum_quantity=D(".001"), minimum_notional=D("5"))
++PROFILE = dict(DEFAULT_PROFILE, exitMode=EXIT_MODE, maxPositions=8, maxDrawdownPctInclusive=15,
++               drawdownComparison="lt", factoryCpuCores=2, entryWindowSeconds=120)
++
++
++def replay(direction, bars, rates=None, interval=100, marks=None):
++    rows = [[D(str(x)) for x in row] for row in bars]
++    prices = {i*STEP: (op, cl) for i, (op, hi, lo, cl) in enumerate(rows)}
++    bounds = {i*STEP: (hi, lo) for i, (op, hi, lo, cl) in enumerate(rows)}
++    signals = direction if isinstance(direction, dict) else {0: direction}
++    return simulate_bracket((prices, prices if marks is None else marks, rates or {}, interval*STEP),
++                            bounds, signals, SPEC, 0, len(rows)*STEP, profile=PROFILE)
++
++
++class SweepBracketTest(unittest.TestCase):
++    def test_schema_native_model_and_campaign_identity(self):
++        selected = prepare(PROFILE)
++        self.assertEqual(selected["profile"]["exitMode"], EXIT_MODE)
++        self.assertNotEqual(selected["model"]["modelsHash"], prepare(DEFAULT_PROFILE)["model"]["modelsHash"])
++        self.assertEqual(capabilities()["profileSchema"]["properties"]["exitMode"]["const"], EXIT_MODE)
++        snap = SimpleNamespace(available_at_ms=3_000_000_000, snapshot_id="a"*64)
++        result, legacy = campaign_profile(snap, PROFILE), campaign_profile(snap)
++        self.assertEqual(result["holdings_bars"], [])
++        self.assertEqual(result["execution_policy"]["limits"]["exitMode"], EXIT_MODE)
++        self.assertNotIn("exitMode", legacy["execution_policy"]["limits"])
++        self.assertNotEqual(result["campaign_id"], legacy["campaign_id"])
++        variant = build_candidate("BTCUSDT", None, 250, None, None)
++        self.assertEqual(variant.name, "BTCUSDT:wick_sweep_3r")
++        self.assertIsNone(variant.risk.exit_after_bars)
++        with self.assertRaises(ValueError):
++            normalize_profile({**PROFILE, "exitMode": "incompatible"})
++        with self.assertRaises(ValueError):
++            normalize_profile({**PROFILE, "technicalSearch": {}})
++
++    def test_tick_rounding_and_unrepresentable_exit(self):
++        self.assertEqual(levels("long", "100.003", "99", ".01"), (D(99), D("103.02")))
++        self.assertEqual(levels("short", "100.007", "101", ".01"), (D(101), D("97.02")))
++        for args in [("short", 10, 20, 1), ("short", 100, 100, 1), ("long", 100, 99.5, 1)]:
++            with self.subTest(args=args), self.assertRaises(ValueError):
++                levels(*args)
++
++    def test_fixed_fill_based_targets_long_short(self):
++        bars = [(100, 102, 98, 100), (100, 110, 99, 100)]
++        long = replay(1, bars)
++        trade = long["trade_ledger"][0]
++        self.assertEqual((trade["entry"], trade["stop"], trade["target"], trade["exit_reason"]),
++                         ("100.02", "98", "106.08", "take_profit"))
++        short = replay(-1, [bars[0], (100, 101, 90, 100)])
++        trade = short["trade_ledger"][0]
++        self.assertEqual((trade["entry"], trade["stop"], trade["target"], trade["exit_reason"]),
++                         ("99.98", "102", "93.92", "take_profit"))
++        self.assertEqual(D(short["final_equity"]), 1000 + D(trade["net_usdt"]))
++
++    def test_gap_precedes_ambiguous_extremes_and_stop_wins_intrabar(self):
++        self.assertEqual(exit_touch("long", 112, 115, 90, 98, 110), ("take_profit", 112))
++        self.assertEqual(exit_touch("short", 105, 106, 89, 101, 95), ("stop_loss", 105))
++        self.assertEqual(exit_touch("long", 100, 112, 97, 98, 110), ("stop_loss", 98))
++        self.assertEqual(exit_touch("short", 100, 101, 95, 101, 95), ("stop_loss", 101))
++
++    def test_gap_and_funding_after_sixteen_bars(self):
++        bars = [(100, 101, 98, 100)] + [(100, 101, 99, 100)]*18 + [(95, 99, 94, 96)]
++        result = replay(1, bars, rates={16*STEP:D(".0002")}, interval=16)
++        self.assertTrue(result["ledger_complete"])
++        trade = result["trade_ledger"][0]
++        self.assertEqual((trade["exit_reason"], trade["trigger"], trade["exit_bar_open_ms"]),
++                         ("stop_loss", "95", 19*STEP))
++        qty, entry, exit_fill = (D(trade[k]) for k in ("signed_quantity", "entry", "exit"))
++        self.assertEqual(D(trade["funding"]), -qty*100*D(".0002"))
++        self.assertEqual(D(trade["net_usdt"]), qty*(exit_fill-entry)
++                         - D(trade["entry_fee"]) - D(trade["exit_fee"]) + D(trade["funding"]))
++        self.assertEqual(D(result["final_equity"]), 1000 + D(trade["net_usdt"]))
++        self.assertIn("missing_expected_settlement", replay(1, bars, interval=16)["data_issues"])
++
++    def test_only_open_position_leaves_finite_pf_unavailable_and_drawdown_known(self):
++        bars = [(100, 101, 98, 100)] + [(100, 101, 99, 100)]*18
++        result = replay(1, bars)
++        self.assertTrue(result["ledger_complete"])
++        self.assertEqual(result["data_issues"], [])
++        self.assertEqual((result["outcome"], result["reasons"], result["trades"]),
++                         ("UNAVAILABLE", ["no_closed_trades"], 0))
++        self.assertTrue(result["open_position_at_oos_end"])
++        self.assertGreater(D(result["max_drawdown_pct"]), 0)
++        self.assertEqual(D(result["final_equity"]), 1000 + D(result["open_net_marked_usdt"]))
++        self.assertEqual(result["trade_ledger"], [])
++
++    def test_open_position_marks_equity_and_drawdown_while_pf_uses_only_closed_trades(self):
++        bars = [(100, 101, 98, 100), (100, 110, 99, 100), (100, 101, 98, 100),
++                (100, 101, 99, 100), (100, 101, 99, 100)]
++        signals = {0: 1, STEP: 1, 2*STEP: 1}
++        rates = {4*STEP: D(".0002")}
++        approved = replay(signals, bars, rates)
++        self.assertEqual((approved["outcome"], approved["trades"], approved["open_position_at_oos_end"]),
++                         ("PASS", 2, True))
++        gain, loss = (D(row["net_usdt"]) for row in approved["trade_ledger"])
++        for stamp, expected in ((100, "PASS"), (10, "FAIL")):
++            with self.subTest(mark=stamp):
++                marks = {i*STEP: (D(100), D(stamp if i == len(bars)-1 else 100)) for i in range(len(bars))}
++                result = replay(signals, bars, rates, marks=marks)
++                self.assertEqual(result["outcome"], expected)
++                self.assertEqual(result["profit_factor"], approved["profit_factor"])
++                self.assertEqual((D(result["net_gains_usdt"]), D(result["net_losses_usdt"])), (gain, -loss))
++                self.assertEqual(result["trades"], 2)
++                open_mark = result["position_at_last_mark"]
++                self.assertEqual((D(open_mark["mark"]), open_mark["mark_as_of_ms"]), (stamp, len(bars)*STEP))
++                self.assertEqual((open_mark["entry_ms"], open_mark["side"], open_mark["stop"], open_mark["target"]),
++                                 (3*STEP, "long", "98", "106.08"))
++                contribution = (D(open_mark["signed_quantity"]) * (stamp - D(open_mark["entry"])) -
++                                D(open_mark["entry_fee"]) + D(open_mark["posted_funding_usdt"]))
++                self.assertEqual(D(open_mark["net_marked_usdt"]), contribution)
++                self.assertEqual(D(result["final_equity"]), 1000 + gain + loss + contribution)
++                if expected == "FAIL":
++                    self.assertGreater(D(result["max_drawdown_pct"]), 15)
++                    self.assertEqual(result["reasons"], ["max_drawdown_exceeds_15_pct"])
++
++    def test_gaps_or_invalid_risk_do_not_mislabel_the_last_observed_mark_as_oos_equity(self):
++        bars = [(100, 101, 98, 100), (100, 101, 99, 100), (100, 101, 99, 100)]
++        marks = {0: (D(100), D(100)), STEP: (D(99), D("99.5"))}
++        missing = replay(1, bars, marks=marks)
++        self.assertEqual((missing["data_issues"], missing["outcome"]), (["missing_last_or_mark"], "UNAVAILABLE"))
++        self.assertEqual(missing["equity_through_ms"], 2*STEP)
++        self.assertIsNone(missing["final_equity"])
++        self.assertIsNone(missing["open_position_at_oos_end"])
++        self.assertEqual(missing["position_at_last_mark"]["mark"], "99.5")
++        self.assertEqual(missing["position_at_last_mark"]["mark_as_of_ms"], 2*STEP)
++        funding = replay(1, bars, interval=2)
++        self.assertEqual(funding["data_issues"], ["missing_expected_settlement"])
++        self.assertIsNone(funding["open_net_marked_usdt"])
++        invalid = replay(1, [bars[0], (95, 97, 90, 94)])
++        self.assertIn("invalid_bracket_at_fill", invalid["data_issues"])
++        self.assertEqual(invalid["outcome"], "UNAVAILABLE")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/monitor/market.py b/monitor/market.py
+index f84b80f5502b3caec00f9609b1b0889e376869be..c4344b88c1cdda3b1099baa7d13a8caf61d4b39e 100644
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -12,6 +12,8 @@ from urllib.request import Request, urlopen
+
+ import requests
+
++from signal_outbox import SWEEP_BRACKET
++
+ STEP = 900_000
+ DAY = 86_400_000
+ KLINE_LIMIT_MESSAGE = "Bybit kline: Too many visits. Exceeded the API Rate Limit."
+@@ -412,6 +414,13 @@ class Feed:
+                     register_entry_filters()
+                     outputs = evaluate_strategy(strategy, pd.DataFrame([frame]))
+                     sides = [s for s in passing if bool(outputs["entry_" + s].iloc[-1])]
++            if len(sides) == 1 and spec.get("exit_mode") == SWEEP_BRACKET:
++                side = sides[0]
++                record = records[side]
++                wick = str(candle.low if side == "long" else candle.high)
++                record["features"].update(exit_mode=SWEEP_BRACKET, sweep_stop_price=wick,
++                                          sweep_receipt_id=record["id"])
++                record["id"] = canonical_hash((record["id"], SWEEP_BRACKET, side, wick))
+             if window is not None and milliseconds() > deadline:
+                 at = milliseconds()
+                 return unavailable("decision_deadline_missed", False)
+diff --git a/monitor/paper.py b/monitor/paper.py
+index 6035ceaf4cf3e35811653019face56858763e8dc..f542e900e8c32ba093e552582c38a816174a7e41 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -49,19 +49,25 @@ def matches_campaign(snapshot):
+
+
+ @lru_cache(maxsize=4096)
+-def expected_technical_model(symbol, hold, nominal, rule_json, plan_json):
++def expected_strategy_model(symbol, hold, nominal, rule_json, plan_json):
+     from factory.candidates import build_candidate
+     strategy = build_candidate(symbol, hold, nominal, json.loads(rule_json), json.loads(plan_json))
+     return strategy.name, strategy.model_dump(mode="json")
+
+
+-def technical_approval(row, research):
++def strategy_approval(row, research):
+     search, rule = research.get("technicalSearch"), row.get("technical_rule")
+-    if not search:
+-        return rule is None
+-    if not isinstance(rule, dict):
+-        return False
+-    name, model = expected_technical_model(row["symbol"], row["hold_bars"], research["fixedQuoteUsdt"],
++    if research.get("exitMode") == signal_outbox.SWEEP_BRACKET:
++        if search or rule is not None or row.get("exit_mode") != signal_outbox.SWEEP_BRACKET or row["hold_bars"] is not None:
++            return False
++    else:
++        if row.get("exit_mode") is not None or row["hold_bars"] not in (8, 16):
++            return False
++        if not search:
++            return rule is None
++        if not isinstance(rule, dict):
++            return False
++    name, model = expected_strategy_model(row["symbol"], row["hold_bars"], research["fixedQuoteUsdt"],
+                                            json.dumps(rule, sort_keys=True), json.dumps(search, sort_keys=True))
+     return row["strategy_id"] == name and row["strategy_def"] == model
+
+@@ -78,8 +84,8 @@ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+                 type(numerator) is int and type(denominator) is int and denominator > 0 and
+                 0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
+                 (research.get("drawdownComparison") != "lt" or numerator < dd_fraction * denominator) and
+-                technical_approval(row, research) and
+-                row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and row["hold_bars"] in (8,16) and
++                strategy_approval(row, research) and
++                row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and
+                 D(str(row["fixed_quote_usdt"])) == D(str(research.get("fixedQuoteUsdt", DEFAULT_PROFILE["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+     except (KeyError, ArithmeticError, TypeError, ValueError):
+@@ -123,6 +129,8 @@ def enter(db, st, spec, sig, q, observation=None):
+             observation["paper_entry_reason"] = reason
+         return False
+
++    if spec.get("exit_mode") == signal_outbox.SWEEP_BRACKET:
++        return decline("sweep_bracket_requires_bybit_live")
+     side = sig["side"]
+     receipt = sig["receipts"][side]
+     if q["event"] < receipt["available_at"]:
+@@ -358,6 +366,7 @@ def cycle(db, feed, root, gate=None):
+     def selected(policy):
+         return ((policy["lastCommand"] or {}).get("action") != "reset"
+                 and campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
++                and (research.get("exitMode") != signal_outbox.SWEEP_BRACKET or policy.get("paperEntries") is False)
+                 and same_profile(policy.get("researchProfile"), research))
+
+     policy = gate.policy() if gate else DEFAULT
+@@ -483,7 +492,7 @@ def cycle(db, feed, root, gate=None):
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {"sweep_bracket_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+index 309aef04cb37f26b96b938d03573e082e8f4617c..483f94052fdab73f6efeaadee25fce7abd0a639e 100644
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -4,6 +4,9 @@ import json
+ from decimal import Decimal, localcontext
+
+
++SWEEP_BRACKET = "sweep_wick_3r"
++
++
+ def attach(db, root):
+     if any(name == "live_signals" for _, name, _ in db.execute("PRAGMA database_list")):
+         return
+@@ -57,6 +60,7 @@ def variant(spec, enrolled):
+     return {
+         "strategy_id": spec["strategy_id"],
+         "hold_bars": spec["hold_bars"],
++        **({"exit_mode": spec["exit_mode"]} if spec.get("exit_mode") is not None else {}),
+         "net_gains_usdt": str(spec["net_gains_usdt"]),
+         "net_losses_usdt": str(spec["net_losses_usdt"]),
+         "profit_factor": str(pf),
+@@ -65,6 +69,25 @@ def variant(spec, enrolled):
+     }
+
+
++def exit_terms(spec, signal, receipt, variants):
++    mode = spec.get("exit_mode")
++    if mode is None and all(v.get("exit_mode") is None for v in variants):
++        return {}
++    if (mode != SWEEP_BRACKET or spec["hold_bars"] is not None or not variants or
++            any(v.get("exit_mode") != mode or v["hold_bars"] is not None for v in variants)):
++        raise ValueError("Inconsistent exit model for this Bybit receipt.")
++    features = receipt["features"]
++    wick = features["sweep_stop_price"]
++    if features.get("exit_mode") != mode or not isinstance(wick, str):
++        raise ValueError("Missing sweep stop from the original decision.")
++    stop, close, tick = (Decimal(str(n)) for n in (wick, signal["bybit_reference_price"], spec["tick_size"]))
++    if not all(n.is_finite() and n > 0 for n in (stop, close, tick)) or stop % tick or close % tick:
++        raise ValueError("Invalid closed candle price or stop tick for the Bybit receipt.")
++    if not (stop < close if signal["side"] == "long" else stop > close):
++        raise ValueError("Sweep stop is on the wrong side of the closed candle.")
++    return {"exit_mode": mode, "sweep_stop_price": wick}
++
++
+ def record(db, spec, signal, variants):
+     """Called within the transaction that inserts the original upstream receipt."""
+     key = (spec["campaign_id"], spec["symbol"], signal["bar_end"], signal["entry_key"])
+@@ -104,6 +127,7 @@ def record(db, spec, signal, variants):
+                 "price_basis": "LAST",
+                 "perspective": "as_known",
+                 "side": side,
++                **exit_terms(spec, signal, receipt, variants),
+                 "available_at_ms": at,
+                 "valid_until_ms": expiry,
+                 **({"entry_window_seconds": window} if window is not None else {}),
+diff --git a/monitor/test_sweep_bracket.py b/monitor/test_sweep_bracket.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..04880e638ef41f2edfc4b38f63917e9bc2bd987b
+--- /dev/null
++++ b/monitor/test_sweep_bracket.py
+@@ -0,0 +1,109 @@
++"""A live sweep admits only the exact Factory exit and persists the signal-bar wick."""
++from contextlib import nullcontext
++from decimal import Decimal
++import json
++from pathlib import Path
++import sqlite3
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++from factory.candidates import build_candidate
++from market import Feed, STEP
++import paper
++from ops.control_state import DEFAULT
++from research_profile import DEFAULT_PROFILE, campaign_id
++import signal_outbox
++from strategy_rules import Decision
++from test_shared_entries import CATALOG, END, Feed as FixtureFeed, spec
++
++
++MODE = "sweep_wick_3r"
++
++
++def bracket_row():
++    row = dict(spec(), hold_bars=None, exit_mode=MODE, entry_window_seconds=120)
++    strategy = build_candidate(row["symbol"], None, row["fixed_quote_usdt"], None, None)
++    return dict(row, strategy_id=strategy.name, strategy_def=strategy.model_dump(mode="json"))
++
++
++class MonitorBracketTest(unittest.TestCase):
++    def test_rejects_timed_or_altered_strategy_and_paper_entry(self):
++        research = dict(DEFAULT_PROFILE, exitMode=MODE)
++        row = bracket_row()
++        self.assertTrue(paper.approval(row, row["campaign_id"], research))
++        self.assertFalse(paper.approval(row, row["campaign_id"], DEFAULT_PROFILE))
++        for change in ({"strategy_id": "other"}, {"strategy_def": spec()["strategy_def"]},
++                       {"hold_bars": 8}, {"exit_mode": None}, {"technical_rule": {"indicator": "EMA"}}):
++            with self.subTest(change=change):
++                self.assertFalse(paper.approval({**row, **change}, row["campaign_id"], research))
++        observation = {}
++        self.assertFalse(paper.enter(None, {}, row, {}, {}, observation))
++        self.assertEqual(observation["paper_entry_reason"], "sweep_bracket_requires_bybit_live")
++
++    def test_live_profile_enrolls_and_paper_profile_cannot_enroll(self):
++        profile = dict(DEFAULT_PROFILE, exitMode=MODE, entryWindowSeconds=120)
++        ident = campaign_id(CATALOG, profile)
++        row = dict(bracket_row(), campaign_id=ident)
++        snapshot = dict(campaign_id=ident, approved=[row], profile=dict(
++            catalog_id=CATALOG, rule_version=row["rule_version"], research_profile=profile))
++        for paper_entries in (False, True):
++            with self.subTest(paper_entries=paper_entries), TemporaryDirectory() as folder:
++                root = Path(folder)
++                db = sqlite3.connect(":memory:")
++                self.addCleanup(db.close)
++                (root / "factory.json").write_text(json.dumps(snapshot))
++                policy = dict(DEFAULT, researchProfile=profile, paperEntries=paper_entries)
++                with patch.object(paper, "DEFAULT", policy), patch.object(paper, "milliseconds", return_value=END+500):
++                    status = paper.cycle(db, FixtureFeed(), root)
++                self.assertEqual(status["errors"], [])
++                self.assertEqual(status["sweep_bracket_protocol"], 1)
++                self.assertEqual(status["approved_count"], int(not paper_entries))
++                self.assertEqual(db.execute("SELECT count(*) FROM live_signals.producer_enrollment").fetchone()[0],
++                                 int(not paper_entries))
++
++    def test_candle_extreme_is_bound_to_receipt_and_published_once_for_each_direction(self):
++        row = bracket_row()
++        at = END + 120_000
++        model = {"journal": object(), "identity": ("listing", 0), "volume": 1,
++                 "candle": SimpleNamespace(start_ms=END-STEP, end_ms=END,
++                                           open=Decimal("100.2"), high=Decimal("107.0"),
++                                           low=Decimal("94.1"), close=Decimal("100.0"))}
++        member = signal_outbox.variant(row, END-1)
++        for side, wick in (("long", "94.1"), ("short", "107.0")):
++            with self.subTest(side=side), TemporaryDirectory() as folder:
++                db = sqlite3.connect(":memory:")
++                self.addCleanup(db.close)
++                paper.ledger(db)
++                signal_outbox.attach(db, Path(folder))
++                feed = Feed(db)
++                self.addCleanup(feed.close)
++                feed.catalog = SimpleNamespace(activate=lambda *_, **kw: nullcontext())
++                db.execute("INSERT INTO observed_bars VALUES(?,?,?,?)", (row["symbol"], END-STEP, "[]", at-1))
++                raw = {s: Decision("PASS" if s == side else "FAIL", (), "upstream-" + s, at, at+1, (), {})
++                       for s in ("long", "short")}
++                fake_model = dict(model)
++                key, definition = paper.entry_definition(row)
++                with (patch("market.milliseconds", return_value=at), patch.object(feed, "capture"),
++                      patch.object(feed, "advance_model", return_value=fake_model),
++                      patch("strategy_rules.evaluate_pair", return_value=raw) as sweep):
++                    producer = dict(row, strategy_def=definition)
++                    signal = paper.shared_signal(db, feed, producer, END, key, [member], paper_entries=False)
++                    self.assertEqual(signal, paper.shared_signal(db, feed, producer, END, key, [member], paper_entries=False))
++                    sweep.assert_called_once()
++                event, = [json.loads(payload) for payload, in db.execute("SELECT payload FROM live_signals.live_signal_events")]
++                receipt = signal["receipts"][side]
++                self.assertEqual((event["exit_mode"], event["sweep_stop_price"], event["side"]), (MODE, wick, side))
++                self.assertEqual(event["bybit_reference_price"], "100.0")
++                self.assertEqual((event["valid_until_ms"], event["entry_receipt_id"], event["side_receipt_id"]),
++                                 (at+1, signal["entry_receipt_id"], receipt["id"]))
++                self.assertEqual(receipt["features"]["sweep_receipt_id"], "upstream-" + side)
++                self.assertNotEqual(receipt["id"], "upstream-" + side)
++                self.assertEqual((event["eligible_strategies"][0]["exit_mode"], member["hold_bars"]), (MODE, None))
++                for invalid in ("100.0", "94.15" if side == "long" else "107.02", "NaN"):
++                    with self.assertRaises(ValueError):
++                        signal_outbox.exit_terms(row, signal, dict(receipt, features={"exit_mode": MODE,
++                                                 "sweep_stop_price": invalid}), [member])
++                with self.assertRaises(ValueError):
++                    signal_outbox.exit_terms(row, signal, receipt, [dict(member, hold_bars=8)])
+diff --git a/ops/control.py b/ops/control.py
+index f2fc4f5f307f9cd8ba49e32fdf70c423ba94def5..b1ddae6d6378af33e80567159c9dd38b6d8370c5 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -248,7 +248,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -328,6 +328,9 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+             factory = read_json(root / "factory.json")
+             period = command["periodEnd"]
+             same = same_research(old)
++            bracket = command["profile"].get("exitMode") == "sweep_wick_3r"
++            if bracket and command.get("paperEntries", True):
++                return 400, "Sweep wick 3R requires a live Bybit destination."
+             today = datetime.now(timezone.utc).date().isoformat()
+             if period > today:
+                 return 400, "The exclusive UTC end must not be in the future."
+@@ -350,6 +353,8 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 if not active_lock(root / lockfile):
+                     continue
+                 info = read_json(root / heartbeat)
++                if bracket and info.get("sweep_bracket_protocol") != 1:
++                    return 409, f"The running {name} must load support for sweep wick 3R exits."
+                 if "runId" in command["profile"] and info.get("campaign_run_protocol") != 1:
+                     return 409, f"The running {name} must load support for independent research runs."
+                 live_version = command["profile"].get("livePolicyVersion")
+diff --git a/research_profile.py b/research_profile.py
+index f8965ac1cff39852db7fc8446b878c8901eac3b5..8fec21c372492c2f7fafa70bc5e7ac619e570252 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -5,6 +5,8 @@ import re
+ from decimal import Decimal
+ from uuid import UUID
+
++from sweep_bracket import EXIT_MODE
++
+ PRESET = "zustmme.bybit.pivot_sweep.v5"
+ FEE_BPS = 5.5
+ SLIPPAGE_BPS = 2
+@@ -53,6 +55,11 @@ TECHNICAL_SCHEMA = {
+
+ def research_options(raw):
+     options = {}
++    if "exitMode" in raw:
++        mode = raw.pop("exitMode")
++        if mode != EXIT_MODE or "technicalSearch" in raw:
++            raise ValueError("sweep_wick_3r uses only the QuantInsight sweep.")
++        options["exitMode"] = mode
+     if "maxPositions" in raw:
+         positions = raw.pop("maxPositions")
+         if type(positions) is not int or not 1 <= positions <= MAX_POSITION_LIMIT:
+@@ -183,6 +190,8 @@ def capabilities():
+                                  "description": "Máximo de posições simultâneas na carteira paper ou conta live selecionada. Em live, o padrão é 1."},
+                 "drawdownComparison": {"type": "string", "enum": ["lt", "lte"]},
+                 "technicalSearch": TECHNICAL_SCHEMA,
++                "exitMode": {"type": "string", "const": EXIT_MODE,
++                             "description": "Saída exclusiva por stop no pavio e alvo fixo de 3R a partir do fill. Usar somente com a entrada sweep."},
+                 "requireLeverage10x": {"type": "boolean"},
+                 "factoryCpuCores": {"type": "integer", "minimum": 1, "maximum": 8},
+             },
+@@ -194,6 +203,7 @@ def capabilities():
+         "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "mercados sem dados disponíveis no worker"],
+         "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "maxLeverage": DEFAULT_MAX_LEVERAGE,
+                       "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
++        "exits": "Na ausência de exitMode, as variantes saem após 8 ou 16 barras. sweep_wick_3r usa a mínima LAST do candle de sinal para stop da compra ou máxima para venda, alvo fixo de 3R a partir da entrada executada e cancelamento da proteção restante. No replay, gaps usam a abertura e conflito intrabar usa stop primeiro.",
+         "sizing": ("No backtest, RiskConfig.fixed_quote usa fixedQuoteUsdt por entrada. Em live, com maxPositions maior que 1, "
+                    "o Syfra divide o orçamento autorizado em parcelas iguais entre as posições. Cada ordem também respeita "
+                    "o nominal fixedQuoteUsdt. O orçamento autorizado é limitado pelo saldo disponível na autorização."),
+diff --git a/sweep_bracket.py b/sweep_bracket.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7be669a390994cbeea85ef70fe9373a2ff83a0a6
+--- /dev/null
++++ b/sweep_bracket.py
+@@ -0,0 +1,44 @@
++"""Fixed QuantInsight sweep-wick bracket shared by the Factory and Monitor."""
++from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
++
++EXIT_MODE = "sweep_wick_3r"
++
++
++def levels(side, entry, wick, tick):
++    """Return fixed (stop, target) in tick units, rounding a fractional target away from entry."""
++    entry, wick, tick = (Decimal(str(x)) for x in (entry, wick, tick))
++    if (side not in ("long", "short") or not all(x.is_finite() and x > 0 for x in (entry, wick, tick))
++            or wick % tick != 0):
++        raise ValueError("Invalid sweep bracket side, price or tick.")
++    risk = entry - wick if side == "long" else wick - entry
++    if risk <= 0:
++        raise ValueError("The executed entry is on the wrong side of the sweep wick.")
++    target = entry + 3 * risk if side == "long" else entry - 3 * risk
++    rounding = ROUND_CEILING if side == "long" else ROUND_FLOOR
++    target = (target / tick).to_integral_value(rounding=rounding) * tick
++    if target <= 0:
++        raise ValueError("The 3R target is outside the instrument's positive price range.")
++    return wick, target
++
++
++def exit_touch(side, bar_open, high, low, stop, target):
++    """Resolve LAST-price triggers in a closed bar. Its opening print precedes the two extremes."""
++    if side == "long":
++        if bar_open <= stop:
++            return "stop_loss", bar_open
++        if bar_open >= target:
++            return "take_profit", bar_open
++        stop_hit, target_hit = low <= stop, high >= target
++    elif side == "short":
++        if bar_open >= stop:
++            return "stop_loss", bar_open
++        if bar_open <= target:
++            return "take_profit", bar_open
++        stop_hit, target_hit = high >= stop, low <= target
++    else:
++        raise ValueError("Unknown bracket side.")
++    if stop_hit:
++        return "stop_loss", stop
++    if target_hit:
++        return "take_profit", target
++    return None

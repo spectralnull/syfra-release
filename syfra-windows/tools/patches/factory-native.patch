@@ -1,0 +1,75 @@
+--- a/ops/cpu_list.py
++++ b/ops/cpu_list.py
+@@ -3,7 +3,41 @@
+ import sys
+ from pathlib import Path
+ 
++def windows_cores():
++    import ctypes
++    from ctypes import wintypes
++
++    class Core(ctypes.Structure):
++        # SYSTEM_LOGICAL_PROCESSOR_INFORMATION, Windows x64.
++        _fields_ = [("mask", ctypes.c_size_t), ("relation", wintypes.DWORD),
++                    ("detail", ctypes.c_ulonglong * 2)]
++
++    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
++    kernel.GetCurrentProcess.restype = wintypes.HANDLE
++    kernel.GetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t),
++                                              ctypes.POINTER(ctypes.c_size_t)]
++    allowed, system = ctypes.c_size_t(), ctypes.c_size_t()
++    if not kernel.GetProcessAffinityMask(kernel.GetCurrentProcess(), ctypes.byref(allowed), ctypes.byref(system)):
++        raise ctypes.WinError(ctypes.get_last_error())
++    query = kernel.GetLogicalProcessorInformation
++    query.argtypes = [ctypes.POINTER(Core), ctypes.POINTER(wintypes.DWORD)]
++    size = wintypes.DWORD()
++    if query(None, ctypes.byref(size)) or ctypes.get_last_error() != 122:
++        raise ctypes.WinError(ctypes.get_last_error())
++    cores = (Core * (size.value // ctypes.sizeof(Core)))()
++    if not query(cores, ctypes.byref(size)):
++        raise ctypes.WinError(ctypes.get_last_error())
++    selected = []
++    for core in cores:
++        mask = core.mask & allowed.value
++        if core.relation == 0 and mask:
++            selected.append((mask & -mask).bit_length() - 1)
++    return sorted(selected)
++
++
+ def physical_cpus():
++    if os.name == "nt":
++        return windows_cores()
+     cores = {}
+     for cpu in sorted(os.sched_getaffinity(0)):
+         group = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+--- a/factory/market.py
++++ b/factory/market.py
+@@ -18,7 +18,8 @@
+     opener = gzip.open if path.suffix == ".gz" else open
+     with opener(tmp, "wt", encoding="utf-8") as stream:
+         json.dump(obj, stream, ensure_ascii=False, allow_nan=False, default=str, separators=(",", ":"))
+-    os.replace(tmp, path)
++    from ops.state_io import replace_snapshot
++    replace_snapshot(tmp, path)
+ 
+ 
+ def load(path):
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -4,6 +4,7 @@
+ from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+ from datetime import datetime, timezone
+ from decimal import Decimal
++from importlib.metadata import version
+ import fcntl
+ import hashlib
+ import os
+@@ -86,7 +87,7 @@
+                 exact_leverage=effective.get("requireLeverage10x", False), max_positions=effective.get("maxPositions", 1),
+                 exit_mode=exit_mode),
+                 **({"research_profile": effective} if requested is not None else {}),
+-                venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
++                venue="Bybit Linear", quote="USDT", source=f"QuantInsight / AlgoMaker {version('mm-engine')}",
+                 initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
+                 fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                 **({"exit_mode": exit_mode} if exit_mode else {}),

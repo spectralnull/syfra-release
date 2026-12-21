@@ -1,0 +1,80 @@
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -19,6 +19,7 @@
+ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_record
+ from strategy_rules import RULE_ID, RULE_HASH, RULE_CONFIG, SOURCE, required_source
+ 
++from ops.state_io import replace_snapshot
+ from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits
+ from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile
+ 
+@@ -694,8 +695,8 @@
+                         status["errors"].extend(issues[:15])
+                     status["wallet_id"] = wallet_id
+                     tmp = dest / "status.json.tmp"
+-                    tmp.write_text(json.dumps(status, ensure_ascii=False, allow_nan=False))
+-                    os.replace(tmp,dest / "status.json")
++                    tmp.write_text(json.dumps(status, ensure_ascii=False, allow_nan=False), encoding="utf-8")
++                    replace_snapshot(tmp, dest / "status.json")
+                     if selected == wallet_id:
+                         portfolio = status
+                     else:
+@@ -704,8 +705,8 @@
+                         portfolio.update(wallet_id=selected, status="degraded" if issues else "running",
+                                          campaign_id=None, approved_count=0)
+                     tmp = dest / "portfolio.json.tmp"
+-                    tmp.write_text(json.dumps(portfolio, ensure_ascii=False, allow_nan=False))
+-                    os.replace(tmp, dest / "portfolio.json")
++                    tmp.write_text(json.dumps(portfolio, ensure_ascii=False, allow_nan=False), encoding="utf-8")
++                    replace_snapshot(tmp, dest / "portfolio.json")
+                 if config.once:
+                     return
+                 # Wake just after the UTC boundary to observe the close inside the QI decision deadline.
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -7,6 +7,7 @@
+ import sqlite3
+ import time
+ 
++from ops.state_io import replace_snapshot
+ from research_profile import normalize_profile, same_profile
+ 
+ DEFAULT = dict(revision=0, intent=None, periodEnd=None, resumeAfterMs=0, lastCommand=None)
+@@ -170,7 +171,7 @@
+ 
+ def read_json(path):
+     try:
+-        return json.loads(path.read_text())
++        return json.loads(path.read_bytes())
+     except FileNotFoundError:
+         return {}
+ 
+@@ -178,8 +179,8 @@
+ def atomic_json(path, value):
+     import os
+     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+-    with tmp.open("w") as stream:
++    with tmp.open("w", encoding="utf-8") as stream:
+         json.dump(value, stream, allow_nan=False)
+         stream.flush()
+         os.fsync(stream.fileno())
+-    os.replace(tmp, path)
++    replace_snapshot(tmp, path)
+--- /dev/null
++++ b/ops/state_io.py
+@@ -0,0 +1,15 @@
++"""Publish a complete local snapshot while Windows readers briefly hold its handle."""
++import os
++import time
++
++
++def replace_snapshot(source, destination):
++    for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
++        try:
++            os.replace(source, destination)
++            return
++        except OSError as error:
++            # ReplaceFile/MoveFileEx can report access denied for an open destination.
++            if delay is None or getattr(error, "winerror", None) not in (5, 32, 33):
++                raise
++            time.sleep(delay)

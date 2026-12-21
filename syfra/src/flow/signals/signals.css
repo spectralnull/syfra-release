@@ -1,0 +1,482 @@
+.sig-tape {
+  container: signal-tape / inline-size;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  font-size: 11px;
+  color: var(--text);
+  background: var(--surface);
+}
+.sig-view-switch {
+  display: flex;
+  align-items: center;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  padding-inline: 7px;
+  gap: 2px;
+}
+.sig-view-switch button {
+  padding: 6px 7px;
+  color: var(--sub);
+  border-bottom: 2px solid transparent;
+  font-size: 11px;
+}
+.sig-view-switch button[aria-pressed='true'] {
+  color: var(--orange);
+  border-color: var(--orange);
+}
+.sig-toolbar,
+.sig-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 6px 10px;
+}
+.sig-toolbar {
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--line);
+  background: #15191d;
+}
+.sig-search,
+.sig-toolbar select,
+.sig-hold {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--sub);
+  font-size: 10px;
+}
+.sig-search {
+  flex: 1 1 100px;
+  max-width: 31ch;
+  min-width: 0;
+}
+.sig-search svg {
+  flex: none;
+}
+.sig-search:focus-within {
+  border-color: var(--orange);
+}
+.sig-search input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 10px;
+}
+.sig-search input::placeholder {
+  color: var(--dim);
+}
+.sig-toolbar select {
+  display: block;
+  padding: 0 3px 0 5px;
+}
+.sig-hold {
+  margin-left: auto;
+  background: #1a2024;
+}
+.sig-hold:hover:enabled {
+  color: var(--text);
+  border-color: var(--sub);
+}
+.sig-hold[data-paused='true'] {
+  color: var(--orange);
+  border-color: #795237;
+}
+.sig-problem {
+  flex: none;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  color: var(--orange);
+  font-size: 10px;
+}
+.sig-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  overflow-anchor: none;
+}
+.sig-tape table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+}
+.sig-tape th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #1a2024;
+  color: var(--sub);
+  font-size: 9px;
+  font-weight: 400;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.sig-tape th,
+.sig-event td {
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+.sig-tape th:first-child,
+.sig-event td:first-child {
+  padding-left: 10px;
+}
+.sig-at {
+  width: 75px;
+}
+.sig-direction {
+  width: 67px;
+}
+.sig-symbol {
+  width: 23%;
+}
+.sig-tape .sig-price {
+  width: 23%;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sig-event time {
+  white-space: nowrap;
+  color: var(--sub);
+  font-size: 10px;
+}
+.sig-event time small,
+.sig-narrow-strategy {
+  display: block;
+  color: var(--dim);
+  font-size: 9px;
+}
+.sig-event:hover,
+.sig-event:focus-within,
+.sig-event[data-expanded='true'] {
+  background: #192329;
+}
+.sig-contract,
+.sig-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  max-width: 100%;
+}
+.sig-contract strong,
+.sig-strategy span,
+.sig-narrow-strategy {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sig-contract svg {
+  width: 10px;
+  flex: none;
+  color: var(--dim);
+}
+.sig-contract[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+  color: var(--cyan);
+}
+.sig-contract strong {
+  font-weight: 500;
+}
+.sig-side {
+  font-size: 10px;
+}
+.sig-side[data-side='long'] {
+  color: var(--green);
+}
+.sig-side[data-side='short'] {
+  color: var(--red);
+}
+.sig-narrow-strategy {
+  display: none;
+}
+.sig-strategy span {
+  display: inline-block;
+  max-width: calc(100% - 2.8ch);
+  vertical-align: middle;
+}
+.sig-strategy span:only-child {
+  max-width: 100%;
+}
+.sig-strategy small {
+  margin-left: 4px;
+  color: var(--cyan);
+}
+.sig-detail td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  border-left: 2px solid var(--cyan);
+  background: #141c21;
+}
+.sig-detail dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 10px;
+}
+.sig-detail dt {
+  color: var(--sub);
+}
+.sig-detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sig-rule {
+  display: block;
+  color: var(--sub);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sig-mobile-time {
+  display: none;
+}
+.sig-evaluations .sig-event td {
+  vertical-align: top;
+}
+.sig-outcome {
+  display: grid;
+  gap: 2px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+}
+.sig-outcome b {
+  font-size: 10px;
+  color: var(--text);
+  font-weight: 600;
+}
+.sig-outcome[data-status='PASS'] b {
+  color: var(--green);
+}
+.sig-outcome[data-status='UNAVAILABLE'] b {
+  color: var(--orange);
+}
+.sig-outcome span {
+  font-size: 10px;
+  line-height: 1.45;
+}
+.sig-evidence {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.sig-evidence section {
+  min-width: 0;
+}
+.sig-evidence h4 {
+  margin: 0 0 4px;
+  font: inherit;
+  font-size: 10px;
+  color: var(--cyan);
+}
+.sig-evidence h4 span {
+  margin-left: 5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.sig-entry-evidence,
+.sig-side-receipts {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.sig-side-receipts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+  gap: 10px;
+}
+.sig-receipt dl {
+  margin-top: 6px;
+}
+.sig-execution ul {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.sig-execution p {
+  margin: 2px 0 0;
+  font-size: 10px;
+  overflow-wrap: anywhere;
+}
+.sig-execution-result {
+  padding: 4px 0;
+}
+.sig-execution-result + .sig-execution-result {
+  border-top: 1px dotted var(--line);
+}
+.sig-execution-result small,
+.sig-execution-result strong {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.sig-execution-result small {
+  font-size: 10px;
+  color: var(--sub);
+  margin-bottom: 3px;
+}
+.sig-execution-result strong {
+  font-weight: 500;
+  color: var(--text);
+}
+.sig-execution-result p {
+  color: var(--sub);
+}
+.sig-execution-result dl:not(:empty) {
+  margin-top: 4px;
+}
+.sig-detail-error,
+.sig-execution-result:is([data-status='not_sent'], [data-status='declined'], [data-status='partial'], [data-status='pending'])
+  strong {
+  color: var(--orange);
+}
+.sig-execution-result[data-status='opened'] strong {
+  color: var(--green);
+}
+.sig-execution-result[data-status='awaiting_depth'] strong,
+.sig-execution-result[data-status='awaiting_quote'] strong {
+  color: var(--cyan);
+}
+.sig-empty {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 18px 12px;
+  color: var(--sub);
+}
+.sig-empty svg {
+  flex: none;
+  color: var(--cyan);
+  margin-top: 2px;
+}
+.sig-empty[data-problem='true'] svg {
+  color: var(--orange);
+}
+.sig-empty p {
+  margin: 0;
+}
+.sig-foot {
+  min-height: 26px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 9px;
+}
+.sig-venue {
+  color: var(--cyan);
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.sig-campaign {
+  min-width: 0;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sig-heartbeat {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.sig-heartbeat svg {
+  color: var(--cyan);
+}
+.sig-heartbeat[data-late='true'],
+.sig-heartbeat[data-late='true'] svg {
+  color: var(--orange);
+}
+.sig-pagination {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+  color: var(--sub);
+}
+.sig-pagination button {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--line);
+}
+.sig-pagination button:enabled:hover {
+  color: var(--orange);
+}
+.sig-heartbeat + .sig-pagination {
+  margin-left: 0;
+}
+@container signal-tape (max-width: 530px) {
+  .sig-symbol {
+    width: 29%;
+  }
+  .sig-tape .sig-price {
+    width: 0;
+    padding: 0;
+    overflow: hidden;
+    visibility: hidden;
+  }
+  .sig-evaluations .sig-at,
+  .sig-evaluations .sig-time-cell {
+    width: 0;
+    padding: 0;
+    overflow: hidden;
+    visibility: hidden;
+  }
+  .sig-mobile-time {
+    display: block;
+  }
+  .sig-mobile-time small {
+    display: inline;
+    margin-left: 3px;
+  }
+  .sig-evaluations .sig-symbol {
+    width: 33%;
+  }
+}
+@container signal-tape (max-width: 390px) {
+  .sig-toolbar {
+    gap: 5px;
+    padding-inline: 6px;
+  }
+  .sig-tape .sig-strategy {
+    width: 0;
+    padding: 0;
+    overflow: hidden;
+    visibility: hidden;
+  }
+  .sig-narrow-strategy {
+    display: block;
+    padding-left: 13px;
+  }
+  .sig-symbol {
+    width: auto;
+  }
+  .sig-foot {
+    flex-wrap: wrap;
+    column-gap: 5px;
+  }
+  .sig-campaign {
+    flex: 1;
+  }
+}

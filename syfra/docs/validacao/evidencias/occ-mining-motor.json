@@ -1,0 +1,154 @@
+{
+  "id": "4b9b15ac10dc9a4ae81720225b693fa6dc5989b89a939da0c6480cd0c3bd044f",
+  "schema": 1,
+  "version": "0.0.219",
+  "catalog": true,
+  "mcp": [
+    "capacidades",
+    "chip",
+    "destinos_listar"
+  ],
+  "authorization": "none",
+  "modules": {
+    "backtest": {
+      "importable": true,
+      "methods": [
+        "backtest.run"
+      ],
+      "mcp": [],
+      "syfra": "research.databank_factory (ID)",
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "run_backtest_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "747084d097a6b6bbaab1df1f67c7395bc9bba194807709d183602c770b25955b",
+      "premiumOnly": false
+    },
+    "generator": {
+      "importable": true,
+      "methods": [
+        "generator.preflight",
+        "generator.run",
+        "generator.status"
+      ],
+      "mcp": [],
+      "syfra": null,
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "generator_run_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "61b7c22f18ef6c44b1c25d914a26a20c142b14fce61eec7d75735a1d838a0a1f",
+      "premiumOnly": false
+    },
+    "optimizer": {
+      "importable": true,
+      "methods": [
+        "optimizer.run"
+      ],
+      "mcp": [],
+      "syfra": null,
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "optimizer_run_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "8c93b8e416b199b07738f7959c1dde6cc697ba43941fa8437f4027feaa46d618",
+      "premiumOnly": false
+    },
+    "robustness": {
+      "importable": true,
+      "methods": [
+        "robustness.run",
+        "robustness.deflacao"
+      ],
+      "mcp": [],
+      "syfra": null,
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "robustness_run_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "e923c9037c1bf0168774df871fb292f958cb1f4b1f808ede0fe6312146ba075d",
+      "premiumOnly": false
+    },
+    "walkforward": {
+      "importable": true,
+      "methods": [
+        "walkforward.run",
+        "walkforward.matrix"
+      ],
+      "mcp": [],
+      "syfra": null,
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "walkforward_run_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "9b5866f3e25d82e9405d1b55535865d8d799b496be4566306afef5a1015ea1a1",
+      "premiumOnly": false
+    },
+    "montecarlo": {
+      "importable": true,
+      "methods": [
+        "montecarlo.run"
+      ],
+      "mcp": [],
+      "syfra": null,
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "montecarlo_run_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "d02bbbf1a5c812601e2bda6107c83080dce3b6772390c6f34611209d3f0acb31",
+      "premiumOnly": false,
+      "dailyBlocks": [
+        "pl_diario",
+        "initial",
+        "n_sims",
+        "bloco_dias",
+        "return_samples",
+        "rnd",
+        "base_metrics",
+        "progress",
+        "seed"
+      ]
+    },
+    "portfolio": {
+      "importable": true,
+      "methods": [
+        "portfolio.run",
+        "portfolio.split",
+        "portfolio.montecarlo",
+        "portfolio.estrutura",
+        "portfolio.dimensionar"
+      ],
+      "mcp": [],
+      "syfra": null,
+      "entitlement": true,
+      "job": "not-run",
+      "entry": "portfolio_run_rpc",
+      "parameters": [
+        "params",
+        "progress"
+      ],
+      "apiSha256": "05619a571c87407a15d6a9fddc6457c85ee53d80ac71773dce8d942b91fea584",
+      "premiumOnly": false
+    }
+  },
+  "panelActive": true,
+  "miningAllowed": true
+}

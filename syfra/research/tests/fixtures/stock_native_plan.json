@@ -1,0 +1,81 @@
+{
+  "preset": "algomaker.native@1.0.0",
+  "nativeStrategy": {
+    "indicators": [
+      {
+        "id": "avg",
+        "code": "EMA",
+        "params": {
+          "source": "close",
+          "period": 5
+        }
+      },
+      {
+        "id": "momentum",
+        "code": "RSI",
+        "params": {
+          "period": 7
+        }
+      }
+    ],
+    "entry_long": {
+      "kind": "and",
+      "children": [
+        {
+          "kind": "cmp",
+          "op": ">",
+          "left": {
+            "kind": "series",
+            "field": "close"
+          },
+          "right": {
+            "kind": "ref",
+            "id": "avg",
+            "output": "value"
+          }
+        },
+        {
+          "kind": "crossover",
+          "left": {
+            "kind": "ref",
+            "id": "momentum",
+            "output": "value"
+          },
+          "right": {
+            "kind": "const",
+            "value": 50
+          }
+        }
+      ]
+    },
+    "exit_long": {
+      "kind": "crossunder",
+      "left": {
+        "kind": "ref",
+        "id": "momentum",
+        "output": "value"
+      },
+      "right": {
+        "kind": "const",
+        "value": 50
+      }
+    },
+    "warmupBars": 16
+  },
+  "exitMode": "signal_exit",
+  "initialCapitalUsdt": 200,
+  "minProfitFactorExclusive": 1.2,
+  "maxDrawdownPctInclusive": 20,
+  "startMs": 1797523200000,
+  "endMs": 1797552000000,
+  "costs": {
+    "bybit": {
+      "feeBps": 5.5,
+      "slippageBps": 2
+    },
+    "bingx": {
+      "feeBps": 5,
+      "slippageBps": 2
+    }
+  }
+}

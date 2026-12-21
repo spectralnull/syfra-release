@@ -1,0 +1,17 @@
+artifacts/
+__pycache__/
+*.pyc
+.venv/
+*.whl
+*.env
+*.sqlite3*
+.env.*
+!.env.example
+.state/
+*.token
+accounts.json
+accounts-bybit.json
+configs.md
+/deployment/evidence/*.json
+/scripts/position-alerts/backend-id.txt
+/syfra.exe

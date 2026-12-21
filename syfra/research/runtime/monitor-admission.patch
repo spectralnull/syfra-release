@@ -1,0 +1,491 @@
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -19,7 +19,7 @@
+ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_record
+ from strategy_rules import RULE_ID, RULE_HASH, RULE_CONFIG, SOURCE, required_source
+
+-from ops.control_state import ControlGate, DEFAULT, allows_entries
++from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits
+ from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile
+
+ D = Decimal
+@@ -335,9 +335,12 @@
+     return signal
+
+
+-def publication_groups(db, approved, campaign_id, end, errors):
++def publication_groups(db, approved, campaign_id, end, errors, *, admit=True):
+     members, definitions = {}, {}
+-    for spec, enrolled in signal_outbox.pending(db, campaign_id, approved, milliseconds(), end):
++    enrolled_specs = signal_outbox.pending(db, campaign_id, approved, milliseconds(), end)
++    if not admit:
++        return members, definitions
++    for spec, enrolled in enrolled_specs:
+         try:
+             key, definition = entry_definition(spec)
+             members.setdefault((spec["symbol"], key), []).append(signal_outbox.variant(spec, enrolled))
+@@ -423,13 +426,21 @@
+     policy = gate.policy() if gate else DEFAULT
+     if not selected(policy):
+         approved = []
+-    def entry_allowed(entry):
++    def entry_allowed(entry, *, already_admitted=False):
+         current = gate.policy() if gate else policy
+         return (selected(current) and entry["spec"]["campaign_id"] == campaign_id and
+-                allows_entries(current, entry["signal"]["bar_end"], campaign_end, research))
+-
+-    st = manage_entries(db, st, entry_allowed, gate, errors)
++                allows_entries(current, entry["signal"]["bar_end"], campaign_end, research,
++                               already_admitted=already_admitted))
++
++    def pending_allowed(entry):
++        return entry_allowed(entry, already_admitted=True)
++
++    st = manage_entries(db, st, pending_allowed, gate, errors)
+     end = milliseconds() // STEP * STEP
++
++    def publish_allowed(current):
++        return selected(current) and monitor_admits(current, end)
++
+     try:
+         feed.prepare(row["symbol"] for row in approved)
+     except Exception as e:
+@@ -437,12 +448,13 @@
+         ready = False
+     else:
+         ready = True
+-    members, definitions = publication_groups(db, approved if ready else (), campaign_id, end, errors)
++    members, definitions = publication_groups(db, approved if ready else (), campaign_id, end, errors,
++                                              admit=publish_allowed(policy))
+     signals, failed_entries = {}, set()
+     for spec in approved if ready else ():
+         if (st["positions"] or st.get("pending_entries")) and time.monotonic() - last_managed >= 10:
+             st = manage_positions(db, st, errors)
+-            st = manage_entries(db, st, entry_allowed, gate, errors)
++            st = manage_entries(db, st, pending_allowed, gate, errors)
+             last_managed = time.monotonic()
+         key = str(spec["campaign_id"]) + "/" + str(spec["strategy_id"])
+         if key not in st["enrolled"]:
+@@ -463,7 +475,7 @@
+             if group not in signals:
+                 try:
+                     signals[group] = shared_signal(db, feed, {**spec, "strategy_def": definition},
+-                                                   end, entry_key, members.get(group, ()), gate, selected,
++                                                   end, entry_key, members.get(group, ()), gate, publish_allowed,
+                                                    paper_entries=policy.get("paperEntries", True))
+                 except Exception:
+                     failed_entries.add(group)
+@@ -523,15 +535,15 @@
+         except Exception as error:
+             errors.append(f"Aquecimento dos pivôs: {str(error)[:180]}")
+     policy = gate.policy() if gate else policy
+-    admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" else
++    admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" or policy.get("monitorPaused") else
+                  "signals_only" if not policy.get("paperEntries", True) else
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     portfolio = portfolio_view(db, st, errors)
+     status = ("degraded" if errors or portfolio["equity_usdt"] is None else
+               "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
+-    return {**portfolio, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+-            "admission_after_ms":policy["resumeAfterMs"], "status":status,
++    return {**portfolio, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++            "admission_after_ms":max(policy["resumeAfterMs"], policy.get("monitorResumeAfterMs", 0)), "status":status,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
+             "approved_count":len(approved)}
+
+--- a/monitor/test_live_signals.py
++++ b/monitor/test_live_signals.py
+@@ -5,6 +5,7 @@
+ from tempfile import TemporaryDirectory
+ import unittest
+ from unittest.mock import patch
++from uuid import uuid4
+
+ from ops.control_state import ControlGate
+ from test_shared_entries import CATALOG, CAMPAIGN, END, Feed, spec
+@@ -21,6 +22,32 @@
+
+
+ class LivePublicationTest(unittest.TestCase):
++    def test_monitor_pause_enrolls_factory_approvals_and_reopens_only_on_a_new_close(self):
++        with TemporaryDirectory() as work, sqlite3.connect(":memory:") as db:
++            root = Path(work)
++            gate, feed = ControlGate(root), ReceiptFeed()
++            (root / "factory.json").write_text(json.dumps(dict(campaign_id=CAMPAIGN, approved=[spec()],
++                profile=dict(catalog_id=CATALOG, rule_version=RULE_ID))))
++            def command(action, at):
++                request = dict(action=action, requestId=str(uuid4()), expectedRevision=gate.policy()["revision"])
++                return gate.store(request, lambda _: None, lambda: None, lambda p: p, now=at)
++            def cycle(at):
++                feed.now = at
++                tick = {"event": at, "at": at, "last": "100", "mark": "100", "next_funding": END + 20 * STEP}
++                with patch.object(paper, "milliseconds", return_value=at), patch.object(paper, "quote", return_value=tick):
++                    return paper.cycle(db, feed, root, gate=gate)
++            command("start", END - 999)
++            command("pause-monitor", END - 500)
++            self.assertEqual(cycle(END + 500)["admission_state"], "blocked")
++            cycle(END + STEP + 500)
++            command("resume-monitor", END + STEP + 600)
++            self.assertFalse(cycle(END + STEP + 700)["fills"])
++            self.assertEqual(feed.calls, [])
++            fresh = cycle(END + 2 * STEP + 500)
++            self.assertEqual([fill["action"] for fill in fresh["fills"]], ["open"])
++            signals = db.execute("SELECT payload FROM live_signals.live_signal_events").fetchall()
++            self.assertEqual([json.loads(event)["bar_end_ms"] for event, in signals], [END + 2 * STEP])
++
+     def test_outbox_honors_long_windows_and_a_shorter_upstream_receipt(self):
+         with TemporaryDirectory() as work, sqlite3.connect(":memory:") as db:
+             signal_outbox.attach(db, Path(work))
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -1,18 +1,21 @@
+ """Loopback Syfra controller adapter and persistent systemd worker supervisor."""
+ import argparse
++from contextlib import nullcontext
+ from datetime import date, datetime, timezone
+ import gzip
+ import hashlib
+ import json
+ import os
+ from pathlib import Path
++import sqlite3
+ import subprocess
+ import sys
+ import time
+ from uuid import UUID, uuid4
+
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+-from ops.control_state import ControlGate, active_lock, atomic_json, read_json
++from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, read_json, valid_monitor_execution
++from monitor.wallets import NAME as WALLET_NAME, selection as wallet_selection, selection_lock as wallet_selection_lock
+ from ops.cpu_list import physical_cpus, select_cpus
+ from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+
+@@ -112,11 +115,15 @@
+     return True
+
+
++def current_factory_revision(policy, revision):
++    return type(revision) is int and policy.get("factoryRevision", policy["revision"]) <= revision <= policy["revision"]
++
++
+ def factory_ended(policy, data):
+     return (snapshot_matches(policy, data) and
+             (data.get("status") == "completed" or
+              (data.get("status") == "completed_with_errors" and
+-              data.get("applied_revision") == policy["revision"])))
++              current_factory_revision(policy, data.get("applied_revision")))))
+
+
+ def observed_campaign(root, accepted):
+@@ -146,13 +153,32 @@
+     return None
+
+
++def active_wallet(root):
++    try:
++        return wallet_selection(root / "monitor")[1]
++    except (ValueError, OSError, sqlite3.Error):
++        return None
++
++
++def monitor_control_supported(root, policy, campaign_id, paper, supervisor):
++    if policy.get("paperEntries", True):
++        wallet = paper.get("wallet_id")
++        if (not wallet or paper.get("monitor_methods_protocol") != 1 or
++                policy.get("paperWalletId", wallet) != wallet or active_wallet(root) != wallet):
++            return False
++    return bool(policy["intent"] and campaign_id and paper.get("campaign_id") == campaign_id and
++                paper.get("monitor_control_protocol") == 1 and young(paper.get("heartbeat_at")) and
++                supervisor.get("monitor_control_protocol") == 1 and young(supervisor.get("heartbeat")) and
++                active_lock(root / "monitor/monitor.lock") and active_lock(root / "control-supervisor.lock"))
++
++
+ def projection(root, policy, unavailable=None):
+     factory = read_json(root / "factory.json")
+     paper = read_json(root / "monitor/status.json")
+     supervisor = read_json(root / "control-runtime.json")
+     errors = supervisor.get("errors", {}) if supervisor.get("revision") == policy["revision"] else {}
+     failure = read_json(root / "control-factory-error.json")
+-    if failure.get("revision") == policy["revision"] and failure.get("reason"):
++    if current_factory_revision(policy, failure.get("revision")) and failure.get("reason"):
+         errors = dict(errors, factory=failure["reason"])
+     if supervisor and not active_lock(root / "control-supervisor.lock") and policy["intent"] and not unavailable:
+         # The controller endpoint still accepts retries when the supervisor is down.
+@@ -179,7 +205,8 @@
+     elif factory_live:
+         current = factory.get("applied_revision")
+         if intent == "pause":
+-            f = component("paused" if state == "paused" and current == rev else "pausing", revision=current)
++            f = component("paused" if state == "paused" and current_factory_revision(policy, current) else "pausing",
++                          revision=current)
+         else:
+             f = component("running" if correct_period and state == "running" and young(factory.get("updated_at"))
+                           else "starting", revision=current)
+@@ -205,17 +232,20 @@
+         admission = component("blocked", revision=rev)
+     elif executor_live and young(heartbeat) and rev == paper_rev:
+         admission = component(paper.get("admission_state", "unknown"), revision=rev)
+-    elif intent == "pause":
++    elif intent == "pause" or policy.get("monitorPaused"):
+         admission = component("pausing", revision=paper_rev)
+     else:
+         admission = component("warming" if intent else "unknown", revision=paper_rev)
+     campaign_id = factory.get("campaign_id") if correct_period or not policy.get("researchProfile") else None
+     if reset or (policy.get("lastResetRevision") and not correct_period):
+         campaign_id = None
++    wallet = policy.get("paperWalletId") or (paper.get("wallet_id") if policy.get("paperEntries", True) else None)
+     return dict(available=not unavailable, revision=rev, intent=intent, campaignId=campaign_id,
++                monitorPaused=policy.get("monitorPaused", False), monitorExecution=policy.get("monitorExecution"),
++                monitorControlSupported=monitor_control_supported(root, policy, campaign_id, paper, supervisor),
+                 lastResetRevision=policy.get("lastResetRevision", 0),
+                 researchProfile=policy.get("researchProfile"), paperEntries=policy.get("paperEntries", True),
+-                **({"paperWalletId":policy["paperWalletId"]} if "paperWalletId" in policy else {}),
++                **({"paperWalletId":wallet} if wallet else {}),
+                 lastCommand=policy["lastCommand"], periodEnd=None if reset else target or period_of(factory) or None,
+                 factory=f, executor=p, admission=admission, error=unavailable or errors.get("supervisor"))
+
+@@ -249,7 +279,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(monitor_control_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -301,6 +331,19 @@
+             if type(obj["paperEntries"]) is not bool:
+                 return 400, {"error": "paperEntries must be a boolean."}
+             fields.add("paperEntries")
++    monitor_command = verb == "command" and obj.get("action") in MONITOR_ACTIONS
++    if monitor_command:
++        fields.add("campaignId")
++        if "paperWalletId" in obj:
++            fields.add("paperWalletId")
++            if not isinstance(obj["paperWalletId"], str) or not WALLET_NAME.fullmatch(obj["paperWalletId"]):
++                return 400, {"error": "Invalid Paper wallet ID."}
++        if not isinstance(obj.get("campaignId"), str) or not obj["campaignId"]:
++            return 400, {"error": "Select a campaign."}
++        if obj["action"] == "configure-monitor":
++            fields.add("monitorExecution")
++            if not valid_monitor_execution(obj.get("monitorExecution")):
++                return 400, {"error": "Invalid Monitor execution methods or Chase parameters."}
+     if set(obj) != fields or type(obj["expectedRevision"]) is not int or obj["expectedRevision"] < 0:
+         return 400, {"error": "Invalid command fields."}
+     command = dict(obj)
+@@ -317,7 +360,7 @@
+             return 400, {"error": str(exc)}
+     elif verb == "period":
+         command["action"] = "period"
+-    elif obj["action"] not in ("start", "pause", "reset"):
++    elif obj["action"] not in ("start", "pause", "reset") and not monitor_command:
+         return 400, {"error": "Unknown action."}
+     unavailable = manager()
+
+@@ -327,6 +370,24 @@
+                 same_profile(command["profile"], old.get("researchProfile")))
+
+     def validate(old):
++        if monitor_command:
++            factory = read_json(root / "factory.json")
++            if (old["intent"] is None or (old["lastCommand"] or {}).get("action") == "reset" or
++                    obj["campaignId"] != factory.get("campaign_id") or not snapshot_matches(old, factory)):
++                return 409, "The selected campaign changed. Refresh worker status."
++            paper = read_json(root / "monitor/status.json")
++            if old.get("paperEntries", True):
++                if not command.get("paperWalletId") or command["paperWalletId"] != paper.get("wallet_id"):
++                    return 409, "Select the campaign's Paper wallet."
++            elif "paperWalletId" in command:
++                return 409, "The selected campaign belongs to a live account."
++            if not monitor_control_supported(root, old, obj["campaignId"], paper,
++                                             read_json(root / "control-runtime.json")):
++                return 409, "The running controller and Monitor must load Monitor admission controls."
++            if obj["action"] == "pause-monitor" and old.get("monitorPaused"):
++                return 409, "Monitor already paused."
++            if obj["action"] != "pause-monitor" and not old.get("monitorPaused"):
++                return 409, "Pause the Monitor first."
+         if (old["lastCommand"] or {}).get("action") == "reset":
+             if verb == "command" and command["action"] != "reset":
+                 return 409, "Select a new research campaign after resetting the Factory."
+@@ -405,7 +466,8 @@
+     def ensure_controller():
+         if unavailable:
+             raise RuntimeError(unavailable)
+-        ensure(root, "control")
++        if not monitor_command:
++            ensure(root, "control")
+     def repair():
+         # A restarted service manager may have lost transient units. Reapply the current
+         # policy, even if this particular receipt is from a previous revision.
+@@ -414,8 +476,15 @@
+                 ensure_controller()
+             except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                 pass  # The original acceptance receipt stays valid. GET reports service health.
+-    return gate.store(command, validate, ensure_controller, lambda policy: projection(root, policy),
+-                      repair=repair, same_research=same_research)
++    wallet = command.get("paperWalletId") if monitor_command else None
++    if wallet and not (root / "monitor").is_dir():
++        return 409, {"error": "Select the campaign's Paper wallet."}
++    # Match the Monitor's lock order. A change of wallet cannot race the commit or a receipt retry.
++    with wallet_selection_lock(root / "monitor") if wallet else nullcontext():
++        if wallet and active_wallet(root) != wallet:
++            return 409, {"error": "Select the campaign's Paper wallet."}
++        return gate.store(command, validate, ensure_controller, lambda policy: projection(root, policy),
++                          repair=None if monitor_command else repair, same_research=same_research)
+
+
+ def main():
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -10,6 +10,26 @@
+ from research_profile import normalize_profile, same_profile
+
+ DEFAULT = dict(revision=0, intent=None, periodEnd=None, resumeAfterMs=0, lastCommand=None)
++MONITOR_ACTIONS = ("pause-monitor", "resume-monitor", "configure-monitor")
++
++
++def valid_monitor_execution(value):
++    if not isinstance(value, dict) or set(value) != {"entry", "exit"}:
++        return False
++    for leg in value.values():
++        if not isinstance(leg, dict):
++            return False
++        mode = leg.get("mode")
++        if mode not in ("market", "limit_gtc", "ioc", "chase_once", "chase_continuous"):
++            return False
++        limits = set()
++        if mode in ("chase_once", "chase_continuous"):
++            limits.add("expirySeconds")
++        if mode == "chase_continuous":
++            limits.add("maxAttempts")
++        if set(leg) != {"mode", *limits} or any(type(leg[k]) is not int or not 0 < leg[k] < 2**53 for k in limits):
++            return False
++    return True
+
+
+ class ControlGate:
+@@ -77,12 +97,29 @@
+             at = time.time_ns() // 1_000_000 if now is None else now
+             action = command["action"]
+             intent = "start" if action in ("period", "research") else action
++            if action in MONITOR_ACTIONS:
++                intent = old["intent"]
+             rev = old["revision"] + 1
+             receipt = dict(action=action, requestId=command["requestId"], revision=rev,
+                            requestedAt=datetime.fromtimestamp(at / 1000, timezone.utc).isoformat())
+             if action in ("period", "research"):
+                 receipt["periodEnd"] = command["periodEnd"]
+             policy = dict(old, revision=rev, intent=intent, lastCommand=receipt)
++            if action in MONITOR_ACTIONS:
++                policy["factoryRevision"] = old.get("factoryRevision", old["revision"])
++                if "paperWalletId" in command:
++                    policy["paperWalletId"] = command["paperWalletId"]
++                if action == "configure-monitor":
++                    policy["monitorExecution"] = command["monitorExecution"]
++                else:
++                    policy["monitorPaused"] = action == "pause-monitor"
++                    if action == "resume-monitor":
++                        policy["monitorResumeAfterMs"] = at
++            else:
++                policy.pop("factoryRevision", None)
++            if action in ("research", "period", "reset"):
++                for key in ("monitorExecution", "monitorPaused", "monitorResumeAfterMs"):
++                    policy.pop(key, None)
+             if action == "reset":
+                 policy.update(intent="pause", periodEnd=None, paperEntries=False,
+                               resumeAfterMs=at, lastResetRevision=rev)
+@@ -108,8 +145,13 @@
+             return 202, accepted
+
+
+-def allows_entries(policy, bar_end, campaign_end, research_profile=None):
++def monitor_admits(policy, bar_end):
++    return not policy.get("monitorPaused", False) and bar_end > policy.get("monitorResumeAfterMs", 0)
++
++
++def allows_entries(policy, bar_end, campaign_end, research_profile=None, *, already_admitted=False):
+     return (policy.get("paperEntries", True) and policy["intent"] != "pause" and bar_end > policy["resumeAfterMs"] and
++            (already_admitted or monitor_admits(policy, bar_end)) and
+             (not policy["periodEnd"] or campaign_end == policy["periodEnd"]) and
+             same_profile(policy.get("researchProfile"), research_profile))
+
+--- a/ops/test_control.py
++++ b/ops/test_control.py
+@@ -1,13 +1,15 @@
+ import concurrent.futures
+ from datetime import datetime, timezone
+ import fcntl
++import sqlite3
++from contextlib import closing
+ from pathlib import Path
+ from tempfile import TemporaryDirectory
+ import unittest
+ from uuid import uuid4
+
+ from ops.control import dispatch, projection, reconcile
+-from ops.control_state import ControlGate, atomic_json
++from ops.control_state import ControlGate, allows_entries, atomic_json, valid_monitor_execution
+
+
+ class ControllerTest(unittest.TestCase):
+@@ -102,3 +104,58 @@
+         self.assertEqual(self.request()[1]["campaignId"],"old")
+         reconcile(self.root, ControlGate(self.root).policy(), lambda root, role: self.units.append(role))
+         self.assertIn("factory", self.units)
++
++    def test_pause_configure_resume_only_this_monitor_and_skip_old_receipts(self):
++        self.request("command", self.command("start", 0))
++        atomic_json(self.root / "factory.json", {"campaign_id": "test", "status": "completed_with_errors",
++                                                 "applied_revision": 1})
++        dest = self.root / "monitor"
++        dest.mkdir()
++        methods = {"entry": {"mode": "chase_once", "expirySeconds": 20},
++                   "exit": {"mode": "chase_continuous", "expirySeconds": 4, "maxAttempts": 2}}
++        def command(action, revision, **fields):
++            return {**self.command(action, revision), "campaignId": "test", "paperWalletId": "default", **fields}
++        pause = command("pause-monitor", 1)
++        self.assertEqual(self.request("command", pause)[0], 409)
++        with (dest / "monitor.lock").open("a") as monitor, (self.root / "control-supervisor.lock").open("a") as supervisor:
++            for guard in (monitor, supervisor):
++                fcntl.flock(guard, fcntl.LOCK_EX)
++            heartbeat = datetime.now(timezone.utc).isoformat()
++            atomic_json(dest / "status.json", {"monitor_control_protocol": 1, "monitor_methods_protocol": 1,
++                                              "wallet_id": "default", "heartbeat_at": heartbeat, "campaign_id": "test"})
++            atomic_json(self.root / "control-runtime.json", {"monitor_control_protocol": 1, "heartbeat": heartbeat})
++            self.assertTrue(self.request()[1]["monitorControlSupported"])
++            self.assertEqual(self.request("command", command("configure-monitor", 1, monitorExecution=methods))[0], 409)
++            self.assertEqual(self.request("command", {**pause, "campaignId": "another"})[0], 409)
++            status, accepted = self.request("command", pause)
++            self.assertEqual((status, accepted["intent"], accepted["monitorPaused"]), (202, "start", True))
++            self.assertEqual(self.request("command", pause), (status, accepted))
++            with closing(sqlite3.connect(dest / "wallet-registry.sqlite3")) as registry, registry:
++                registry.executescript("CREATE TABLE selection(id,revision,active); CREATE TABLE accounts(name);"
++                                       "INSERT INTO selection VALUES(1,1,'other');")
++            self.assertFalse(self.request()[1]["monitorControlSupported"])
++            self.assertEqual(self.request("command", pause)[0], 409)
++            self.assertEqual(self.request("command", command("resume-monitor", 2, paperWalletId="other"))[0], 409)
++            with closing(sqlite3.connect(dest / "wallet-registry.sqlite3")) as registry, registry:
++                registry.execute("UPDATE selection SET active='default', revision=2")
++            gate = ControlGate(self.root)
++            bar = gate.policy()["resumeAfterMs"] + 1
++            self.assertFalse(allows_entries(gate.policy(), bar, None))
++            self.assertTrue(allows_entries(gate.policy(), bar, None, already_admitted=True))
++            self.assertEqual(self.request("command", command("configure-monitor", 2, monitorExecution=methods))[0], 202)
++            self.units.clear()
++            reconcile(self.root, gate.policy(), lambda root, role: self.units.append(role))
++            self.assertEqual(self.units, [])
++            self.assertEqual(self.request("command", command("resume-monitor", 3))[0], 202)
++            policy = gate.policy()
++            self.assertEqual((policy["intent"], policy["monitorExecution"], policy["monitorPaused"]), ("start", methods, False))
++            self.assertFalse(allows_entries(policy, policy["monitorResumeAfterMs"], None))
++            self.assertTrue(allows_entries(policy, policy["monitorResumeAfterMs"] + 1, None))
++            self.assertEqual(self.request("command", self.command("reset", 4))[0], 202)
++            self.assertNotIn("monitorExecution", gate.policy())
++
++    def test_execution_methods_reject_extra_fields_and_invalid_attempts(self):
++        for leg in ({}, {"mode": "chase_once"}, {"mode": "market", "expirySeconds": 5},
++                    {"mode": "chase_continuous", "expirySeconds": 1, "maxAttempts": True},
++                    {"mode": "chase_once", "expirySeconds": 0}, {"mode": "ioc", "maxAttempts": 2}):
++            self.assertFalse(valid_monitor_execution({"entry": leg, "exit": {"mode": "limit_gtc"}}))

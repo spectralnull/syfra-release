@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#101010">
+  <meta name="color-scheme" content="dark">
+  <title>zustmme</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+<header class="mast">
+  <div class="mast-inner">
+    <a class="brand" href="#inicio" aria-label="zustmme, início"><span class="brand-mark" aria-hidden="true"></span>zustmme</a>
+    <span class="mast-divider"></span><span class="mast-title">Factory e Monitor</span>
+    <span class="spacer"></span><span class="paper-badge"><span class="lamp"></span>Paper trading</span>
+  </div>
+</header>
+<main id="inicio">
+  <div class="heading">
+    <div><p class="eyebrow">Bybit Linear <i></i> Perpétuos USDT</p><h1>Visão geral</h1></div>
+    <div class="sync"><div><span class="feed"><i id="feed-dot"></i><span id="feed-label" role="status">Conectando</span></span><small id="sync-time">Aguardando dados</small></div>
+    <button id="refresh" class="icon-button" title="Atualizar dados" aria-label="Atualizar dados"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M19.5 10a8 8 0 1 0 .2 4.8M20 4v6h-6"/></svg></button></div>
+  </div>
+  <div id="alert" role="status" hidden></div>
+  <div class="board">
+    <div class="left-col">
+      <div class="kpis">
+        <article class="tile kpi">
+          <div class="tile-tag"><i class="line accent"></i>Factory</div><h2>Contratos avaliados</h2>
+          <p class="kpi-value"><span id="processed">—</span><span class="denom"> / <span id="universe">—</span></span></p>
+          <p class="kpi-meta" id="factory-meta">Aguardando o Factory</p>
+          <div class="progress"><i id="progress"></i></div>
+        </article>
+        <article class="tile kpi">
+          <div class="tile-tag"><i class="line equity"></i>Monitor</div><h2>Patrimônio paper</h2>
+          <p class="kpi-value"><span id="equity">—</span><span class="unit">USDT</span></p>
+          <p class="kpi-meta"><span id="return">—</span><span id="return-context"></span></p>
+          <div class="kpi-bottom" id="monitor-state">Aguardando o monitor</div>
+        </article>
+      </div>
+      <section class="tile curve">
+        <div class="section-head"><div><p class="tile-tag"><i class="line equity"></i>Monitor</p><h2>Curva de patrimônio</h2></div><span class="pill subdued">USDT</span></div>
+        <div class="plot-wrap"><canvas id="plot" aria-label="Série histórica do patrimônio paper, em USDT" role="img"></canvas><div class="chart-message" id="plot-message">Aguardando histórico do monitor</div></div>
+        <div class="plot-caption"><span><i class="dot equity"></i>Patrimônio paper</span><span id="history-count">—</span></div>
+      </section>
+    </div>
+    <div class="right-col">
+      <section class="tile distribution">
+        <div class="section-head"><div><p class="tile-tag"><i class="line accent"></i>Factory</p><h2>Progresso da pesquisa</h2></div><span id="factory-state" class="pill subdued">—</span></div>
+        <div class="distribution-body"><div id="bubbles" aria-hidden="true"><div class="empty-chart">—</div></div>
+          <dl class="state-list">
+            <div><dt><i class="dot done"></i>Processados</dt><dd id="done">—</dd></div>
+            <div><dt><i class="dot pending"></i>Pendentes</dt><dd id="pending">—</dd></div>
+          </dl></div>
+        <div class="service-note" id="factory-errors" role="status" hidden></div><div class="footline"><span>Contrato em avaliação</span><b id="current-symbol">—</b></div>
+      </section>
+      <section class="tile screen">
+        <div class="section-head"><div><p class="tile-tag"><i class="line selection"></i>Seleção fora da amostra</p><h2>Estratégias do Factory</h2></div></div>
+        <div class="selection-values"><div><p class="metric" id="tested">—</p><span>Candidatas testadas</span></div><div><p class="metric selected" id="approved">—</p><span>Aprovadas</span></div></div>
+        <div class="criteria"><span>PF líquido <b id="pf-limit">—</b></span><span>Drawdown <b id="dd-limit">—</b></span></div>
+        <p id="zone-sources" class="zone-sources" hidden></p>
+        <details class="campaign-settings"><summary>Parâmetros da pesquisa</summary><p id="campaign-config">Aguardando configuração do Factory.</p><p id="heatmap-captures" hidden></p></details>
+      </section>
+    </div>
+  </div>
+  <section class="tile activity">
+    <div class="section-head"><div><p class="tile-tag"><i class="line pending"></i>Factory e Monitor</p><h2>Atividade</h2></div></div>
+    <div class="service-note" id="monitor-errors" role="status" hidden></div><div class="tabs" role="tablist" aria-label="Detalhes de atividade"><button id="tab-results" role="tab" aria-selected="true" aria-controls="records" data-tab="results">Resultados do Factory</button><button id="tab-approved" role="tab" aria-selected="false" aria-controls="records" data-tab="approved" tabindex="-1">Aprovadas</button><button id="tab-positions" role="tab" aria-selected="false" aria-controls="records" data-tab="positions" tabindex="-1">Posições paper</button><button id="tab-signals" role="tab" aria-selected="false" aria-controls="records" data-tab="signals" tabindex="-1">Sinais</button><button id="tab-trades" role="tab" aria-selected="false" aria-controls="records" data-tab="trades" tabindex="-1">Operações encerradas</button></div>
+    <div id="records" role="tabpanel" tabindex="0" aria-labelledby="tab-results"></div>
+  </section>
+  <footer><span><i class="dot accent"></i>QuantInsight <span class="sep">/</span> Liquidity Sweep</span><span>Bybit Linear · USDT</span></footer>
+</main>
+</body>
+</html>

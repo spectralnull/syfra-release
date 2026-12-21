@@ -1,0 +1,11 @@
+[Unit]
+Description=Check when syfra public contract catalogs need updating
+
+[Timer]
+OnStartupSec=3s
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

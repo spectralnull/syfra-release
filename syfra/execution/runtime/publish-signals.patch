@@ -1,0 +1,177 @@
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -11,4 +11,5 @@
+ from pathlib import Path
+ import sqlite3
++import signal_outbox
+ import time
+ 
+@@ -230,21 +231,36 @@
+ 
+ 
+-def shared_signal(db, feed, spec, end, entry_key):
+-    """Persist the original decision before attempting any per-variant paper fill."""
++def shared_signal(db, feed, spec, end, entry_key, variants=()):
++    """Use one original decision for every consumer and publish its eligible variants atomically."""
+     key = (spec["campaign_id"], spec["symbol"], end, entry_key)
+     row = db.execute("""SELECT value FROM entry_decisions
+         WHERE campaign_id=? AND symbol=? AND bar_end=? AND entry_key=?""", key).fetchone()
+-    if row is not None:
+-        return json.loads(row[0])
+-    signal = feed.signals(spec)
+-    if signal["bar_end"] != end:
+-        raise ValueError("o fechamento mudou durante a avaliação da entrada")
+-    sides = [signal["receipts"][side]["id"] for side in ("long", "short")]
+-    receipt_id = hashlib.sha256(json.dumps([*key, *sides], separators=(",", ":")).encode()).hexdigest()
+-    signal = {**signal, "entry_key": entry_key, "entry_receipt_id": receipt_id}
++    signal = json.loads(row[0]) if row else signal_outbox.original(db, key)
++    if signal is None:
++        signal = feed.signals(spec)
++        if signal["bar_end"] != end:
++            raise ValueError("o fechamento mudou durante a avaliação da entrada")
++        sides = [signal["receipts"][side]["id"] for side in ("long", "short")]
++        receipt_id = hashlib.sha256(json.dumps([*key, *sides], separators=(",", ":")).encode()).hexdigest()
++        signal = {**signal, "entry_key": entry_key, "entry_receipt_id": receipt_id}
+     with db:
+-        db.execute("INSERT INTO entry_decisions VALUES (?,?,?,?,?)",
+-                   (*key, json.dumps(signal, allow_nan=False)))
++        if not row:
++            db.execute("INSERT INTO entry_decisions VALUES (?,?,?,?,?)",
++                       (*key, json.dumps(signal, allow_nan=False)))
++        if variants:
++            signal_outbox.record(db, spec, signal, variants)
+     return signal
++
++
++def publication_groups(db, approved, campaign_id, end, errors):
++    members, definitions = {}, {}
++    for spec, enrolled in signal_outbox.pending(db, campaign_id, approved, milliseconds(), end):
++        try:
++            key, definition = entry_definition(spec)
++            members.setdefault((spec["symbol"], key), []).append(signal_outbox.variant(spec, enrolled))
++            definitions[spec["strategy_id"]] = key, definition
++        except (ValueError, ArithmeticError, KeyError, TypeError) as exc:
++            errors.append(f"{spec['symbol']}: {str(exc)[:180]}")
++    return members, definitions
+ 
+ 
+@@ -269,4 +285,5 @@
+ def cycle(db, feed, root, gate=None):
+     errors, approved, campaign_id = [], [], None
++    signal_outbox.attach(db, root)
+     st = manage_positions(db, ledger(db), errors)
+     last_managed = time.monotonic()
+@@ -297,6 +314,6 @@
+     else:
+         ready = True
+-    signals = {}
+-    failed_entries = set()
++    members, definitions = publication_groups(db, approved if ready else (), campaign_id, end, errors)
++    signals, failed_entries = {}, set()
+     for spec in approved if ready else ():
+         if st["positions"] and time.monotonic() - last_managed >= 10:
+@@ -309,9 +326,11 @@
+             with db:
+                 save(db, st)
+-        if (end <= st["enrolled"][key] or st["seen"].get(key, 0) >= end or
+-                not allows_entries(policy, end, campaign_end)):
++        paper_due = (end > st["enrolled"][key] and st["seen"].get(key, 0) < end and
++                     allows_entries(policy, end, campaign_end))
++        publication = definitions.get(spec["strategy_id"])
++        if not paper_due and publication is None:
+             continue
+         try:
+-            entry_key, definition = entry_definition(spec)
++            entry_key, definition = publication or entry_definition(spec)
+             group = (spec["symbol"], entry_key)
+             if group in failed_entries:
+@@ -319,8 +338,11 @@
+             if group not in signals:
+                 try:
+-                    signals[group] = shared_signal(db, feed, {**spec, "strategy_def": definition}, end, entry_key)
++                    signals[group] = shared_signal(db, feed, {**spec, "strategy_def": definition},
++                                                   end, entry_key, members.get(group, ()))
+                 except Exception:
+                     failed_entries.add(group)
+                     raise
++            if not paper_due:
++                continue
+             sig = signals[group]
+             decision_at = max(r["available_at"] for r in sig["receipts"].values())
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -225,4 +225,5 @@
+             sides = [s for s,r in receipts.items() if r.outcome == "PASS" and bool(outputs["entry_" + s].iloc[-1])]
+             return {"bar_end": candle.end_ms, "side": sides[0] if len(sides) == 1 else None,
++                    "bybit_reference_price": str(candle.close), "listing_version": list(model["identity"]),
+                     "receipts": {s: {"id": r.decision_id, "outcome": r.outcome, "reasons": list(r.reasons),
+                                      "valid_until": r.valid_until_ms, "available_at": r.available_at_ms,
+--- a/monitor/test_paper.py
++++ b/monitor/test_paper.py
+@@ -77,9 +77,11 @@
+         quote = {"event":2,"at":3,"last":"100","mark":"100","next_funding":market.STEP*16}
+         self.assertTrue(paper.enter(db,st,spec,sig,quote))
+         paper.save(db,st)
+-        root = MagicMock(spec=Path)
++        temporary = TemporaryDirectory()
++        self.addCleanup(temporary.cleanup)
++        root = Path(temporary.name)
+         stale = {"campaign_id":"previous","approved":[dict(spec,profit_factor="2",outcome="PASS")]}
+-        (root/"factory.json").read_text.return_value = json.dumps(stale)
++        (root/"factory.json").write_text(json.dumps(stale))
+         feed = MagicMock()
+         now = market.STEP*8+100
+         with patch.object(paper,"milliseconds",return_value=now),patch.object(paper,"quote",return_value={
+--- /dev/null
++++ b/monitor/test_live_signals.py
+@@ -0,0 +1,50 @@
++"""Integration from native/QuantInsight decision through the durable delivery queue."""
++import json
++from pathlib import Path
++import sqlite3
++from tempfile import TemporaryDirectory
++import unittest
++from unittest.mock import patch
++
++from ops.control_state import ControlGate
++from test_shared_entries import CATALOG, CAMPAIGN, END, Feed, spec
++import paper
++from market import STEP
++from strategy_rules import RULE_ID
++
++
++class ReceiptFeed(Feed):
++    def signals(self, strategy):
++        signal = super().signals(strategy)
++        return dict(signal, bybit_reference_price="100.12", listing_version=["BTCUSDT", 100])
++
++
++class LivePublicationTest(unittest.TestCase):
++    def test_paper_paused_and_restarted_publishes_one_event_including_both_variants(self):
++        with TemporaryDirectory() as work:
++            root = Path(work)
++            gate = ControlGate(root)
++            gate.store(dict(action="pause", requestId="b6d60cdc-6323-41c9-bd05-f7ef2944c4fd",
++                            expectedRevision=0), lambda p: None, lambda: None, lambda p: p, now=END-1)
++            rows = [spec(hold=8), spec(hold=16)]
++            (root/"factory.json").write_text(json.dumps(dict(campaign_id=CAMPAIGN, approved=rows,
++                profile=dict(catalog_id=CATALOG,rule_version=RULE_ID))))
++            feed = ReceiptFeed()
++            for at in (END + 500, END + STEP + 500, END + STEP + 1000):
++                feed.now = at
++                with sqlite3.connect(root/"paper.sqlite3") as wallet:
++                    with patch.object(paper, "milliseconds", return_value=at), patch.object(paper, "quote") as quote:
++                        status = paper.cycle(wallet, feed, root, gate=gate)
++                    self.assertFalse(status["errors"])
++                    self.assertFalse(status["fills"])
++                    quote.assert_not_called()
++                wallet.close()
++            with sqlite3.connect(root/"monitor"/"signals.sqlite3") as queue:
++                [(raw,)] = queue.execute("SELECT payload FROM live_signal_events").fetchall()
++                event = json.loads(raw)
++                self.assertEqual(event["signal_venue"], "bybit")
++                self.assertEqual(event["bybit_reference_price"], "100.12")
++                self.assertEqual([v["hold_bars"] for v in event["eligible_strategies"]], [16,8])
++                self.assertEqual(event["bar_end_ms"], END + STEP)
++                self.assertEqual(len(feed.calls),1)
++            queue.close()

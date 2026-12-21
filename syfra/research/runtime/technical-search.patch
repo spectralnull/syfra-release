@@ -1,0 +1,1118 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index 750eed9..b3f2f65 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -56,7 +56,7 @@ def sweep_strategy(symbol, hold, fixed_quote):
+                                     risk=sweep_risk(fixed_quote, hold)))
+
+
+-def execution_policy(ident, fixed_quote):
++def execution_policy(ident, fixed_quote, *, exact_leverage=False):
+     # Use the exact native sizing model sent to the evaluator. The strategy
+     # allocates one cash-backed slot; the integration also caps the executable
+     # spread, cross-venue basis and book age before this sizing reaches a venue.
+@@ -67,6 +67,7 @@ def execution_policy(ident, fixed_quote):
+         "universe": "bybit_linear_usdt_perpetuals", "balanceCap": "availableAtAuthorization",
+         "limits": {
+             "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": 1, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
++            **({"requireLeverage10x": True} if exact_leverage else {}),
+             "maxSlippageBps": str(SLIPPAGE_BPS), "maxSpreadBps": str(SLIPPAGE_BPS * 2),
+             "maxBasisBps": str(SLIPPAGE_BPS), "maxQuoteAgeMs": 1000,
+         },
+@@ -93,7 +94,8 @@ def campaign_profile(snapshot, requested=None):
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
+     days, window = effective["oosDays"], effective["entryWindowSeconds"]
+     ident = campaign_id(snapshot.snapshot_id, effective)
+-    return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective["fixedQuoteUsdt"]),
++    return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective["fixedQuoteUsdt"],
++                exact_leverage=effective.get("requireLeverage10x", False)),
+                 **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+                 initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
+@@ -105,6 +107,10 @@ def campaign_profile(snapshot, requested=None):
+                 cohort="snapshot_cohort", perspective="reconciled", catalog_id=snapshot.snapshot_id,
+                 catalog_at=when(snapshot.available_at_ms), warmup_days=4, oos_days=days,
+                 oos_start=when(end - days*DAY), oos_end_exclusive=when(end),
++                **({"training_days": effective["technicalSearch"]["trainingDays"],
++                    "training_start": when(end - (days + effective["technicalSearch"]["trainingDays"])*DAY),
++                    "training_end_exclusive": when(end - days*DAY)} if "technicalSearch" in effective else {}),
++                **({"drawdown_comparison": effective["drawdownComparison"]} if "drawdownComparison" in effective else {}),
+                 profit_factor_strictly_above=effective["minProfitFactorExclusive"],
+                 max_drawdown_pct=effective["maxDrawdownPctInclusive"],
+                 source_of_zones="QuantInsight confirmed price pivots on native Bybit LAST for all contracts.", variants_predeclared=True)
+@@ -154,11 +160,18 @@ def run_symbol(state, symbol, profile, data_root):
+     spec = snapshot.contract_at(symbol, decision_at_ms=snapshot.available_at_ms, max_age_ms=DAY)
+     end = snapshot.available_at_ms // DAY * DAY
+     beginning = end - profile["oos_days"] * DAY
+-    data = capture(data_root, symbol, beginning - 4 * DAY, end)
++    research = profile.get("research_profile", DEFAULT_PROFILE)
++    plan = research.get("technicalSearch")
++    training_days = plan["trainingDays"] if plan else 0
++    capture_start = beginning - (4 + training_days) * DAY
++    if plan and spec.launch_time_ms > capture_start:
++        return dict(symbol=symbol, zone_source=source, status="unavailable",
++                    reason="insufficient_listing_history_for_warmup_training_and_oos", strategies=[])
++    data = capture(data_root, symbol, capture_start, end)
+     cut = max(snapshot.available_at_ms, *(p["received_at_ms"] for k in ("last","mark","funding") for p in data[k]))
+     rows = sorted((r for p in data["last"] for r in recorded_bybit_klines(p)
+                    if r.closed and int(r.raw_payload[0]) >= spec.launch_time_ms), key=lambda r:r.open_time)
+-    raw_start = max(beginning - 4 * DAY, ((spec.launch_time_ms + STEP - 1) // STEP) * STEP)
++    raw_start = max(capture_start, ((spec.launch_time_ms + STEP - 1) // STEP) * STEP)
+     times = [int(r.raw_payload[0]) for r in rows]
+     if times != list(range(raw_start, end, STEP)) or not rows:
+         return dict(symbol=symbol, zone_source=source, status="unavailable", reason="incomplete_contiguous_last_history", strategies=[])
+@@ -173,25 +186,40 @@ def run_symbol(state, symbol, profile, data_root):
+                           "timestamp": int(r.raw_payload[0])} for r in rows])
+     with snapshot.activate(snapshot.available_at_ms, max_age_ms=DAY):
+         # An empty SQLite filename creates an automatically removed temporary disk-backed database.
+-        with build_bybit_structure_history("", symbol, rows, analysis_at_ms=cut) as tape:
++        # One LAST and pivot input per bar plus aggregated 2h/4h observations.
++        # Keep the historical default for short periods and cover the full requested train + OOS.
++        with build_bybit_structure_history("", symbol, rows, analysis_at_ms=cut,
++                                           max_inputs=max(32_768, 3 * len(rows))) as tape:
+             if tape.bybit_listing_identity != (spec.launch_time_ms, spec.symbol_id):
+                 raise ValueError("research tape differs from captured Bybit listing")
+             frame, evidence, coverage = directional_frame(tape, bars, rows, beginning, profile.get("entry_window_seconds"))
++    def simulate_period(directions, hold, start, finish, *, input_issues=()):
++        return simulate(data, (prices, marks, rates, interval), directions, spec, hold, start, finish,
++                        profile=research, input_issues=input_issues)
++
++    search_details, baseline_ledgers = {}, {}
++    if plan:
++        from candidates import mine
++        trials, search_details, baseline_ledgers = mine(
++            symbol, frame, beginning, end, profile["holdings_bars"], profile["fixed_quote_usdt"], plan, simulate_period
++        )
++    else:
++        trials = []
++        for hold in profile["holdings_bars"]:
++            strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"])
++            signals = evaluate_strategy(strategy, frame)
++            directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
++                          zip(times, signals["entry_long"], signals["entry_short"])}
++            trials.append((strategy, hold, simulate_period(directions, hold, max(beginning, raw_start), end), {}))
+     result, ledger = [], {}
+-    for hold in profile["holdings_bars"]:
+-        strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"])
++    for strategy, hold, verdict, metadata in trials:
+         key = strategy.name
+-        signals = evaluate_strategy(strategy, frame)
+-        directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
+-                      zip(times, signals["entry_long"], signals["entry_short"])}
+-        verdict = simulate(data, (prices, marks, rates, interval), directions, spec, hold, max(beginning, raw_start), end,
+-                           profile=profile.get("research_profile", DEFAULT_PROFILE))
+         ledger[key] = {f: verdict.pop(f) for f in ("equity","trade_ledger","funding_ledger")}
+         row = dict(id=key, strategy_id=key, campaign_id=profile["campaign_id"], symbol=symbol,
+                    hold_bars=hold, fixed_quote_usdt=profile["fixed_quote_usdt"], fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                    tick_size=str(spec.tick_size), quantity_step=str(spec.quantity_step),
+                    minimum_quantity=str(spec.minimum_quantity), minimum_notional_usdt=str(spec.minimum_notional),
+-                   source=SOURCE, zone_source=source, rule_version=RULE_ID, **verdict)
++                   source=SOURCE, zone_source=source, rule_version=RULE_ID, **metadata, **verdict)
+         if row["outcome"] == "PASS":
+             row["strategy_def"] = strategy.model_dump(mode="json")
+         result.append(row)
+@@ -199,8 +227,10 @@ def run_symbol(state, symbol, profile, data_root):
+          dict(campaign_id=profile["campaign_id"], rule_version=RULE_ID, analysis_at_ms=cut,
+          raw_sha256=hashlib.sha256((data_root / "public_data" / f"{symbol}.json.gz").read_bytes()).hexdigest(),
+          first_bar_ms=times[0], oos_first_bar_ms=max(beginning,raw_start), bars=len(times),
+-         decisions=evidence, accounting=ledger))
+-    return dict(symbol=symbol, zone_source=source, status="evaluated", strategies=result, bars=len(rows), coverage=coverage)
++         decisions=evidence, accounting=ledger, **({"technical_search": search_details,
++             "sweep_baseline_accounting": baseline_ledgers} if plan else {})))
++    return dict(symbol=symbol, zone_source=source, status="evaluated", strategies=result, bars=len(rows), coverage=coverage,
++                **({"technical_search": search_details} if plan else {}))
+
+
+ def main():
+@@ -270,7 +300,12 @@ def publish_completed_policy(state):
+                     row["ledger_complete"] is not True or row["fixed_quote_usdt"] != research["fixedQuoteUsdt"] or
+                     row["fee_bps"] != FEE_BPS or row["slippage_bps"] != SLIPPAGE_BPS):
+                 raise ValueError("An approved strategy differs from the recorded AlgoMaker preset.")
+-            native = sweep_strategy(symbol, hold, research["fixedQuoteUsdt"])
++            if "technicalSearch" in research:
++                from candidates import build_candidate
++                rule = row.get("technical_rule")
++                native = build_candidate(symbol, hold, research["fixedQuoteUsdt"], rule, research["technicalSearch"])
++            else:
++                native = sweep_strategy(symbol, hold, research["fixedQuoteUsdt"])
+             if (native.name != row["strategy_id"] or native.name in seen or
+                     native.model_dump(mode="json") != row["strategy_def"]):
+                 raise ValueError("The recorded native strategy and risk model could not be reproduced.")
+@@ -354,7 +389,7 @@ def research(state, workers, gate, period_end, error_file):
+     campaign_dir = state / "campaigns" / profile["campaign_id"]
+     if not (campaign_dir / "catalog.json.gz").exists():
+         save(campaign_dir / "catalog.json.gz", wire)
+-    data_root = (state if not period_end and profile["oos_days"] == 30 and (state / "public_data").is_dir()
++    data_root = (state if not period_end and "training_days" not in profile and profile["oos_days"] == 30 and (state / "public_data").is_dir()
+                  else campaign_dir)
+     cache = campaign_dir / "results"
+     cache.mkdir(parents=True, exist_ok=True)
+diff --git a/factory/candidates.py b/factory/candidates.py
+new file mode 100644
+index 0000000..5c09fb4
+--- /dev/null
++++ b/factory/candidates.py
+@@ -0,0 +1,128 @@
++"""Native AlgoMaker technical entries intersected with directional QuantInsight sweeps."""
++from decimal import Decimal
++
++
++def technical_strategy(symbol, hold, nominal, indicator, period):
++    from mm_engine.strategy.ast import IndicatorDecl, RiskConfig, SeriesNode, StrategyDef, cmp_gt, const, ref
++    from strategy_rules import bind_entries
++
++    key = f"{indicator.lower()}{period}"
++    signal = ref(key)
++    if indicator == "EMA":
++        left, right = SeriesNode(field="close"), signal
++    elif indicator == "RSI":
++        left, right = signal, const(50)
++    else:
++        raise ValueError(f"Unsupported native confirmation: {indicator}")
++    return bind_entries(StrategyDef(
++        name=f"{symbol}:wick_sweep_{key}_t{hold}", long_only=False,
++        indicators=[IndicatorDecl(id=key, code=indicator, params={"period": period})],
++        entry_long=cmp_gt(left, right), entry_short=cmp_gt(right, left),
++        risk=RiskConfig(sizing="fixed_quote", fixed_quote=nominal, exit_after_bars=hold),
++    ))
++
++
++def technical_rules(plan):
++    return ([dict(indicator=indicator, period=period)
++             for indicator, field in (("EMA", "emaPeriods"), ("RSI", "rsiPeriods"))
++             for period in plan[field]]
++            + [{"nativeEntry": spec["label"]} for spec in plan.get("nativeEntries", [])])
++
++
++def build_candidate(symbol, hold, nominal, rule, plan):
++    if rule not in technical_rules(plan):
++        raise ValueError("Native rule is outside the selected search.")
++    if "nativeEntry" in rule:
++        from mm_engine.strategy.ast import RiskConfig
++        from native_entries import build_native_entry
++        label = rule["nativeEntry"]
++        spec = next(entry for entry in plan["nativeEntries"] if entry["label"] == label)
++        name = f"{symbol}:wick_sweep_native_{label}_t{hold}"
++        risk = RiskConfig(sizing="fixed_quote", fixed_quote=nominal, exit_after_bars=hold)
++        return build_native_entry(spec, name, risk)
++    return technical_strategy(symbol, hold, nominal, **rule)
++
++
++def native_directions(strategy, frame, beginning, end):
++    """Evaluate the same trailing OHLCV slice as the Monitor only where a sweep passed."""
++    from strategy_rules import NATIVE_HISTORY_BARS, NativeHistoryUnavailable, column, native_confirmation
++
++    stamps = frame["timestamp"]
++    sweep = frame[column("long")].eq(1) | frame[column("short")].eq(1)
++    offsets = (sweep & stamps.ge(beginning) & stamps.lt(end)).to_numpy().nonzero()[0]
++    directions, unavailable = {}, []
++    for pos in offsets:
++        stamp = int(stamps.iloc[pos])
++        window = frame.iloc[max(0, pos + 1 - NATIVE_HISTORY_BARS):pos + 1]
++        try:
++            long, short = native_confirmation(strategy, window)
++        except NativeHistoryUnavailable:
++            unavailable.append(stamp)
++            continue
++        directions[stamp] = int(long) - int(short)
++    return directions, unavailable
++
++
++def summary(verdict):
++    fields = ("outcome", "reasons", "profit_factor", "max_drawdown_pct", "trades", "final_equity",
++              "net_funding_usdt", "ledger_complete", "data_issues")
++    return {field: verdict[field] for field in fields}
++
++
++def mine(symbol, frame, beginning, end, holds, nominal, plan, simulate_period):
++    """Freeze the best training parameter per family and exit before evaluating held-out data."""
++    from market import DAY
++    from strategy_rules import column
++
++    training_start = beginning - plan["trainingDays"] * DAY
++    train = frame.loc[frame["timestamp"] < beginning]
++    rules = technical_rules(plan)
++    scores, winners = {}, {}
++    for rule in rules:
++        for hold in holds:
++            strategy = build_candidate(symbol, hold, nominal, rule, plan)
++            # A timed exit changes accounting only. Reuse identical input signals for all exit variants.
++            if hold == holds[0]:
++                directions, unavailable = native_directions(strategy, train, training_start, beginning)
++            verdict = simulate_period(directions, hold, training_start, beginning,
++                                      input_issues=["native_confirmation_unavailable"] if unavailable else [])
++            scores[strategy.name] = {**summary(verdict), "native_unavailable_bars": len(unavailable)}
++            if not verdict["ledger_complete"] or not verdict["trades"]:
++                continue
++            # The starting capital is identical. Rank by net final equity, then prefer the lower period.
++            rank = (Decimal(verdict["final_equity"]), -rule.get("period", 0))
++            family = ("native", rule["nativeEntry"]) if "nativeEntry" in rule else ("indicator", rule["indicator"])
++            group = (family, hold)
++            if group not in winners or rank > winners[group][0]:
++                winners[group] = rank, strategy, rule
++
++    references, reference_ledgers = {}, {}
++    if plan["compareSweep"]:
++        signs = {int(stamp): int(long == 1) - int(short == 1) for stamp, long, short in zip(
++            frame["timestamp"], frame[column("long")], frame[column("short")]
++        ) if beginning <= stamp < end}
++        for hold in holds:
++            verdict = simulate_period(signs, hold, beginning, end)
++            references[hold] = summary(verdict)
++            reference_ledgers[hold] = {k: verdict[k] for k in ("trade_ledger", "funding_ledger", "equity")}
++
++    selected = []
++    signal_cache = {}
++    for (_, hold), (_, strategy, rule) in winners.items():
++        key = tuple(sorted(rule.items()))
++        if key not in signal_cache:
++            signal_cache[key] = native_directions(strategy, frame, beginning, end)
++        directions, unavailable = signal_cache[key]
++        verdict = simulate_period(directions, hold, beginning, end,
++                                  input_issues=["native_confirmation_unavailable"] if unavailable else [])
++        meta = {"technical_rule": rule, "training_metrics": scores[strategy.name],
++                "native_unavailable_bars": len(unavailable)}
++        if plan["compareSweep"]:
++            meta["sweep_baseline"] = references[hold]
++        selected.append((strategy, hold, verdict, meta))
++
++    audit = {"training_start_ms": training_start, "training_end_exclusive_ms": beginning,
++             "training_results": scores, "selected": [s.name for s, _, _, _ in selected],
++             "selection": "highest complete training final equity with a closed trade per family and exit; ties use shorter period",
++             "sweep_baseline": references}
++    return selected, audit, reference_ledgers
+diff --git a/factory/ledger.py b/factory/ledger.py
+index 9a99203..6523af7 100644
+--- a/factory/ledger.py
++++ b/factory/ledger.py
+@@ -33,6 +33,10 @@ def campaign_screen(net_closed_pnls, equity, *, complete, profile=DEFAULT_PROFIL
+         current = Fraction(str(amount))
+         peak = max(current, peak)
+         drawdown = max(drawdown, (peak - current) / peak)
++    limit = Fraction(str(profile["maxDrawdownPctInclusive"]))
++    if profile.get("drawdownComparison") == "lt" and 100 * drawdown == limit:
++        verdict["outcome"] = "FAIL"
++        verdict["reasons"].append("max_drawdown_not_below_strict_limit")
+     return dict(verdict,
+                 net_gains_usdt=_finite_decimal(gains), net_losses_usdt=_finite_decimal(losses),
+                 max_drawdown_fraction=[drawdown.numerator, drawdown.denominator])
+diff --git a/factory/prepare_research.py b/factory/prepare_research.py
+index d30ebc2..0869f0c 100644
+--- a/factory/prepare_research.py
++++ b/factory/prepare_research.py
+@@ -15,16 +15,33 @@ def prepare(profile):
+     normalized = normalize_profile(profile)
+     nominal = normalized["fixedQuoteUsdt"]
+     models = []
++    plan = normalized.get("technicalSearch")
++    if plan:
++        from candidates import build_candidate, technical_rules
++        rules = technical_rules(plan)
++    else:
++        rules = []
+     for hold in capabilities()["inherited"]["holdBars"]:
+-        # The symbol in the model name is replaced per contract by the Factory.
+-        strategy = sweep_strategy("TEMPLATE", hold, nominal)
+-        model = StrategyDef.model_validate(strategy.model_dump(mode="json"))
+-        if (model.entry_long is None or model.entry_short is None
+-                or not {column("long"), column("short")} <= {indicator.id for indicator in model.indicators}
+-                or model.risk.sizing != "fixed_quote" or model.risk.exit_after_bars != hold
+-                or Decimal(str(model.risk.fixed_quote)) != Decimal(str(nominal))):
+-            raise ValueError("O modelo nativo diverge do preset ou do nominal solicitado.")
+-        models.append(model.model_dump(mode="json"))
++        variants = [build_candidate("TEMPLATE", hold, nominal, rule, plan) for rule in rules]
++        if not plan or plan["compareSweep"]:
++            variants.append(sweep_strategy("TEMPLATE", hold, nominal))
++        for strategy in variants:
++            model = StrategyDef.model_validate(strategy.model_dump(mode="json"))
++            if (model.entry_long is None or model.entry_short is None
++                    or not {column("long"), column("short")} <= {indicator.id for indicator in model.indicators}
++                    or model.risk.sizing != "fixed_quote" or model.risk.exit_after_bars != hold
++                    or Decimal(str(model.risk.fixed_quote)) != Decimal(str(nominal))):
++                raise ValueError("O modelo nativo diverge do preset ou do nominal solicitado.")
++            models.append(model.model_dump(mode="json"))
++    if plan:
++        import hashlib
++        import inspect
++        from candidates import mine, native_directions
++        from ledger import campaign_screen, simulate
++        from strategy_rules import NATIVE_HISTORY_BARS, native_confirmation
++        kernel = "\n".join(inspect.getsource(fn) for fn in (mine, native_directions, native_confirmation, simulate, campaign_screen))
++        models = {"definitions": models, "plan": plan, "historyBars": NATIVE_HISTORY_BARS,
++                  "kernel": hashlib.sha256(kernel.encode()).hexdigest()}
+     return {"profile": normalized, "model": {
+         "engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
+         "ruleHash": RULE_HASH, "modelsHash": canonical_hash(models),
+@@ -35,6 +52,11 @@ if __name__ == "__main__":
+     try:
+         body = prepare(json.load(sys.stdin)["profile"])
+         status = 200
+-    except (ValueError, TypeError, KeyError, ArithmeticError):
+-        status, body = 422, {"error": "Perfil incompatível com o preset do AlgoMaker e da QuantInsight."}
++    except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
++        if hasattr(exc, "errors"):
++            problem = exc.errors(include_input=False, include_url=False)[0]
++            detail = ".".join(str(key) for key in problem["loc"]) + " " + problem["msg"]
++        else:
++            detail = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
++        status, body = 422, {"error": "O compilador do AlgoMaker recusou a configuração. " + detail[:300]}
+     print(json.dumps({"status": status, "body": body}, ensure_ascii=False, allow_nan=False))
+diff --git a/factory/test_combined_research.py b/factory/test_combined_research.py
+new file mode 100644
+index 0000000..c548442
+--- /dev/null
++++ b/factory/test_combined_research.py
+@@ -0,0 +1,97 @@
++"""Check native entry parity, frozen training selection and exact OOS gates."""
++import unittest
++from decimal import Decimal
++from pathlib import Path
++import sys
++from types import SimpleNamespace
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import pandas as pd
++from candidates import mine, native_directions, technical_strategy
++from ledger import campaign_screen, simulate
++from market import DAY, STEP
++from research_profile import DEFAULT_PROFILE
++from strategy_rules import column
++
++D = Decimal
++
++
++class CombinedResearchTest(unittest.TestCase):
++    def frame(self):
++        bars = 7 * DAY // STEP
++        rising = [100 + (i if i < 5 * DAY // STEP else 2 * 5 * DAY // STEP - i)/10 + (i % 4)*.08 for i in range(bars)]
++        data = pd.DataFrame(dict(timestamp=[i*STEP for i in range(bars)],
++                                 open=rising, high=rising, low=rising, close=rising, volume=[1000.]*bars))
++        for side in ("long", "short"):
++            data[column(side)] = 0.
++            data[column(side) + "_valid"] = True
++        data.loc[400, column("long")] = 1.
++        data.loc[440, column("short")] = 1.
++        data.loc[510, column("long")] = 1.
++        data.loc[545, column("short")] = 1.
++        return data
++
++    def test_only_sweep_and_concurrent_native_confirmation_admits(self):
++        df = self.frame()
++        for code in ("EMA", "RSI"):
++            s = technical_strategy("BTCUSDT", 8, 250, code, 14)
++            sig, missing = native_directions(s, df, 4*DAY, 7*DAY)
++            self.assertEqual(missing, [])
++            self.assertEqual(sig, {400*STEP:1, 440*STEP:0, 510*STEP:0, 545*STEP:-1})
++            df_short = df.iloc[35:]
++            _, missing = native_directions(s, df_short, 4*DAY, 7*DAY)
++            self.assertEqual(missing, [400*STEP])
++
++    def test_train_and_oos_do_not_overlap_and_reference_cannot_be_promoted(self):
++        df = self.frame()
++        start, end = 5*DAY, 7*DAY
++        spec = SimpleNamespace(tick_size=D(".001"), quantity_step=D(".001"),
++                               minimum_quantity=D(".001"), minimum_notional=D("5"))
++        def run(prices):
++            raw = {i*STEP: (D(str(px)), D(str(px))) for i, px in enumerate(prices)}
++            def sim(directions, hold, first, stop, **kw):
++                return simulate({}, (raw, raw, {}, 10*DAY), directions, spec, hold, first, stop, **kw)
++            return mine("BTCUSDT", df, start, end, [8,16], 250,
++                        dict(emaPeriods=[9,21], rsiPeriods=[14], trainingDays=1, compareSweep=True), sim)
++
++        selected, search, controls = run(df.close.tolist())
++        self.assertEqual(len(search["training_results"]), 6)
++        self.assertEqual(len(selected), 4)
++        self.assertFalse(any("ema21" in s for s in search["selected"]))  # training tie, shortest period
++        self.assertEqual(set(controls), {8,16})
++        for strategy, hold, verdict, details in selected:
++            self.assertIn(strategy.name, search["training_results"])
++            self.assertEqual(details["sweep_baseline"]["trades"], 2)
++            self.assertEqual(verdict["trades"], 1)
++            self.assertTrue(all(start <= t["entry_ms"] <= t["exit_ms"] < end for t in verdict["trade_ledger"]))
++        altered = df.close.tolist()
++        altered[510:] = [20 + i for i in range(len(altered[510:]))]
++        _, replay, _ = run(altered)
++        self.assertEqual(search["selected"], replay["selected"])
++        self.assertEqual(search["training_results"], replay["training_results"])
++        self.assertNotEqual(search["sweep_baseline"][8]["final_equity"], replay["sweep_baseline"][8]["final_equity"])
++
++    def test_custom_mcp_expression_prepares_and_executes_without_indicator_grid(self):
++        from candidates import build_candidate, technical_rules
++        from native_entries import grammar
++        from prepare_research import prepare
++        # This uses a native RSI declaration and AST passed in the thesis's plan.
++        template = grammar([])["example"]
++        plan = dict(emaPeriods=[], rsiPeriods=[], trainingDays=15, compareSweep=True, nativeEntries=[template])
++        rule, = technical_rules(plan)
++        strategy = build_candidate("BTCUSDT", 8, 250, rule, plan)
++        signals, missing = native_directions(strategy, self.frame(), 4*DAY, 7*DAY)
++        self.assertEqual((signals[400*STEP], signals[545*STEP], missing), (1, -1, []))
++        configured = dict(DEFAULT_PROFILE, technicalSearch=plan, drawdownComparison="lt",
++                          entryWindowSeconds=40, requireLeverage10x=True)
++        prepared = prepare(configured)
++        self.assertEqual(prepared["profile"], configured)
++        self.assertNotEqual(prepared["model"]["modelsHash"], prepare(DEFAULT_PROFILE)["model"]["modelsHash"])
++
++    def test_drawdown_equality_uses_profile_operator_before_rounding(self):
++        profile = dict(DEFAULT_PROFILE, maxDrawdownPctInclusive=15)
++        for op, equity, result in (("lt", "850", "FAIL"), ("lte", "850", "PASS"),
++                                    ("lt", "850.000000000000000000001", "PASS")):
++            v = campaign_screen([2, -1], [1000, equity], complete=True,
++                                profile=dict(profile, drawdownComparison=op))
++            self.assertEqual(v["outcome"], result)
+diff --git a/factory/test_research_profile.py b/factory/test_research_profile.py
+index 2214049..d19145d 100644
+--- a/factory/test_research_profile.py
++++ b/factory/test_research_profile.py
+@@ -55,7 +55,7 @@ class ResearchProfileTest(unittest.TestCase):
+             with self.assertRaises(InterruptedError):
+                 run_symbol(Path("state"), "BTCUSDT", p, Path("campaign_cache"))
+             fetch.assert_called_once_with(Path("campaign_cache"), "BTCUSDT", end-64*DAY, end)
+-        for change in ({"oosDays": 0}, {"oosDays":366}, {"entryWindowSeconds":True}, {"entryWindowSeconds":31}):
++        for change in ({"oosDays": 0}, {"oosDays":366}, {"entryWindowSeconds":True}, {"entryWindowSeconds":41}):
+             with self.subTest(change=change), self.assertRaises(ValueError):
+                 normalize_profile(dict(PROFILE, **change))
+
+diff --git a/monitor/market.py b/monitor/market.py
+index 9415ce4..b8686ab 100644
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -237,10 +237,11 @@ class Feed:
+         # Hydrate existing journals away from the close; leave the account loop time to mark positions.
+         if not specs:
+             return
++        spec_window = max(spec.get("entry_window_seconds", 30) for spec in specs.values()) * 1000
+         stop = time.monotonic() + 1
+         for symbol, spec in specs.items():
+             phase = milliseconds() % STEP
+-            if phase <= 30_000 or phase >= STEP - 10_000 or time.monotonic() >= stop:
++            if phase <= spec_window or phase >= STEP - 10_000 or time.monotonic() >= stop:
+                 break
+             latest, = self.db.execute("SELECT MAX(opened) FROM observed_bars WHERE symbol=?", (symbol,)).fetchone()
+             model = self.models.get(symbol)
+@@ -288,6 +289,29 @@ class Feed:
+
+             return model
+
++    def technical_frame(self, symbol, opened, launched_at, at, last_row):
++        import pandas as pd
++        from strategy_rules import NATIVE_HISTORY_BARS, NativeHistoryUnavailable, SIDES, column
++
++        start = opened - (NATIVE_HISTORY_BARS - 1) * STEP
++        if start < launched_at:
++            raise NativeHistoryUnavailable("native_indicator_history_unavailable")
++        records = []
++        for stamp, payload in self.db.execute(
++            "SELECT opened,payload FROM observed_bars WHERE symbol=? AND opened>=? AND opened<? "
++            "AND received<=? ORDER BY opened", (symbol, start, opened, at)
++        ):
++            row = json.loads(payload)
++            records.append(dict(timestamp=stamp, **dict(zip(("open","high","low","close","volume"),
++                                                            map(float, row[1:6])))))
++        frame = pd.DataFrame(records + [last_row])
++        for side in SIDES:
++            col = column(side)
++            frame[col] = 0.
++            frame[col + "_valid"] = False
++            frame.loc[frame.index[-1], [col, col + "_valid"]] = [last_row[col], last_row[col + "_valid"]]
++        return frame
++
+     def signals(self, spec):
+         import pandas as pd
+         from mm_engine.strategy.ast import StrategyDef
+@@ -295,6 +319,8 @@ class Feed:
+         from quantinsight.structure_flow.common import canonical_hash
+         from strategy_rules import RULE_CONFIG, column, evaluate_pair, register_entry_filters, required_source
+
++        from strategy_rules import NativeHistoryUnavailable, native_confirmation
++
+         symbol = spec["symbol"]
+         source = required_source(symbol)
+         self.capture(symbol)
+@@ -341,23 +367,53 @@ class Feed:
+             at = milliseconds()
+             if candle.end_ms != at // STEP * STEP:
+                 raise ValueError("latest closed candle unavailable")
+-            receipts = evaluate_pair(tape, end_ms=candle.end_ms, decision_ms=at, close=candle.close,
+-                                     perspective="as_known", entry_window_seconds=window)
++            sweep_key = spec.get("campaign_id"), candle.end_ms, window
++            if model.get("sweep_key") != sweep_key:
++                model["sweep_receipts"] = evaluate_pair(tape, end_ms=candle.end_ms, decision_ms=at,
++                                                        close=candle.close, perspective="as_known",
++                                                        entry_window_seconds=window)
++                model["sweep_key"] = sweep_key
++            receipts = model["sweep_receipts"]
+             frame = dict(timestamp=candle.start_ms, **{k: float(getattr(candle, k)) for k in ("open","high","low","close")},
+                          volume=float(model["volume"]))
+             for side, receipt in receipts.items():
+                 col = column(side)
+                 frame[col] = float(receipt.outcome == "PASS") if receipt.outcome != "UNAVAILABLE" else float("nan")
+                 frame[col + "_valid"] = receipt.outcome != "UNAVAILABLE"
+-            register_entry_filters()
+-            outputs = evaluate_strategy(StrategyDef.model_validate(spec["strategy_def"]), pd.DataFrame([frame]))
++            records = {s: {"id": r.decision_id, "outcome": r.outcome, "reasons": list(r.reasons),
++                           "valid_until": r.valid_until_ms, "available_at": r.available_at_ms,
++                           "evidence_ids": list(r.evidence_ids), "features": {**r.features, "bar_received_ms": received,
++                           "evaluated_ms": r.available_at_ms}} for s, r in receipts.items()}
++            passing = [s for s in receipts if receipts[s].outcome == "PASS"]
++            sides = []
++            if passing:
++                strategy = StrategyDef.model_validate(spec["strategy_def"])
++                if spec.get("technical_rule"):
++                    try:
++                        history = self.technical_frame(symbol, latest, model["identity"][1], at, frame)
++                        flags = dict(zip(("long", "short"), native_confirmation(strategy, history)))
++                    except NativeHistoryUnavailable:
++                        flags = {}
++                    at = milliseconds()
++                    for side in passing:
++                        record = records[side]
++                        record["features"].update(technical_rule=spec["technical_rule"], sweep_receipt_id=record["id"],
++                                                  evaluated_ms=at)
++                        if side not in flags:
++                            record.update(outcome="UNAVAILABLE", reasons=["native_indicator_history_unavailable"])
++                        elif not flags[side]:
++                            record.update(outcome="FAIL", reasons=["native_indicator_condition_failed"])
++                        record["available_at"] = at
++                        record["id"] = canonical_hash((spec["campaign_id"], spec["entry_key"], record["id"],
++                                                       at, record["outcome"]))
++                    sides = [side for side in passing if flags.get(side)]
++                else:
++                    register_entry_filters()
++                    outputs = evaluate_strategy(strategy, pd.DataFrame([frame]))
++                    sides = [s for s in passing if bool(outputs["entry_" + s].iloc[-1])]
+             if window is not None and milliseconds() > deadline:
+                 at = milliseconds()
+                 return unavailable("decision_deadline_missed", False)
+-            sides = [s for s,r in receipts.items() if r.outcome == "PASS" and bool(outputs["entry_" + s].iloc[-1])]
+             return {"bar_end": candle.end_ms, "side": sides[0] if len(sides) == 1 else None,
+                     "bybit_reference_price": str(candle.close), "listing_version": list(model["identity"]),
+-                    "receipts": {s: {"id": r.decision_id, "outcome": r.outcome, "reasons": list(r.reasons),
+-                                     "valid_until": r.valid_until_ms, "available_at": r.available_at_ms,
+-                                     "evidence_ids": list(r.evidence_ids), "features": {**r.features, "bar_received_ms": received, "evaluated_ms": at}}
+-                                 for s,r in receipts.items()}}
++                    "receipts": records}
+diff --git a/monitor/paper.py b/monitor/paper.py
+index 42368cd..28d6ba9 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -5,6 +5,7 @@ from datetime import datetime, timezone
+ from decimal import Decimal, ROUND_DOWN, ROUND_UP
+ import fcntl
+ from fractions import Fraction
++from functools import lru_cache
+ import hashlib
+ import json
+ import os
+@@ -47,6 +48,24 @@ def matches_campaign(snapshot):
+         return False
+
+
++@lru_cache(maxsize=4096)
++def expected_technical_model(symbol, hold, nominal, rule_json, plan_json):
++    from factory.candidates import build_candidate
++    strategy = build_candidate(symbol, hold, nominal, json.loads(rule_json), json.loads(plan_json))
++    return strategy.name, strategy.model_dump(mode="json")
++
++
++def technical_approval(row, research):
++    search, rule = research.get("technicalSearch"), row.get("technical_rule")
++    if not search:
++        return rule is None
++    if not isinstance(rule, dict):
++        return False
++    name, model = expected_technical_model(row["symbol"], row["hold_bars"], research["fixedQuoteUsdt"],
++                                           json.dumps(rule, sort_keys=True), json.dumps(search, sort_keys=True))
++    return row["strategy_id"] == name and row["strategy_def"] == model
++
++
+ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+     try:
+         gains, losses = (Fraction(D(str(row[k]))) for k in ("net_gains_usdt", "net_losses_usdt"))
+@@ -58,6 +77,8 @@ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+                 row["outcome"] == "PASS" and losses > 0 and gains > pf * losses and
+                 type(numerator) is int and type(denominator) is int and denominator > 0 and
+                 0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
++                (research.get("drawdownComparison") != "lt" or numerator < dd_fraction * denominator) and
++                technical_approval(row, research) and
+                 row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and row["hold_bars"] in (8,16) and
+                 D(str(row["fixed_quote_usdt"])) == D(str(research.get("fixedQuoteUsdt", DEFAULT_PROFILE["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+@@ -256,7 +277,7 @@ def shared_signal(db, feed, spec, end, entry_key, variants=(), gate=None, select
+         WHERE campaign_id=? AND symbol=? AND bar_end=? AND entry_key=?""", key).fetchone()
+     signal = json.loads(row[0]) if row else signal_outbox.original(db, key)
+     if signal is None:
+-        signal = feed.signals(spec)
++        signal = feed.signals({**spec, "entry_key": entry_key})
+         if signal["bar_end"] != end:
+             raise ValueError("o fechamento mudou durante a avaliação da entrada")
+         sides = [signal["receipts"][side]["id"] for side in ("long", "short")]
+@@ -455,7 +476,7 @@ def cycle(db, feed, root, gate=None):
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {"technical_search_protocol":1, "research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+@@ -547,7 +568,7 @@ def main():
+                     return
+                 # Wake just after the UTC boundary to observe the close inside the QI decision deadline.
+                 remaining = STEP - milliseconds() % STEP
+-                poll = 1 if feed.requests and STEP - remaining < RULE_CONFIG["decision_delay_ms"] else max(1, config.poll)
++                poll = 1 if feed.requests and STEP - remaining < status["decision_delay_ms"] else max(1, config.poll)
+                 time.sleep(min(poll, (remaining + 30) / 1000))
+         finally:
+             if feed is not None:
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+index 853078e..1713466 100644
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -77,7 +77,7 @@ def record(db, spec, signal, variants):
+         receipt = signal["receipts"].get(side, {})
+         at, end = receipt.get("available_at"), signal["bar_end"]
+         window = spec.get("entry_window_seconds")
+-        if window is not None and (type(window) is not int or not 1 <= window <= 30):
++        if window is not None and (type(window) is not int or not 1 <= window <= 40):
+             raise ValueError("Invalid entry window for a Bybit receipt.")
+         deadline = end + (window if window is not None else 30) * 1000
+         expiry = receipt.get("valid_until", 0)
+diff --git a/monitor/test_native_signals.py b/monitor/test_native_signals.py
+new file mode 100644
+index 0000000..e912770
+--- /dev/null
++++ b/monitor/test_native_signals.py
+@@ -0,0 +1,63 @@
++import json
++import sqlite3
++import unittest
++from contextlib import nullcontext
++from decimal import Decimal
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from factory.candidates import technical_strategy
++from market import Feed, STEP
++from strategy_rules import Decision, NATIVE_HISTORY_BARS
++
++
++class NativeMonitorTest(unittest.TestCase):
++    def test_reuses_sweep_and_reads_rolling_indicator_inputs_as_known_at_decision(self):
++        end = 2000 * STEP
++        at = end + 100
++        first = end - NATIVE_HISTORY_BARS * STEP
++        db = sqlite3.connect(":memory:")
++        self.addCleanup(db.close)
++        feed = Feed(db)
++        self.addCleanup(feed.close)
++        prices = [100+i for i in range(NATIVE_HISTORY_BARS)]
++        for i, price in enumerate(prices):
++            opened = first + i*STEP
++            row = [str(opened), *[str(price)]*4, "1"]
++            db.execute("INSERT INTO observed_bars VALUES(?,?,?,?)", ("BTCUSDT", opened, json.dumps(row), at))
++        c = Decimal(prices[-1])
++        candle = SimpleNamespace(start_ms=end-STEP, end_ms=end, open=c, high=c, low=c, close=c)
++        model = {"journal": object(), "identity": ("btc_listing", 0), "candle": candle, "volume": 1}
++        feed.catalog = SimpleNamespace(activate=lambda *_, **kw: nullcontext())
++        raw = {s: Decision("PASS" if s=="long" else "FAIL", (), "sweep"+s, at, end+40001, (), {})
++               for s in ("long", "short")}
++
++        def evaluate(indicator):
++            rule = {"indicator": indicator, "period": 9}
++            strat = technical_strategy("BTCUSDT", 8, 250, **rule)
++            return feed.signals({"symbol": "BTCUSDT", "campaign_id": "test", "entry_window_seconds": 40,
++                                 "entry_key": indicator, "technical_rule": rule, "strategy_def": strat.model_dump(mode="json")})
++
++        with (patch("market.milliseconds", return_value=at), patch.object(feed, "capture"),
++              patch.object(feed, "advance_model", return_value=model),
++              patch("strategy_rules.evaluate_pair", return_value=raw) as sweep):
++            ema = evaluate("EMA")
++            self.assertEqual(ema["side"], "long")
++            self.assertEqual(ema["receipts"]["long"]["features"]["sweep_receipt_id"], "sweeplong")
++            # Undefined native RSI for this one-sided history is distinguishable from a failed condition.
++            rsi = evaluate("RSI")
++            self.assertIsNone(rsi["side"])
++            self.assertEqual(rsi["receipts"]["long"]["reasons"], ["native_indicator_history_unavailable"])
++            stamp = end - 2*STEP
++            db.execute("UPDATE observed_bars SET payload=? WHERE opened=?",
++                       (json.dumps([str(stamp), *(["10000"]*4), "1"]), stamp))
++            rejected = evaluate("EMA")
++            self.assertIsNone(rejected["side"])
++            self.assertEqual(rejected["receipts"]["long"]["outcome"], "FAIL")
++            self.assertEqual(rejected["receipts"]["long"]["reasons"], ["native_indicator_condition_failed"])
++            # A missing historical candle received later cannot be used when interpreting this receipt.
++            db.execute("UPDATE observed_bars SET received=? WHERE opened=?", (at+1, first))
++            gap = evaluate("EMA")
++            self.assertEqual(gap["receipts"]["long"]["outcome"], "UNAVAILABLE")
++            self.assertNotEqual(ema["receipts"]["long"]["id"], gap["receipts"]["long"]["id"])
++            sweep.assert_called_once()
+diff --git a/monitor/test_research_profile.py b/monitor/test_research_profile.py
+index 5362c54..e15e47f 100644
+--- a/monitor/test_research_profile.py
++++ b/monitor/test_research_profile.py
+@@ -66,6 +66,20 @@ class VariableProfileMonitor(unittest.TestCase):
+                             paper.cycle(db, feed, root, gate)
+                         second_quote.assert_not_called()
+
++    def test_strict_drawdown_and_combined_definition_must_match(self):
++        from factory.candidates import build_candidate
++        plan = {"emaPeriods": [9], "rsiPeriods": [], "trainingDays": 30, "compareSweep": True}
++        research = dict(DEFAULT_PROFILE, maxDrawdownPctInclusive=15, drawdownComparison="lt", technicalSearch=plan)
++        row = dict(spec(), max_drawdown_fraction=[15,100], technical_rule={"indicator":"EMA","period":9})
++        ident = row["campaign_id"]
++        strat = build_candidate(row["symbol"], row["hold_bars"], 250, row["technical_rule"], plan)
++        row.update(strategy_id=strat.name, strategy_def=strat.model_dump(mode="json"))
++        self.assertFalse(paper.approval(row, ident, research))
++        row["max_drawdown_fraction"] = [1499999, 10000000]
++        self.assertTrue(paper.approval(row, ident, research))
++        self.assertFalse(paper.approval(dict(row, strategy_def=spec()["strategy_def"]), ident, research))
++        self.assertFalse(paper.approval(dict(row, technical_rule=None), ident, research))
++
+     def test_order_size_comes_from_research_for_every_wallet(self):
+         profile = dict(DEFAULT_PROFILE, fixedQuoteUsdt=1500)
+         ident = campaign_id(CATALOG, profile)
+diff --git a/native_entries.py b/native_entries.py
+new file mode 100644
+index 0000000..28a7cd6
+--- /dev/null
++++ b/native_entries.py
+@@ -0,0 +1,100 @@
++"""Discover and compile native AlgoMaker entry predicates for closed 15m Bybit bars."""
++import json
++import math
++import sys
++from functools import lru_cache
++
++from mm_engine.indicators.registry import list_indicators
++from mm_engine.strategy.ast import StrategyDef
++
++PRICE_FIELDS = {"open", "high", "low", "close", "volume"}
++BOOLEAN_NODES = {"and", "or", "not", "cmp", "crossover", "crossunder", "ichimoku_kijun_cross"}
++
++
++@lru_cache(maxsize=1)
++def catalog():
++    return {item["code"]: item for item in list_indicators() if item["builtin"]}
++
++
++def grammar(codes):
++    builtins = catalog()
++    if not isinstance(codes, list) or not all(isinstance(c, str) and c in builtins for c in codes):
++        raise ValueError("Unknown native indicator code. Discover the available codes first.")
++    definitions = StrategyDef.model_json_schema()["$defs"]
++    nodes = {}
++    for definition in definitions.values():
++        properties = definition.get("properties", {})
++        kind = properties.get("kind", {}).get("const")
++        if kind and kind != "series_higher_tf":
++            nodes[kind] = {k: v.get("enum", v.get("type", "node")) for k, v in properties.items() if k != "kind"}
++    rsi = {"kind": "ref", "id": "rsi", "output": "value"}
++    mid = {"kind": "const", "value": 50}
++    return {
++        "codes": sorted(builtins), "nodes": nodes, "indicators": [builtins[c] for c in codes],
++        "example": {"label": "rsi_mid", "indicators": [{"id": "rsi", "code": "RSI", "params": {"period": 14}}],
++                    "entry_long": {"kind": "cmp", "op": ">", "left": rsi, "right": mid},
++                    "entry_short": {"kind": "cmp", "op": "<", "left": rsi, "right": mid}},
++    }
++
++
++def validate_declarations(declarations):
++    outputs = {}
++    for decl in declarations:
++        spec = catalog().get(decl.code)
++        if not spec or decl.id in outputs:
++            raise ValueError(f"Unknown native indicator or duplicate declaration: {decl.id}")
++        outputs[decl.id] = spec["outputs"]
++        params = {p["name"]: p for p in spec["params"]}
++        for key, value in decl.params.items():
++            p = params.get(key)
++            if p is None:
++                raise ValueError(f"Unknown parameter for {decl.code}: {key}")
++            kind = p["type"]
++            if kind == "string":
++                if key != "source" or not isinstance(value, str) or value not in PRICE_FIELDS:
++                    raise ValueError(f"Indicator {decl.code} requires a native OHLCV source.")
++            elif ((kind == "int" and type(value) is not int) or type(value) not in (float, int)
++                  or not math.isfinite(value) or (p["min"] is not None and value < p["min"])
++                  or (p["max"] is not None and value > p["max"])):
++                raise ValueError(f"Invalid native parameter {key} for {decl.code}.")
++    return outputs
++
++
++def validate_node(node, outputs):
++    kind = node["kind"]
++    if kind == "series_higher_tf" or not 0 <= node.get("shift", 0) < 384:
++        raise ValueError("Entry needs data outside its closed 15m observation window.")
++    if kind == "ref" and node["output"] not in outputs.get(node["id"], ()):
++        raise ValueError("Entry references an unknown native indicator output.")
++    if kind == "ichimoku_kijun_cross" and ("kijun" not in outputs.get(node["ref_id"], ())
++                                          or not 1 <= node["lookback_bars"] < 384):
++        raise ValueError("Kijun cross requires a native Kijun series within the 15m history.")
++    if kind in ("and", "or") and not node["children"]:
++        raise ValueError("Expected a nonempty native predicate.")
++    observed = kind in ("series", "time", "ref", "ichimoku_kijun_cross")
++    for value in node.values():
++        for child in (value if isinstance(value, list) else [value]):
++            if isinstance(child, dict):
++                observed = validate_node(child, outputs) or observed
++    return observed
++
++
++def build_native_entry(spec, name, risk):
++    from strategy_rules import bind_entries
++    strategy = StrategyDef(name=name, risk=risk, indicators=spec["indicators"], long_only=False,
++                           entry_long=spec["entry_long"], entry_short=spec["entry_short"])
++    outputs = validate_declarations(strategy.indicators)
++    for entry in (strategy.entry_long, strategy.entry_short):
++        node = entry.model_dump(mode="json")
++        if node["kind"] not in BOOLEAN_NODES or not validate_node(node, outputs):
++            raise ValueError("Each side requires a native boolean entry using observed data.")
++    return bind_entries(strategy)
++
++
++if __name__ == "__main__":
++    try:
++        payload = json.load(sys.stdin)
++        result = {"status": 200, "body": grammar(payload.get("codes", []))}
++    except (TypeError, AttributeError, ValueError) as exc:
++        result = {"status": 422, "body": {"error": str(exc)}}
++    print(json.dumps(result, allow_nan=False))
+diff --git a/ops/control.py b/ops/control.py
+index 3d52918..c9019c5 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -233,7 +233,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, technical_search_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -333,6 +333,10 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 live_version = command["profile"].get("livePolicyVersion")
+                 if live_version is not None and info.get("live_policy_version") != live_version:
+                     return 409, f"The running {name} needs an update for this live policy version."
++                needs_plan = (any(k in command["profile"] for k in ("technicalSearch", "drawdownComparison", "requireLeverage10x"))
++                              or command["profile"]["entryWindowSeconds"] > 30)
++                if needs_plan and info.get("technical_search_protocol") != 1:
++                    return 409, f"The running {name} needs to load the updated research interpreter."
+                 extended = (command.get("paperEntries", True) is False or
+                             any(command["profile"][k] != DEFAULT_PROFILE[k] for k in ("oosDays", "entryWindowSeconds")))
+                 if (info.get("research_protocol") != 1 or info.get("execution_policy_protocol") != 1 or
+diff --git a/ops/start-worker.sh b/ops/start-worker.sh
+index 773867d..2c3dee6 100755
+--- a/ops/start-worker.sh
++++ b/ops/start-worker.sh
+@@ -11,6 +11,7 @@ deps=${QI_EXTRA_PACKAGES:-"$projects/OMEX/omex-terminal-backend/.venv/lib/python
+ export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$project:$qi/src:$deps" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ "$engine" -B -c "from importlib.metadata import version; import quantinsight.structure_flow.bybit_factory; assert version('mm-engine')=='0.0.219'"
+ case "$role" in
++    research-grammar) exec "$engine" -B "$project/native_entries.py" ;;
+     prepare-research) exec "$engine" -B "$project/factory/prepare_research.py" ;;
+     publish-policy) exec "$engine" -B "$project/factory/campaign.py" --state-dir "$state" --publish-execution-policy ;;
+     factory) exec "$engine" -B "$project/factory/campaign.py" --state-dir "$state" --workers "${3:-3}" ;;
+diff --git a/research_profile.py b/research_profile.py
+index b19e920..524cf11 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -27,9 +27,75 @@ LIMITS = {
+ }
+
+
++PERIODS_SCHEMA = {"type": "array", "uniqueItems": True, "maxItems": 32,
++                  "items": {"type": "integer", "minimum": 2, "maximum": 200}}
++TECHNICAL_SCHEMA = {
++    "type": "object", "additionalProperties": False,
++    "required": ["emaPeriods", "rsiPeriods", "trainingDays", "compareSweep"],
++    "properties": {
++        "emaPeriods": PERIODS_SCHEMA, "rsiPeriods": PERIODS_SCHEMA,
++        "trainingDays": {"type": "integer", "minimum": 1, "maximum": 365},
++        "compareSweep": {"type": "boolean"},
++        "nativeEntries": {"type": "array", "maxItems": 32, "items": {
++            "type": "object", "additionalProperties": False,
++            "required": ["label", "indicators", "entry_long", "entry_short"],
++            "properties": {
++                "label": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
++                "indicators": {"type": "array", "maxItems": 16, "items": {"type": "object"}},
++                "entry_long": {"type": "object"}, "entry_short": {"type": "object"},
++            },
++        }},
++    },
++}
++
++
++def research_options(raw):
++    options = {}
++    if "drawdownComparison" in raw:
++        op = raw.pop("drawdownComparison")
++        if op not in ("lt", "lte"):
++            raise ValueError("Invalid drawdown comparison.")
++        options["drawdownComparison"] = op
++    if "requireLeverage10x" in raw:
++        exact = raw.pop("requireLeverage10x")
++        if type(exact) is not bool:
++            raise ValueError("Expected boolean requireLeverage10x.")
++        options["requireLeverage10x"] = exact
++    if "technicalSearch" in raw:
++        plan = raw.pop("technicalSearch")
++        required = set(TECHNICAL_SCHEMA["required"])
++        if not isinstance(plan, dict) or set(plan) not in (required, required | {"nativeEntries"}):
++            raise ValueError("Incomplete technical search.")
++        if type(plan["trainingDays"]) is not int or not 1 <= plan["trainingDays"] <= 365:
++            raise ValueError("Training requires 1 to 365 completed days.")
++        if type(plan["compareSweep"]) is not bool:
++            raise ValueError("Expected a boolean sweep comparison.")
++        for key in ("emaPeriods", "rsiPeriods"):
++            periods = plan[key]
++            if (not isinstance(periods, list) or len(periods) > 32 or
++                    any(type(i) is not int or not 2 <= i <= 200 for i in periods) or
++                    len(set(periods)) != len(periods)):
++                raise ValueError("Invalid or repeated native indicator periods.")
++        entries = plan.get("nativeEntries", [])
++        if not isinstance(entries, list) or len(entries) > 32 or not any((entries, plan["emaPeriods"], plan["rsiPeriods"])):
++            raise ValueError("Specify native entry expressions or at least one indicator period.")
++        labels = set()
++        for item in entries:
++            if (not isinstance(item, dict) or set(item) != {"label", "indicators", "entry_long", "entry_short"}
++                    or not isinstance(item["label"], str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", item["label"])
++                    or item["label"] in labels or not isinstance(item["indicators"], list)
++                    or len(item["indicators"]) > 16 or not all(isinstance(v, dict) for v in item["indicators"])
++                    or not all(isinstance(item[k], dict) for k in ("entry_long", "entry_short"))):
++                raise ValueError("Invalid native entry definition or duplicate label.")
++            labels.add(item["label"])
++        options["technicalSearch"] = plan
++    return options
++
++
+ def normalize_profile(raw):
+     if isinstance(raw, dict):
+         raw = {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw}
++    options = research_options(raw) if isinstance(raw, dict) else {}
+     live_policy = {}
+     if isinstance(raw, dict) and "livePolicyVersion" in raw:
+         version = raw.pop("livePolicyVersion")
+@@ -52,12 +118,12 @@ def normalize_profile(raw):
+     cores = raw["factoryCpuCores"]
+     if type(cores) is not int or not 1 <= cores <= 8:
+         raise ValueError("factoryCpuCores requires an integer from 1 to 8.")
+-    for name, maximum in (("oosDays", 365), ("entryWindowSeconds", 30)):
++    for name, maximum in (("oosDays", 365), ("entryWindowSeconds", 40)):
+         if type(raw[name]) is not int or not 1 <= raw[name] <= maximum:
+             raise ValueError(f"{name} requires an integer from 1 to {maximum}.")
+         result[name] = raw[name]
+     # Keeping this field absent on old receipts preserves their campaign digest.
+-    return {**result, "factoryCpuCores": cores, **live_policy}
++    return {**result, "factoryCpuCores": cores, **live_policy, **options}
+
+
+ def same_profile(left, right):
+@@ -79,6 +145,8 @@ def campaign_id(catalog_id, profile):
+     for key in ("fixedQuoteUsdt", "oosDays", "entryWindowSeconds"):
+         if normalized[key] == DEFAULT_PROFILE[key]:
+             del normalized[key]
++    if "technicalSearch" in normalized:
++        normalized["nativeSearchVersion"] = 1
+     wire = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+     return prefix + "-p" + hashlib.sha256(wire).hexdigest()[:24]
+
+@@ -96,7 +164,10 @@ def capabilities():
+                 **{k: {"type": "number", "minimum": lo, "maximum": hi, "multipleOf": 0.000001}
+                    for k, (lo, hi) in LIMITS.items()},
+                 "oosDays": {"type": "integer", "minimum": 1, "maximum": 365},
+-                "entryWindowSeconds": {"type": "integer", "minimum": 1, "maximum": 30},
++                "entryWindowSeconds": {"type": "integer", "minimum": 1, "maximum": 40},
++                "drawdownComparison": {"type": "string", "enum": ["lt", "lte"]},
++                "technicalSearch": TECHNICAL_SCHEMA,
++                "requireLeverage10x": {"type": "boolean"},
+                 "factoryCpuCores": {"type": "integer", "minimum": 1, "maximum": 8},
+             },
+         },
+@@ -104,12 +175,14 @@ def capabilities():
+         "signal": "Liquidity Sweep direcional. Compra após pavio atravessar a zona inferior e fechar acima; venda simétrica.",
+         "zoneSource": "Pivôs de preço confirmados e sobrepostos da QuantInsight, em Bybit LAST 15m.",
+         "zonePriority": "Priorizar número de pivôs sobrepostos; desempatar por distância à abertura do candle.",
+-        "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "sinais personalizados"],
++        "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "mercados sem dados disponíveis no worker"],
+         "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "maxLeverage": DEFAULT_MAX_LEVERAGE,
+                       "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
+         "sizing": "O preset do AlgoMaker usa RiskConfig.fixed_quote (fixedQuoteUsdt em USDT por entrada). O Factory publica a política da campanha para revisão e autorização no terminal.",
+         "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
+-        "screen": "Capital inicial em USDT por backtest; PF líquido estritamente maior e drawdown percentual inclusivo.",
++        "screen": "PF líquido estrito, DD estrito com lt ou inclusivo com lte. Bybit LAST e MARK, comissões e slippage em ambas as pontas e funding realizado nos settlements.",
++        "technicalSearch": "Componha expressões de entrada do AlgoMaker com o sweep obrigatório por lado. As grades EMA e RSI e nativeEntries usam treino anterior ao OOS. compareSweep calcula uma referência somente sweep por saída. Na ausência de technicalSearch a campanha usa somente o sweep.",
++        "leverage": "requireLeverage10x exige leitura de 10x no contrato/lado para entrada. Não muda o nominal nem a conta.",
+         "timing": "oosDays conta dias UTC completos. entryWindowSeconds limita a avaliação e a admissão da entrada desde o fechamento, inclusive. Expirado o prazo, descarte a barra.",
+         "monitor": "O Factory e o produtor de sinais usam a Bybit. A seleção de execução é do terminal; o capital inicial é por backtest. Em live o Monitor publica sinais e gerencia posições paper anteriores.",
+     }
+diff --git a/strategy_rules.py b/strategy_rules.py
+index db628a4..d557c3a 100644
+--- a/strategy_rules.py
++++ b/strategy_rules.py
+@@ -66,6 +66,64 @@ def bind_entries(strategy):
+     return strategy.model_copy(update=changes)
+
+
++# Both live and historical evaluation use the same finite seed for recursive indicators.
++NATIVE_HISTORY_BARS = 384
++
++
++class NativeHistoryUnavailable(ValueError):
++    pass
++
++
++def _required_inputs(node, lag=0):
++    """Indicator/series operands used by this closed-bar decision and its crossings."""
++    kind = node["kind"]
++    if kind in ("series", "ref"):
++        yield node, lag + node.get("shift", 0)
++    elif kind in ("crossover", "crossunder"):
++        for child in (node["left"], node["right"]):
++            yield from _required_inputs(child, lag)
++            yield from _required_inputs(child, lag + 1)
++    else:
++        for value in node.values():
++            if isinstance(value, dict) and "kind" in value:
++                yield from _required_inputs(value, lag)
++            elif isinstance(value, list):
++                for child in value:
++                    if isinstance(child, dict) and "kind" in child:
++                        yield from _required_inputs(child, lag)
++
++
++def native_confirmation(strategy, frame):
++    """Evaluate a bound native candidate on the last 384 consecutive closed 15m bars."""
++    from mm_engine.strategy.evaluator import compute_indicators, evaluate
++    from mm_engine.strategy.poda import decls_usadas
++    import numpy as np
++
++    frame = frame.tail(NATIVE_HISTORY_BARS).reset_index(drop=True)
++    if (len(frame) != NATIVE_HISTORY_BARS or not frame.timestamp.diff().iloc[1:].eq(STEP).all()
++            or not np.isfinite(frame[["open", "high", "low", "close", "volume"]].to_numpy()).all()):
++        raise NativeHistoryUnavailable("native_indicator_history_unavailable")
++    register_entry_filters()
++    indicators = compute_indicators(frame, decls_usadas(strategy))
++    flags = []
++    for side in SIDES:
++        col = column(side)
++        node = getattr(strategy, "entry_" + side)
++        if node is None or not frame[col + "_valid"].iloc[-1] or frame[col].iloc[-1] != 1:
++            flags.append(False)
++            continue
++        for operand, lag in _required_inputs(node.model_dump()):
++            series = (frame[operand["field"]] if operand["kind"] == "series" else
++                      indicators[operand["id"]][operand["output"]])
++            if not 0 <= lag < len(series) or not np.isfinite(series.iloc[-1-lag]):
++                raise NativeHistoryUnavailable("native_indicator_history_unavailable")
++        result = evaluate(node, frame, indicators).iloc[-1]
++        if not np.isfinite(result):
++            raise NativeHistoryUnavailable("native_indicator_history_unavailable")
++        flags.append(bool(result))
++    return tuple(flags)
++
++
+ def required_source(symbol):
+     return ZONE_SOURCE
+

@@ -1,0 +1,10 @@
+[Unit]
+Description=syfra public Bybit and BingX contract catalogs
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/SPECTRALNULL/syfra
+Environment=SYFRA_EXECUTION_DIR=../zustmme/.state/live
+ExecStart=/usr/bin/python3 -B -m execution.catalog --state-dir ${SYFRA_EXECUTION_DIR} sync-due
+UMask=0077
+NoNewPrivileges=yes

@@ -1,0 +1,2999 @@
+{
+  "kind": "exploratory_reconciled",
+  "controller": "offline replay",
+  "mcp": "not_used",
+  "authorization": "none",
+  "campaignId": "bybit-6e71a01ef70b909d-open_close_cross_ema_15m-v1.0.0-pe00d9dcd80325d14f2a0b74c",
+  "model": "5e6f78467d1b8b2b8825c18499f93d3b664901fd11608ad128c0c078d8190340",
+  "dependencies": {
+    "mm-engine": "0.0.219",
+    "plotly": "7.1.0",
+    "numpy": "2.4.6",
+    "pandas": "3.1.1",
+    "pydantic": "2.10.6",
+    "python": "3.11.18",
+    "quantinsight": "0.1.0"
+  },
+  "results": {
+    "mining": {
+      "plan": {
+        "version": "parametric@1",
+        "mode": "full_mining",
+        "grid": [
+          {
+            "ema_period": 100
+          },
+          {
+            "ema_period": 300
+          },
+          {
+            "ema_period": 726
+          }
+        ],
+        "criteria": {
+          "trainDays": 30,
+          "validationDays": 10,
+          "folds": 3,
+          "seed": 127,
+          "simulations": 200,
+          "blockDays": 3,
+          "minTrainTrades": 1,
+          "minTrades": 3,
+          "minPositive": 2,
+          "feeStressBps": 2,
+          "slippageStressBps": 2,
+          "delayBars": 1,
+          "requireStress": false,
+          "maxMcDrawdownPct": 100,
+          "maxContracts": 510,
+          "mode": "full_mining"
+        },
+        "stages": {
+          "signals": "AlgoMaker.compute_indicators",
+          "indicator": "QI_OCC_EMA",
+          "execution": "Factory.stop_and_reverse@1.0.0",
+          "generator": null,
+          "optimizer": "Factory.grid",
+          "walkforward": "Factory.expanding",
+          "robustness": "Factory.stress",
+          "sensitivity": "Factory.adjacent",
+          "montecarlo": "Factory.compound_blocks",
+          "dailyDiagnostic": "AlgoMaker.mc_from_daily_blocks",
+          "final": "Factory.campaign_screen"
+        },
+        "engineRequest": "AlgoMaker+Factory",
+        "fallbackReason": "native_reversal_misses_opposite_leg",
+        "data": [
+          "Bybit Linear USDT",
+          "LAST 15m",
+          "MARK 15m",
+          "settlements"
+        ],
+        "warmup": "5 × maximum EMA",
+        "sizing": "available_equity",
+        "initial": 100,
+        "feeBps": 5.5,
+        "slippageBps": 2,
+        "finalFilter": [
+          1.2,
+          "lt",
+          10
+        ],
+        "finalDays": 30,
+        "trainingDays": 60,
+        "ranking": [
+          "median_validation_net_return_desc",
+          "worst_validation_dd_asc",
+          "parameters_asc"
+        ],
+        "cuts": "flat_each_slice_mark_open_at_end_keep_indicator_history",
+        "paper": true,
+        "budget": {
+          "contracts": 3,
+          "candidates": 9,
+          "training": 27,
+          "validation": 27,
+          "stresses": 81,
+          "simulations": 1800,
+          "diagnosticSimulations": 1800,
+          "final": 3
+        },
+        "windows": [
+          [
+            1789430400000,
+            1792022400000,
+            1792886400000
+          ],
+          [
+            1789430400000,
+            1792886400000,
+            1793750400000
+          ],
+          [
+            1789430400000,
+            1793750400000,
+            1794614400000
+          ]
+        ],
+        "final": [
+          1794614400000,
+          1797206400000
+        ],
+        "anchor": 1786163400000,
+        "campaign": "bybit-6e71a01ef70b909d-open_close_cross_ema_15m-v1.0.0-pe00d9dcd80325d14f2a0b74c",
+        "model": "5e6f78467d1b8b2b8825c18499f93d3b664901fd11608ad128c0c078d8190340",
+        "catalog": "6e71a01ef70b909d0e941fa04e4bae40c553c8026ea625b5762cff24583922d4"
+      },
+      "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+      "totals": {
+        "executed": 9,
+        "unavailable": 0,
+        "eligible": 0,
+        "stresses": 81,
+        "simulations": 1800,
+        "nativeSimulations": 1800,
+        "rejected": 1,
+        "planned": 9,
+        "selected": 1,
+        "calls": {
+          "signals": 10,
+          "indicator": 10,
+          "execution": 136,
+          "generator": 0,
+          "optimizer": 3,
+          "walkforward": 27,
+          "robustness": 81,
+          "sensitivity": 9,
+          "montecarlo": 9,
+          "dailyDiagnostic": 9,
+          "final": 1
+        }
+      },
+      "contracts": [
+        {
+          "symbol": "BTCUSDT",
+          "status": "evaluated",
+          "reason": null,
+          "executed": 3,
+          "unavailable": 0,
+          "stresses": 27,
+          "calls": {
+            "signals": 4,
+            "indicator": 4,
+            "optimizer": 1,
+            "walkforward": 9,
+            "robustness": 27,
+            "final": 1,
+            "execution": 46,
+            "sensitivity": 3,
+            "generator": 0,
+            "montecarlo": 3,
+            "dailyDiagnostic": 3
+          },
+          "simulations": 600,
+          "nativeSimulations": 600,
+          "selected": {
+            "ema_period": 726
+          },
+          "freeze": "0a8c096c4171e10e6999533ae663318ff7f74d1dbdba5fc1559e56ebac1e17f5",
+          "rejected": 1,
+          "eligible": 0,
+          "fundingAudit": [
+            {
+              "start": 1789430400000,
+              "hours": 8,
+              "intervals": 269
+            }
+          ],
+          "detail": {
+            "symbol": "BTCUSDT",
+            "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+            "periods": [
+              {
+                "parameters": {
+                  "ema_period": 100
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 107,
+                      "returnPct": "-17.6098509794717",
+                      "drawdownPct": "21.80839376354442544448533841",
+                      "fees": "9.7064642950",
+                      "slippage": "3.54140",
+                      "funding": "-0.0960866844717",
+                      "net": "-17.6098509794717",
+                      "gross": "-4.2659000000000",
+                      "concentration": "0.4164741874154528372836655590",
+                      "openAtCut": false,
+                      "ledgerHash": "86348f5426015ee68201aa0566ea0a0c9f5cf822818c949d5a9a9c7134f80351"
+                    },
+                    "validation": {
+                      "trades": 42,
+                      "returnPct": "-4.8514814488368",
+                      "drawdownPct": "6.903317530754000531231925710",
+                      "fees": "3.8289858750",
+                      "slippage": "1.39740",
+                      "funding": "-0.0035855738368",
+                      "net": "-4.8514814488368",
+                      "gross": "0.3784900000000",
+                      "concentration": "0.3891909121196862965613275912",
+                      "openAtCut": true,
+                      "ledgerHash": "43f27b5f7c9dd4a87cef350d9a11cd1328221376ca8f0f25b85ece2913ec96a7"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 112,
+                      "returnPct": "-19.0230582325285",
+                      "drawdownPct": "23.14958499059255177257529242",
+                      "fees": "10.2002143650",
+                      "slippage": "3.72160",
+                      "funding": "-0.1033338675285",
+                      "net": "-19.0230582325285",
+                      "gross": "-4.9979100000000",
+                      "concentration": "0.4164741874154528372836655590",
+                      "openAtCut": true,
+                      "ledgerHash": "37771c8a4835c8312591498fb69a75571b068bd3b036b7008d2625e05d531d7f"
+                    },
+                    "validation": {
+                      "trades": 59,
+                      "returnPct": "-8.9573686765433",
+                      "drawdownPct": "9.378406366390710527529813430",
+                      "fees": "5.1797819700",
+                      "slippage": "1.89040",
+                      "funding": "0.0142132934567",
+                      "net": "-8.9573686765433",
+                      "gross": "-1.9014000000000",
+                      "concentration": "0.6326191285050965016263221647",
+                      "openAtCut": true,
+                      "ledgerHash": "d28143ad4e9d2a1dec8de57f9a7d04b0604860dc93122c44b03b134f67380c18"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 130,
+                      "returnPct": "-23.0416323476431",
+                      "drawdownPct": "26.96337545676543203407603228",
+                      "fees": "11.7022381850",
+                      "slippage": "4.26970",
+                      "funding": "-0.1030941626431",
+                      "net": "-23.0416323476431",
+                      "gross": "-6.9666000000000",
+                      "concentration": "0.4164741874154528372836655590",
+                      "openAtCut": false,
+                      "ledgerHash": "dfcd61f85e53fdc985329c2f0ed645070facd3a582be1ed2d24c5f6e544a8f91"
+                    },
+                    "validation": {
+                      "trades": 43,
+                      "returnPct": "4.5697997233028",
+                      "drawdownPct": "7.140671690105511267529673700",
+                      "fees": "3.5951989150",
+                      "slippage": "1.31090",
+                      "funding": "0.0275386383028",
+                      "net": "4.5697997233028",
+                      "gross": "9.4483600000000",
+                      "concentration": "0.4810470983891362966160362361",
+                      "openAtCut": true,
+                      "ledgerHash": "c3763cfb87374b931ba7fd8628428641851d72418644f9924f51b1eac55f15fc"
+                    }
+                  }
+                ],
+                "trades": 144,
+                "positive": 1,
+                "medianPct": "-4.8514814488368",
+                "worstDrawdownPct": "9.378406366390710527529813430",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 42,
+                      "returnPct": "-6.2438399488368",
+                      "drawdownPct": "7.849348456462744966780964330",
+                      "fees": "5.2213443750",
+                      "slippage": "1.39740",
+                      "funding": "-0.0035855738368",
+                      "net": "-6.2438399488368",
+                      "gross": "0.3784900000000",
+                      "concentration": "0.3965922042140512987521696495",
+                      "openAtCut": true,
+                      "ledgerHash": "e1cb93f3474add07e966172a033ee283e335193a4eb2c8567779a9020482e79f"
+                    },
+                    {
+                      "trades": 59,
+                      "returnPct": "-10.8409257565433",
+                      "drawdownPct": "11.24108325989235184562920324",
+                      "fees": "7.0633390500",
+                      "slippage": "1.89040",
+                      "funding": "0.0142132934567",
+                      "net": "-10.8409257565433",
+                      "gross": "-1.9014000000000",
+                      "concentration": "0.6489507948486237704150251989",
+                      "openAtCut": true,
+                      "ledgerHash": "cc99e7c34f79a13a1a2cf4049001e5f80ac26559a309ee6a584746c20bf0fee5"
+                    },
+                    {
+                      "trades": 43,
+                      "returnPct": "3.2624546633028",
+                      "drawdownPct": "8.327183071284569055661369210",
+                      "fees": "4.9025439750",
+                      "slippage": "1.31090",
+                      "funding": "0.0275386383028",
+                      "net": "3.2624546633028",
+                      "gross": "9.4483600000000",
+                      "concentration": "0.4889994323073013417092361324",
+                      "openAtCut": true,
+                      "ledgerHash": "5c97f10de3acf39ac0c02ac0dac6a90be7da88bc09858ab5e574c560ebdef1cc"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 42,
+                      "returnPct": "-6.2432903588368",
+                      "drawdownPct": "7.848623852271064386724628270",
+                      "fees": "3.8289947850",
+                      "slippage": "2.78920",
+                      "funding": "-0.0035855738368",
+                      "net": "-6.2432903588368",
+                      "gross": "0.3784900000000",
+                      "concentration": "0.3965862858015191911866297591",
+                      "openAtCut": true,
+                      "ledgerHash": "d1f72b5d6a2603688ccea5a25ed991ef3669d704dc3d00e21c7b467717a3145b"
+                    },
+                    {
+                      "trades": 59,
+                      "returnPct": "-10.8404775315433",
+                      "drawdownPct": "11.24065099189317493737694962",
+                      "fees": "5.1797908250",
+                      "slippage": "3.77350",
+                      "funding": "0.0142132934567",
+                      "net": "-10.8404775315433",
+                      "gross": "-1.9014000000000",
+                      "concentration": "0.6489581034068989187315395041",
+                      "openAtCut": true,
+                      "ledgerHash": "99c8515e6f8a72f67d37eb5c5f1777984e4a1e620ac9c1cd53e92500f6ae942f"
+                    },
+                    {
+                      "trades": 43,
+                      "returnPct": "3.2609086883028",
+                      "drawdownPct": "8.328676860822711628097364130",
+                      "fees": "3.5951899500",
+                      "slippage": "2.61980",
+                      "funding": "0.0275386383028",
+                      "net": "3.2609086883028",
+                      "gross": "9.4483600000000",
+                      "concentration": "0.4890097124777519215581451347",
+                      "openAtCut": true,
+                      "ledgerHash": "0d5b5a868c935d462ae924bd7a4d211dadc064ea45e1b33304f9aecd40f67bc3"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 41,
+                      "returnPct": "-8.9397312713768",
+                      "drawdownPct": "9.852976046966967078326326810",
+                      "fees": "3.7393019400",
+                      "slippage": "1.36450",
+                      "funding": "-0.0124393313768",
+                      "net": "-8.9397312713768",
+                      "gross": "-3.8234900000000",
+                      "concentration": "0.7179764884631159619758484857",
+                      "openAtCut": true,
+                      "ledgerHash": "081f0f1e7efffa431c90d1f1a9ba75198510e6c483d47f0c592b3f1eee8e8f60"
+                    },
+                    {
+                      "trades": 59,
+                      "returnPct": "-6.4991458279987",
+                      "drawdownPct": "6.950896705658201777817193120",
+                      "fees": "5.1804461500",
+                      "slippage": "1.89000",
+                      "funding": "0.0263003220013",
+                      "net": "-6.4991458279987",
+                      "gross": "0.5450000000000",
+                      "concentration": "0.5384223666841792542271343785",
+                      "openAtCut": true,
+                      "ledgerHash": "e01a18b691befc18c8e56d04e5b5b98a13e7a2b55a72a0aef4ffac4b8a798afb"
+                    },
+                    {
+                      "trades": 43,
+                      "returnPct": "5.6959651207622",
+                      "drawdownPct": "6.055724211131153609810961130",
+                      "fees": "3.5948003850",
+                      "slippage": "1.31050",
+                      "funding": "0.0407055057622",
+                      "net": "5.6959651207622",
+                      "gross": "10.5605600000000",
+                      "concentration": "0.4823873852586830822369378997",
+                      "openAtCut": true,
+                      "ledgerHash": "ae93304f59b90571d887ecd4661b4c4272662e72e87ae882e3cf8a484377a447"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "cb5362cc96a62a359d4d5383d8183fc8b588d70ea33e75fb416ce3673a1420f2",
+                  "returnPct": {
+                    "5": "-25.39467477059753621699282827",
+                    "50": "-10.79739346618393576125846273",
+                    "95": "5.103852143337484628272053700"
+                  },
+                  "drawdownPct": {
+                    "5": "6.501190512490370185424068020",
+                    "50": "14.00224629814000945921807939",
+                    "95": "26.10096468028778790407942804"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "628c0bf4d3eef3dd0e0dfa348dbb8af3129fffe8cd3a3fb640af5b5658370b35",
+                  "profitablePct": 6.5
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "7b577df3f8de8e426887f63c9f870f0467bae3e245ac9522c071175a39e88166",
+                "pulseCount": 302,
+                "strategyId": "BTCUSDT:occ_ema_v1_0_0_n100",
+                "cacheKey": "26f8b74c2f513d1e92d65d171e9f6714d8f542671c145bce47b81bf36284cd3b",
+                "inputHash": "bfc37ead53e0df63424db58688522fbf079543eccf8023fcf01f94c01cc3aaa9",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 300
+                    },
+                    "medianPct": "-6.2293832827115",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              },
+              {
+                "parameters": {
+                  "ema_period": 300
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 88,
+                      "returnPct": "-16.0263293420073",
+                      "drawdownPct": "22.67198280433311713235152129",
+                      "fees": "8.0299623250",
+                      "slippage": "2.92800",
+                      "funding": "-0.1025070170073",
+                      "net": "-16.0263293420073",
+                      "gross": "-4.9658600000000",
+                      "concentration": "0.8157745555767054046370357937",
+                      "openAtCut": true,
+                      "ledgerHash": "7729243d4fbd2aa116614fbca1f296f73de4276bc4ba62efe0cb881fc7768887"
+                    },
+                    "validation": {
+                      "trades": 43,
+                      "returnPct": "-9.5021940682574",
+                      "drawdownPct": "12.16884522788988477212013104",
+                      "fees": "3.9277640050",
+                      "slippage": "1.43210",
+                      "funding": "0.0082599367426",
+                      "net": "-9.5021940682574",
+                      "gross": "-4.1505900000000",
+                      "concentration": "0.9978261309181324124453147357",
+                      "openAtCut": true,
+                      "ledgerHash": "51991a4b361b3c51ad458d0c422f6a0d5eaaabbb429069a0c265da94e9c9506e"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 95,
+                      "returnPct": "-18.6375731645731",
+                      "drawdownPct": "23.97783546282776820002499129",
+                      "fees": "8.6164158300",
+                      "slippage": "3.14190",
+                      "funding": "-0.0815573345731",
+                      "net": "-18.6375731645731",
+                      "gross": "-6.7977000000000",
+                      "concentration": "0.7819155097379708543159382500",
+                      "openAtCut": false,
+                      "ledgerHash": "64333ce7a1feac7746dfee023114661a09ad9c96345b083110ed2790f45db40a"
+                    },
+                    "validation": {
+                      "trades": 34,
+                      "returnPct": "-6.2293832827115",
+                      "drawdownPct": "6.673830280562347219128010560",
+                      "fees": "2.9971376050",
+                      "slippage": "1.09440",
+                      "funding": "0.0496543222885",
+                      "net": "-6.2293832827115",
+                      "gross": "-2.1875000000000",
+                      "concentration": "0.9266634834909144557432581279",
+                      "openAtCut": true,
+                      "ledgerHash": "3705ce7ac9306c6a77f60ce26b503751cdfcd7e3f8b33765395c4338d6e6c9b7"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 116,
+                      "returnPct": "-22.7149230818029",
+                      "drawdownPct": "27.78756654312418917829430915",
+                      "fees": "10.4285578100",
+                      "slippage": "3.80360",
+                      "funding": "-0.0495652718029",
+                      "net": "-22.7149230818029",
+                      "gross": "-8.4332000000000",
+                      "concentration": "0.7679368211376118399447347344",
+                      "openAtCut": false,
+                      "ledgerHash": "4282e849b2ba85740d13642c4eb0b99777a12214f5b9502c779c0affe313451c"
+                    },
+                    "validation": {
+                      "trades": 7,
+                      "returnPct": "9.8841728714994",
+                      "drawdownPct": "3.047985669139935476645550940",
+                      "fees": "0.6205949750",
+                      "slippage": "0.22640",
+                      "funding": "0.0933078464994",
+                      "net": "9.8841728714994",
+                      "gross": "10.6378600000000",
+                      "concentration": "0.8209031073970190831011968929",
+                      "openAtCut": true,
+                      "ledgerHash": "a5b2f5ab32fa15c49aa55ac05ce29ce5e52c0f81e2bc96f1fbc06e4244c424f1"
+                    }
+                  }
+                ],
+                "trades": 84,
+                "positive": 1,
+                "medianPct": "-6.2293832827115",
+                "worstDrawdownPct": "12.16884522788988477212013104",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 43,
+                      "returnPct": "-10.9304718882574",
+                      "drawdownPct": "13.51601408532179909185716738",
+                      "fees": "5.3560418250",
+                      "slippage": "1.43210",
+                      "funding": "0.0082599367426",
+                      "net": "-10.9304718882574",
+                      "gross": "-4.1505900000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "02e3e6ce07fa4448207a6f0e72ac004db5b25d7936e52c32752d869299cd195e"
+                    },
+                    {
+                      "trades": 34,
+                      "returnPct": "-7.3192515027115",
+                      "drawdownPct": "7.714178730160896458167694840",
+                      "fees": "4.0870058250",
+                      "slippage": "1.09440",
+                      "funding": "0.0496543222885",
+                      "net": "-7.3192515027115",
+                      "gross": "-2.1875000000000",
+                      "concentration": "0.9385598426425822545365158137",
+                      "openAtCut": true,
+                      "ledgerHash": "9a94a968e1f91dd3a1de45deb0029b67e228431db617239e7f32dfb30f181814"
+                    },
+                    {
+                      "trades": 7,
+                      "returnPct": "9.6585019714994",
+                      "drawdownPct": "3.216352674807981712119168270",
+                      "fees": "0.8462658750",
+                      "slippage": "0.22640",
+                      "funding": "0.0933078464994",
+                      "net": "9.6585019714994",
+                      "gross": "10.6378600000000",
+                      "concentration": "0.8247331990268211390321768337",
+                      "openAtCut": true,
+                      "ledgerHash": "3d40cda580de4d870da3ef5cd911119cda7e61ad4764008ad9a2103c56b6bb0b"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 43,
+                      "returnPct": "-10.9312860932574",
+                      "drawdownPct": "13.51680342561217530205977082",
+                      "fees": "3.9277560300",
+                      "slippage": "2.86120",
+                      "funding": "0.0082599367426",
+                      "net": "-10.9312860932574",
+                      "gross": "-4.1505900000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "16e96251580532cf9a5aa9d03a61892b48ab5fe22363f106f81e53c30a333493"
+                    },
+                    {
+                      "trades": 34,
+                      "returnPct": "-7.3182919177115",
+                      "drawdownPct": "7.713222678147461459534219760",
+                      "fees": "2.9971462400",
+                      "slippage": "2.18330",
+                      "funding": "0.0496543222885",
+                      "net": "-7.3182919177115",
+                      "gross": "-2.1875000000000",
+                      "concentration": "0.9385580495829065746454775268",
+                      "openAtCut": true,
+                      "ledgerHash": "be0b75e4e39206b43c69c1fe37ec918bc55ff74e20bb95d1878d306f1b4551ca"
+                    },
+                    {
+                      "trades": 7,
+                      "returnPct": "9.6584816164994",
+                      "drawdownPct": "3.216366348900764340806885320",
+                      "fees": "0.6205862300",
+                      "slippage": "0.45210",
+                      "funding": "0.0933078464994",
+                      "net": "9.6584816164994",
+                      "gross": "10.6378600000000",
+                      "concentration": "0.8247288579490906258004702443",
+                      "openAtCut": true,
+                      "ledgerHash": "cb289d15a0a1479d8ca63f8ca84fd12914fae5d5c5537e88a5ba1236711acac2"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 43,
+                      "returnPct": "-11.1920790982574",
+                      "drawdownPct": "13.56092120820575608000909622",
+                      "fees": "3.9278490350",
+                      "slippage": "1.43230",
+                      "funding": "0.0082599367426",
+                      "net": "-11.1920790982574",
+                      "gross": "-5.8401900000000",
+                      "concentration": "0.6081236485359432595592667264",
+                      "openAtCut": true,
+                      "ledgerHash": "97af9fba02526805a6891d4f072e24ce800af1d5c5037fdde2e7655ed0c87c28"
+                    },
+                    {
+                      "trades": 34,
+                      "returnPct": "-8.2653468259195",
+                      "drawdownPct": "8.577312902461367391155725390",
+                      "fees": "2.9955215950",
+                      "slippage": "1.09330",
+                      "funding": "0.0610747690805",
+                      "net": "-8.2653468259195",
+                      "gross": "-4.2376000000000",
+                      "concentration": "0.8572798208503629343282444082",
+                      "openAtCut": true,
+                      "ledgerHash": "4d5ea700880e5f57788c0b65eea75464d477c867232f46e9966aac0e5f4ca8ab"
+                    },
+                    {
+                      "trades": 7,
+                      "returnPct": "9.2896766914994",
+                      "drawdownPct": "2.571934912258488007330723380",
+                      "fees": "0.6202911550",
+                      "slippage": "0.22620",
+                      "funding": "0.0933078464994",
+                      "net": "9.2896766914994",
+                      "gross": "10.0428600000000",
+                      "concentration": "0.8984091447944131239750360246",
+                      "openAtCut": true,
+                      "ledgerHash": "bc5be669794ced93dff792596a358cd389e74f572e9ae171d41ff741b4d63691"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "49180129e3c7237cb3a2393fb10052f7fae6227f96e2b8e58d9516cc9494d38d",
+                  "returnPct": {
+                    "5": "-20.84293316025810800452565364",
+                    "50": "-7.091130948898073801378182970",
+                    "95": "5.342791065759931627902509100"
+                  },
+                  "drawdownPct": {
+                    "5": "4.188223601795041244201244380",
+                    "50": "11.41634116931634923497872466",
+                    "95": "22.22089486656745397721686243"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "415aab93b534ef15441c3757b1873de4e5bef712a7aa86b9e1a0bec5910bdcbf",
+                  "profitablePct": 21.5
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "20d410923400a3af4811679e0cfb4407e4e896abde0eb4df06444937914a26f5",
+                "pulseCount": 225,
+                "strategyId": "BTCUSDT:occ_ema_v1_0_0_n300",
+                "cacheKey": "72951c9c185edad1802ced59d6ce66634ea364e7eb7173080e189a14ecfd97cd",
+                "inputHash": "bfc37ead53e0df63424db58688522fbf079543eccf8023fcf01f94c01cc3aaa9",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 100
+                    },
+                    "medianPct": "-4.8514814488368",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  },
+                  {
+                    "parameters": {
+                      "ema_period": 726
+                    },
+                    "medianPct": "0.3568619992135",
+                    "reasons": []
+                  }
+                ]
+              },
+              {
+                "parameters": {
+                  "ema_period": 726
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 62,
+                      "returnPct": "-10.4003230094825",
+                      "drawdownPct": "19.15747803144073902177472514",
+                      "fees": "5.7079249150",
+                      "slippage": "2.08160",
+                      "funding": "-0.1409380944825",
+                      "net": "-10.4003230094825",
+                      "gross": "-2.4698600000000",
+                      "concentration": "0.8824371332891732080838238909",
+                      "openAtCut": true,
+                      "ledgerHash": "2dacdf6070c277fbeef5604592b00f50ed2b5afbbc0ea62ee7890ef82fc972c0"
+                    },
+                    "validation": {
+                      "trades": 13,
+                      "returnPct": "-0.9739414637756",
+                      "drawdownPct": "4.360501716579619110980875520",
+                      "fees": "1.2218432600",
+                      "slippage": "0.44600",
+                      "funding": "0.0278917962244",
+                      "net": "-0.9739414637756",
+                      "gross": "0.6660100000000",
+                      "concentration": "0.5910744600937906171643652280",
+                      "openAtCut": true,
+                      "ledgerHash": "4d7402d8db5db5fd31827b65804c600c62a301883263ae2672a48cd01bb01cd4"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 76,
+                      "returnPct": "-12.5503170832393",
+                      "drawdownPct": "21.74634601746519220929218627",
+                      "fees": "6.9753081750",
+                      "slippage": "2.54420",
+                      "funding": "-0.0875189082393",
+                      "net": "-12.5503170832393",
+                      "gross": "-2.9432900000000",
+                      "concentration": "0.8291887114590638948628083053",
+                      "openAtCut": true,
+                      "ledgerHash": "ac1e4db50c0430b5959deaaeec2b2c0dfb6c780b2318eba479d424756488a7a3"
+                    },
+                    "validation": {
+                      "trades": 11,
+                      "returnPct": "0.3568619992135",
+                      "drawdownPct": "3.165874802865800",
+                      "fees": "1.0246099050",
+                      "slippage": "0.37350",
+                      "funding": "0.0961719042135",
+                      "net": "0.3568619992135",
+                      "gross": "1.6588000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "ba2e20c69f5d70be55ffd91b9dcdac1cfed8ba1d0132c4ab0a071e2d51857884"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 88,
+                      "returnPct": "-12.3685034223618",
+                      "drawdownPct": "23.06968344740343956618939450",
+                      "fees": "8.0444828750",
+                      "slippage": "2.93400",
+                      "funding": "0.0626794526382",
+                      "net": "-12.3685034223618",
+                      "gross": "-1.4527000000000",
+                      "concentration": "0.6896546434470037684890413368",
+                      "openAtCut": true,
+                      "ledgerHash": "f897a3baaab9604a937970f258c394475f3bc971a28a856148f370ac12957fee"
+                    },
+                    "validation": {
+                      "trades": 5,
+                      "returnPct": "6.3681193542126",
+                      "drawdownPct": "3.773784520734003404418858240",
+                      "fees": "0.4747376150",
+                      "slippage": "0.17310",
+                      "funding": "0.0981969692126",
+                      "net": "6.3681193542126",
+                      "gross": "6.9177600000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "7775ab0ed747060500a2aed87ecf729e278d39cd4dc8396a4cad051ca30098c2"
+                    }
+                  }
+                ],
+                "trades": 29,
+                "positive": 2,
+                "medianPct": "0.3568619992135",
+                "worstDrawdownPct": "4.360501716579619110980875520",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 13,
+                      "returnPct": "-1.4182481037756",
+                      "drawdownPct": "4.686566802050897530004363040",
+                      "fees": "1.6661499000",
+                      "slippage": "0.44600",
+                      "funding": "0.0278917962244",
+                      "net": "-1.4182481037756",
+                      "gross": "0.6660100000000",
+                      "concentration": "0.6071975609718390337735346273",
+                      "openAtCut": true,
+                      "ledgerHash": "a591582447fc6d12fbfc066dedfad9ab0abd4c2c0b9889ef0e6e7debbaa32b58"
+                    },
+                    {
+                      "trades": 11,
+                      "returnPct": "-0.0157234207865",
+                      "drawdownPct": "3.538460222865800",
+                      "fees": "1.3971953250",
+                      "slippage": "0.37350",
+                      "funding": "0.0961719042135",
+                      "net": "-0.0157234207865",
+                      "gross": "1.6588000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "cda3ce198f4df63e74ab8c2f73867aa58229802084cece236cbbdf929b988e28"
+                    },
+                    {
+                      "trades": 5,
+                      "returnPct": "6.1954874942126",
+                      "drawdownPct": "3.899829195740610862650951330",
+                      "fees": "0.6473694750",
+                      "slippage": "0.17310",
+                      "funding": "0.0981969692126",
+                      "net": "6.1954874942126",
+                      "gross": "6.9177600000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "20eef3cfb3d35acd5400529da3af77c690e0be7b379cfd8b63ca6852a88c71b4"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 13,
+                      "returnPct": "-1.4181327737756",
+                      "drawdownPct": "4.686538446649064903404717800",
+                      "fees": "1.2218345700",
+                      "slippage": "0.89020",
+                      "funding": "0.0278917962244",
+                      "net": "-1.4181327737756",
+                      "gross": "0.6660100000000",
+                      "concentration": "0.6072187581297976446340459733",
+                      "openAtCut": true,
+                      "ledgerHash": "1a481dbae99ff5e6b34d5c2147b590ae6556aa9986ff6d95ff619da454ba47c5"
+                    },
+                    {
+                      "trades": 11,
+                      "returnPct": "-0.0157290907865",
+                      "drawdownPct": "3.538465892865800",
+                      "fees": "1.0246009950",
+                      "slippage": "0.74610",
+                      "funding": "0.0961719042135",
+                      "net": "-0.0157290907865",
+                      "gross": "1.6588000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "c35b93302f5b29f2e0cbccd12f36b663417866e12f74c5e42a054f8e597e06f9"
+                    },
+                    {
+                      "trades": 5,
+                      "returnPct": "6.1952276592126",
+                      "drawdownPct": "3.899983075937116093536937130",
+                      "fees": "0.4747293100",
+                      "slippage": "0.34600",
+                      "funding": "0.0981969692126",
+                      "net": "6.1952276592126",
+                      "gross": "6.9177600000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "887a0cafa0ef326b237318458fe342c5bc769c24e78e4722d2e316cefdb5e4a4"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 13,
+                      "returnPct": "-1.9388099213156",
+                      "drawdownPct": "5.066581253209089071708813410",
+                      "fees": "1.2222579600",
+                      "slippage": "0.44580",
+                      "funding": "0.0190380386844",
+                      "net": "-1.9388099213156",
+                      "gross": "-0.2897900000000",
+                      "concentration": "0.4956588229566752445241631709",
+                      "openAtCut": true,
+                      "ledgerHash": "a7e5bbf9dfc5c2fd55a7ecf469e47f8c7636e368a1a38d8a11eb721cf6ef4630"
+                    },
+                    {
+                      "trades": 11,
+                      "returnPct": "0.4550342592135",
+                      "drawdownPct": "3.048722542865800",
+                      "fees": "1.0244376450",
+                      "slippage": "0.37320",
+                      "funding": "0.0961719042135",
+                      "net": "0.4550342592135",
+                      "gross": "1.7565000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "244b67d465f99f917b78ffb6d6443c71f1e2fee7506bc882301023df3a2821a2"
+                    },
+                    {
+                      "trades": 5,
+                      "returnPct": "6.6938077492126",
+                      "drawdownPct": "3.886286433606609448608462850",
+                      "fees": "0.4747492200",
+                      "slippage": "0.17290",
+                      "funding": "0.0981969692126",
+                      "net": "6.6938077492126",
+                      "gross": "7.2432600000000",
+                      "concentration": "0.9971953528075777077421790741",
+                      "openAtCut": true,
+                      "ledgerHash": "51ab2402b0524f0a8ce51b9a93285081dac0c43fb7d85bb7b3fb714a0c545c38"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "ccb6b79d24f21986796a1bcf83f46cbba1480993159e16efb2a03cc554f93e66",
+                  "returnPct": {
+                    "5": "-5.641283003352362106093748680",
+                    "50": "4.658351596775880878434455100",
+                    "95": "18.71999850297444052593212650"
+                  },
+                  "drawdownPct": {
+                    "5": "1.830997333425999999999999980",
+                    "50": "4.089883904538188219693181380",
+                    "95": "8.783236215822660239809832860"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "0e6621d29db99e24f94ab0c18af97e6acf54224290d42f02901d2c06ff33a792",
+                  "profitablePct": 65.0
+                },
+                "reasons": [],
+                "signalHash": "579a1121faebf7e3efb6fc35a630ef1ec284508a61cb78abd7156297b1bb182f",
+                "pulseCount": 95,
+                "strategyId": "BTCUSDT:occ_ema_v1_0_0_n726",
+                "cacheKey": "20ca5ba72bbde537a8a87777995f5a5621b890d5b080ace46aa264589f608db6",
+                "inputHash": "bfc37ead53e0df63424db58688522fbf079543eccf8023fcf01f94c01cc3aaa9",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 300
+                    },
+                    "medianPct": "-6.2293832827115",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "final": [
+              {
+                "parameters": {
+                  "ema_period": 726
+                },
+                "outcome": "FAIL",
+                "reasons": [
+                  "profit_factor_not_above_1.2",
+                  "max_drawdown_exceeds_10_pct"
+                ],
+                "paper": false,
+                "pf": "1.181361297237460955909340110",
+                "drawdown": "11.07269043493351411021595193",
+                "trades": 23,
+                "inputHash": "ecf9a0f86ac591704f5f10febe6048aac5168d51bec5ab1a8275097edb88d016",
+                "signalHash": "d0194417f17092d6aee6d06d8d2147371ae963583c358bb68de53c08560f7582",
+                "fees": "1.9579201400",
+                "slippage": "0.71510",
+                "funding": "0.0517151312933",
+                "ledgerHash": "47c1edcc33c3eb10b3b05f6bd9d24b8dcfe4608b1557861d01ed4e115b0e6e9e"
+              }
+            ],
+            "funding": {
+              "formation": [
+                {
+                  "start": 1789430400000,
+                  "hours": 8,
+                  "intervals": 179
+                }
+              ],
+              "final": [
+                {
+                  "start": 1794614400000,
+                  "hours": 8,
+                  "intervals": 89
+                }
+              ]
+            },
+            "freeze": {
+              "symbol": "BTCUSDT",
+              "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+              "dataHash": "bfc37ead53e0df63424db58688522fbf079543eccf8023fcf01f94c01cc3aaa9",
+              "trials": 3,
+              "evidenceHash": "673f65b6b768a7163eb54715dca2a8f4b635acd300b6d1487abc569ab341d7ce",
+              "parameters": {
+                "ema_period": 726
+              },
+              "status": "selected",
+              "hash": "0a8c096c4171e10e6999533ae663318ff7f74d1dbdba5fc1559e56ebac1e17f5"
+            },
+            "usage": {
+              "signals": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "AlgoMaker.compute_indicators",
+                "completed": 4,
+                "version": "0.0.219"
+              },
+              "indicator": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "QI_OCC_EMA",
+                "completed": 4,
+                "version": "0.0.219"
+              },
+              "optimizer": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.grid",
+                "completed": 1,
+                "version": "parametric@1"
+              },
+              "walkforward": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.expanding",
+                "completed": 9,
+                "version": "parametric@1"
+              },
+              "robustness": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.stress",
+                "completed": 27,
+                "version": "parametric@1"
+              },
+              "final": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.campaign_screen",
+                "completed": 1,
+                "version": "parametric@1"
+              },
+              "execution": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.stop_and_reverse@1.0.0",
+                "completed": 46,
+                "version": "parametric@1"
+              },
+              "sensitivity": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.adjacent",
+                "completed": 3,
+                "version": "parametric@1"
+              },
+              "generator": {
+                "requested": null,
+                "executor": null,
+                "completed": 0,
+                "version": "parametric@1"
+              },
+              "montecarlo": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.compound_blocks",
+                "completed": 3,
+                "version": "parametric@1"
+              },
+              "dailyDiagnostic": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "AlgoMaker.mc_from_daily_blocks",
+                "completed": 3,
+                "version": "0.0.219"
+              }
+            }
+          }
+        },
+        {
+          "symbol": "BARDUSDT",
+          "status": "evaluated",
+          "reason": null,
+          "executed": 3,
+          "unavailable": 0,
+          "stresses": 27,
+          "calls": {
+            "signals": 3,
+            "indicator": 3,
+            "optimizer": 1,
+            "walkforward": 9,
+            "robustness": 27,
+            "final": 0,
+            "execution": 45,
+            "sensitivity": 3,
+            "generator": 0,
+            "montecarlo": 3,
+            "dailyDiagnostic": 3
+          },
+          "simulations": 600,
+          "nativeSimulations": 600,
+          "selected": null,
+          "freeze": "2e586a23141a9e24ed29026d6e6f8d0a5d715a6d685284416e72aa096c9f342c",
+          "rejected": 0,
+          "eligible": 0,
+          "fundingAudit": [
+            {
+              "start": 1789430400000,
+              "hours": 4,
+              "intervals": 525
+            },
+            {
+              "start": 1796990400000,
+              "hours": 1,
+              "intervals": 59
+            }
+          ],
+          "detail": {
+            "symbol": "BARDUSDT",
+            "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+            "periods": [
+              {
+                "parameters": {
+                  "ema_period": 100
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 171,
+                      "returnPct": "-20.84426283696640",
+                      "drawdownPct": "38.90538601585956986170307204",
+                      "fees": "18.04840871735",
+                      "slippage": "7.364862",
+                      "funding": "-0.41277911961640",
+                      "net": "-20.84426283696640",
+                      "gross": "4.98178700000000",
+                      "concentration": "0.1488344298009065720859688433",
+                      "openAtCut": true,
+                      "ledgerHash": "55d8960bb919f5e01ca2c8e0b7ca9f58c63770c4073409297a2f130c9dffe14b"
+                    },
+                    "validation": {
+                      "trades": 54,
+                      "returnPct": "-9.44205404687682",
+                      "drawdownPct": "15.89290843951079200453332762",
+                      "fees": "5.51341839400",
+                      "slippage": "2.743506",
+                      "funding": "0.08132034712318",
+                      "net": "-9.44205404687682",
+                      "gross": "-1.26645000000000",
+                      "concentration": "0.3172684602762121158439206954",
+                      "openAtCut": true,
+                      "ledgerHash": "9c83b19b5b431c28557dd2672591f7e8ab7b899bfe76784d0ce3cc3a96f9a38c"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 226,
+                      "returnPct": "-27.37592812318454",
+                      "drawdownPct": "42.42237880106256004568357103",
+                      "fees": "22.50933322935",
+                      "slippage": "9.584577",
+                      "funding": "-0.34938989383454",
+                      "net": "-27.37592812318454",
+                      "gross": "5.06737200000000",
+                      "concentration": "0.1177339246578433854764693103",
+                      "openAtCut": true,
+                      "ledgerHash": "952d60501129dbb548b067a670a96e4b91886b2527a31d446d1b3785c316c409"
+                    },
+                    "validation": {
+                      "trades": 71,
+                      "returnPct": "-29.67898338732636",
+                      "drawdownPct": "32.18751651220611415062735079",
+                      "fees": "6.54712270575",
+                      "slippage": "3.224049",
+                      "funding": "-0.11092168157636",
+                      "net": "-29.67898338732636",
+                      "gross": "-19.79689000000000",
+                      "concentration": "0.5181928798342762523430215766",
+                      "openAtCut": true,
+                      "ledgerHash": "703d531b0f4612c0f2b8982b7aeac92014e5bd933fca9c54ea315a5610081724"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 298,
+                      "returnPct": "-49.83433522443295",
+                      "drawdownPct": "58.30969875231155546835192333",
+                      "fees": "27.21899551250",
+                      "slippage": "11.903346",
+                      "funding": "-0.42963171193295",
+                      "net": "-49.83433522443295",
+                      "gross": "-10.28236200000000",
+                      "concentration": "0.1126465223079728610518114397",
+                      "openAtCut": true,
+                      "ledgerHash": "8ce9a6e607984dcee751867323d4bdb5241abf39a89fe665dacf2c48dece4c4b"
+                    },
+                    "validation": {
+                      "trades": 64,
+                      "returnPct": "52.00006940091166",
+                      "drawdownPct": "22.01204188724555103755674901",
+                      "fees": "6.88458588290",
+                      "slippage": "3.312091",
+                      "funding": "13.20075028381166",
+                      "net": "52.00006940091166",
+                      "gross": "48.99599600000000",
+                      "concentration": "0.7474217533076190633722052058",
+                      "openAtCut": true,
+                      "ledgerHash": "ba6971e077a2bbe1f6c86139f5b2bb8310e4db58f5f2ad89804dfa93b652b5cf"
+                    }
+                  }
+                ],
+                "trades": 189,
+                "positive": 1,
+                "medianPct": "-9.44205404687682",
+                "worstDrawdownPct": "32.18751651220611415062735079",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 54,
+                      "returnPct": "-11.39645361063476",
+                      "drawdownPct": "17.52697076093915533274989423",
+                      "fees": "7.43876449050",
+                      "slippage": "2.714418",
+                      "funding": "0.07990887986524",
+                      "net": "-11.39645361063476",
+                      "gross": "-1.32318000000000",
+                      "concentration": "0.3207262780006159170462867652",
+                      "openAtCut": true,
+                      "ledgerHash": "3c330189a86aee09c0f11f14efd2428a635a0aef5753affa034a5bd6dc234ba8"
+                    },
+                    {
+                      "trades": 71,
+                      "returnPct": "-31.66454759261794",
+                      "drawdownPct": "34.08900999308111434378331745",
+                      "fees": "8.80817409750",
+                      "slippage": "3.180555",
+                      "funding": "-0.11036949511794",
+                      "net": "-31.66454759261794",
+                      "gross": "-19.56544900000000",
+                      "concentration": "0.5384098289546142007787367241",
+                      "openAtCut": true,
+                      "ledgerHash": "50ffc031663e7e1e7550491d05902a5c1283a7bd9ec4d14d34e64a6bb3cbeef4"
+                    },
+                    {
+                      "trades": 64,
+                      "returnPct": "48.13087948884055",
+                      "drawdownPct": "23.31124226907321164615409556",
+                      "fees": "9.26750892225",
+                      "slippage": "3.270672",
+                      "funding": "12.87680541109055",
+                      "net": "48.13087948884055",
+                      "gross": "47.79225500000000",
+                      "concentration": "0.7480425715420525681619796497",
+                      "openAtCut": true,
+                      "ledgerHash": "b805c821e7f11fc2ebca3b9f9bfa990ef5a433ecff4a16fc16e33b7e65c9e979"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 54,
+                      "returnPct": "-11.23065993201298",
+                      "drawdownPct": "17.39237055448227685994247161",
+                      "fees": "5.46120361765",
+                      "slippage": "4.529100",
+                      "funding": "0.08002468563702",
+                      "net": "-11.23065993201298",
+                      "gross": "-1.32038100000000",
+                      "concentration": "0.3203034969118232425829326753",
+                      "openAtCut": true,
+                      "ledgerHash": "da2bab43a67146b51023824f01198b6d784c57a6b951ad1e45cf4a5336d059c4"
+                    },
+                    {
+                      "trades": 71,
+                      "returnPct": "-31.48069833732901",
+                      "drawdownPct": "33.91392639208494263623354427",
+                      "fees": "6.46920885930",
+                      "slippage": "5.309070",
+                      "funding": "-0.11049947802901",
+                      "net": "-31.48069833732901",
+                      "gross": "-19.59192000000000",
+                      "concentration": "0.5360568248146137232359147165",
+                      "openAtCut": true,
+                      "ledgerHash": "f1396bf72bdb18a1b27c057707268c0f11727f521430f4f0601601ffe8e0fe65"
+                    },
+                    {
+                      "trades": 64,
+                      "returnPct": "48.34182100401423",
+                      "drawdownPct": "23.19924165389453653513037872",
+                      "fees": "6.80471773740",
+                      "slippage": "5.623581",
+                      "funding": "12.89627474141423",
+                      "net": "48.34182100401423",
+                      "gross": "47.87384500000000",
+                      "concentration": "0.7477996672076172586189075242",
+                      "openAtCut": true,
+                      "ledgerHash": "64b5f73b828d593f3a6023fbbc105cae595ee19e114d92ac471e13d619e3ee00"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 54,
+                      "returnPct": "-10.19692579527437",
+                      "drawdownPct": "14.88408176765429976494122447",
+                      "fees": "5.58819287895",
+                      "slippage": "2.782212",
+                      "funding": "0.07903008367563",
+                      "net": "-10.19692579527437",
+                      "gross": "-1.90555100000000",
+                      "concentration": "0.3203542782692033360011309323",
+                      "openAtCut": true,
+                      "ledgerHash": "81e41b7ec3123c1058f4f318e042901d15cb65c51b7c56b431a32bb9950d5ab7"
+                    },
+                    {
+                      "trades": 71,
+                      "returnPct": "-32.70827081273984",
+                      "drawdownPct": "34.35213833687908694474057820",
+                      "fees": "6.26652833785",
+                      "slippage": "3.086925",
+                      "funding": "-0.05032947488984",
+                      "net": "-32.70827081273984",
+                      "gross": "-23.30448800000000",
+                      "concentration": "0.2803811555711826082251300792",
+                      "openAtCut": true,
+                      "ledgerHash": "7caaffdadba80c8bcd8b49ed4e10604423cf0322a56f69c98d56b90ded701a90"
+                    },
+                    {
+                      "trades": 64,
+                      "returnPct": "52.02790353438788",
+                      "drawdownPct": "27.20436777961912318774324006",
+                      "fees": "7.06073881590",
+                      "slippage": "3.397246",
+                      "funding": "12.28811035028788",
+                      "net": "52.02790353438788",
+                      "gross": "50.19777800000000",
+                      "concentration": "0.7196248934298522286677724974",
+                      "openAtCut": true,
+                      "ledgerHash": "2e7ca5e8aba21b2e3eeeefe0bd289e2d628fd77626126d3fff8e47bcaa1c00c7"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "0a931c08e2556085dcd241e7d5fda2ff624b06b23684b07513187ac5f1704b15",
+                  "returnPct": {
+                    "5": "-54.10427981670571278410642681",
+                    "50": "-12.32827347626783525796218972",
+                    "95": "142.0221059418670006645284272"
+                  },
+                  "drawdownPct": {
+                    "5": "18.44347240005652711381320943",
+                    "50": "37.90939078475785906888289107",
+                    "95": "56.67413119943550027201814194"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "29d19e3beec1fed13a3bb68bdbdc6bc9fa956e3875bcf6b57a32aa9a113b46c5",
+                  "profitablePct": 31.5
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "3060258a2d715c418bda813d9986f0766ca370176e4fc06d8939db4854b50464",
+                "pulseCount": 364,
+                "strategyId": "BARDUSDT:occ_ema_v1_0_0_n100",
+                "cacheKey": "4a324593fd0275413f19f07d6c470db1d6db00810b6a112c98adbe18c8b6f4c4",
+                "inputHash": "710fc54819aa56e9b33213acab691280f1361a59f39ade17d99ddc096aee7fd1",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 300
+                    },
+                    "medianPct": "-0.51763625310588",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              },
+              {
+                "parameters": {
+                  "ema_period": 300
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 83,
+                      "returnPct": "-1.40679084777496",
+                      "drawdownPct": "25.83351810452464516950952720",
+                      "fees": "9.30245025655",
+                      "slippage": "3.807471",
+                      "funding": "-0.47568159122496",
+                      "net": "-1.40679084777496",
+                      "gross": "12.17881200000000",
+                      "concentration": "0.2142305885267683175232928702",
+                      "openAtCut": true,
+                      "ledgerHash": "8faa8e03fbbd5ea1ed3b69639a3dd47db267f9f99a1987541c88bf3d834c8537"
+                    },
+                    "validation": {
+                      "trades": 14,
+                      "returnPct": "-0.51763625310588",
+                      "drawdownPct": "12.03192016886806962432346233",
+                      "fees": "1.60048812770",
+                      "slippage": "0.789555",
+                      "funding": "0.05372387459412",
+                      "net": "-0.51763625310588",
+                      "gross": "1.81868300000000",
+                      "concentration": "0.4172426081818478446903456535",
+                      "openAtCut": true,
+                      "ledgerHash": "979237d02872251d76369084288ee5daef05d9fbf74ce6a66e9b0d5a5ed8f024"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 98,
+                      "returnPct": "-2.53150150755105",
+                      "drawdownPct": "25.83351810452464516950952720",
+                      "fees": "10.91526702640",
+                      "slippage": "4.602735",
+                      "funding": "-0.39635048115105",
+                      "net": "-2.53150150755105",
+                      "gross": "13.38285100000000",
+                      "concentration": "0.1646510778630779971203436383",
+                      "openAtCut": true,
+                      "ledgerHash": "4a011d097e5d07544d572e87875b288c57f878db744361a3bced503cbdf5bec7"
+                    },
+                    "validation": {
+                      "trades": 47,
+                      "returnPct": "-27.66229591430523",
+                      "drawdownPct": "27.7437847865552300",
+                      "fees": "4.46238412950",
+                      "slippage": "2.189421",
+                      "funding": "-0.08554378480523",
+                      "net": "-27.66229591430523",
+                      "gross": "-20.92494700000000",
+                      "concentration": "0.7266238212453010620027359333",
+                      "openAtCut": true,
+                      "ledgerHash": "309e70b1151fa34414796d28864ddabdf148be2e8e0f381640ea2c39ea921ba1"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 146,
+                      "returnPct": "-31.58559666425542",
+                      "drawdownPct": "43.41164109224959281776586177",
+                      "fees": "15.18761882935",
+                      "slippage": "6.698730",
+                      "funding": "-0.47873683490542",
+                      "net": "-31.58559666425542",
+                      "gross": "-9.22051100000000",
+                      "concentration": "0.1589467255177385991744252379",
+                      "openAtCut": true,
+                      "ledgerHash": "03da69b6013adf9fabfbc03032a3e7d250e1b2edcffba15f7cc27db62c79d779"
+                    },
+                    "validation": {
+                      "trades": 35,
+                      "returnPct": "64.18535332492304",
+                      "drawdownPct": "21.19957988221300816475468160",
+                      "fees": "3.65606998625",
+                      "slippage": "1.801809",
+                      "funding": "13.59247531117304",
+                      "net": "64.18535332492304",
+                      "gross": "56.05075700000000",
+                      "concentration": "0.9361842500478889033145122389",
+                      "openAtCut": true,
+                      "ledgerHash": "f4a5f391ded6975abcd7fec4de165d2545ee4f06837a45ec6c9072b41e9dadd0"
+                    }
+                  }
+                ],
+                "trades": 96,
+                "positive": 1,
+                "medianPct": "-0.51763625310588",
+                "worstDrawdownPct": "27.7437847865552300",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 14,
+                      "returnPct": "-1.09314449324781",
+                      "drawdownPct": "12.24402177131235352366370790",
+                      "fees": "2.17618029000",
+                      "slippage": "0.787287",
+                      "funding": "0.05354379675219",
+                      "net": "-1.09314449324781",
+                      "gross": "1.81677900000000",
+                      "concentration": "0.4219318105822204068670866859",
+                      "openAtCut": true,
+                      "ledgerHash": "8fcbabe782ed8c955b47fbaf3f59fee6d1cef7cdb96e06c5534f938dc52d1712"
+                    },
+                    {
+                      "trades": 47,
+                      "returnPct": "-29.02711754412727",
+                      "drawdownPct": "29.1070754661272700",
+                      "fees": "6.03055332975",
+                      "slippage": "2.169720",
+                      "funding": "-0.08527521437727",
+                      "net": "-29.02711754412727",
+                      "gross": "-20.74156900000000",
+                      "concentration": "0.7631374140052042045412181348",
+                      "openAtCut": true,
+                      "ledgerHash": "7f64f5af76edc7cce859b47ea545a56cd03ebd6037556b679067b5a51b571221"
+                    },
+                    {
+                      "trades": 35,
+                      "returnPct": "61.87517328868284",
+                      "drawdownPct": "21.19951688282995634457412914",
+                      "fees": "4.95122128350",
+                      "slippage": "1.789455",
+                      "funding": "13.40051257218284",
+                      "net": "61.87517328868284",
+                      "gross": "55.21533700000000",
+                      "concentration": "0.9405801717988958416867733934",
+                      "openAtCut": true,
+                      "ledgerHash": "319145c6a8892edaa25a5d8c19e94f28999b9188df50dbb040979fcf16c5f564"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 14,
+                      "returnPct": "-1.03887525697912",
+                      "drawdownPct": "12.22221424305603502869935976",
+                      "fees": "1.59660074145",
+                      "slippage": "1.312740",
+                      "funding": "0.05354448447088",
+                      "net": "-1.03887525697912",
+                      "gross": "1.81692100000000",
+                      "concentration": "0.4215913172699645315345841642",
+                      "openAtCut": true,
+                      "ledgerHash": "a60aaf1a5cae04de0dc31ce5d35fc4c942bb676997ee917b7210ed2dc38de3e8"
+                    },
+                    {
+                      "trades": 47,
+                      "returnPct": "-28.89647313576828",
+                      "drawdownPct": "28.9765679720182800",
+                      "fees": "4.42724501560",
+                      "slippage": "3.620165",
+                      "funding": "-0.08536212016828",
+                      "net": "-28.89647313576828",
+                      "gross": "-20.76370100000000",
+                      "concentration": "0.7590425996367756314075152243",
+                      "openAtCut": true,
+                      "ledgerHash": "b4002e927bc085dd833fc3c5c01ed7a68e0f3195670295de09bc10e979a83036"
+                    },
+                    {
+                      "trades": 35,
+                      "returnPct": "62.07664394454107",
+                      "drawdownPct": "21.19896788551104065304158720",
+                      "fees": "3.63388838065",
+                      "slippage": "2.997190",
+                      "funding": "13.41644632519107",
+                      "net": "62.07664394454107",
+                      "gross": "55.29127600000000",
+                      "concentration": "0.9401416712229132210062978847",
+                      "openAtCut": true,
+                      "ledgerHash": "0fafff66ed45b747bf857459d6e6f839dcf0951d9d46ca64bf92bea82f22ef65"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 14,
+                      "returnPct": "-1.39050970758485",
+                      "drawdownPct": "10.55198250119210550477827020",
+                      "fees": "1.58573127130",
+                      "slippage": "0.780546",
+                      "funding": "0.09846356371515",
+                      "net": "-1.39050970758485",
+                      "gross": "0.87730400000000",
+                      "concentration": "0.4729052839156583429113133576",
+                      "openAtCut": true,
+                      "ledgerHash": "c1c77d511f0f9e02cf35e280d0ac664ef677b91bc6c86a85071ec4f49112e400"
+                    },
+                    {
+                      "trades": 47,
+                      "returnPct": "-32.54396910454416",
+                      "drawdownPct": "32.93359739011036621603762387",
+                      "fees": "4.36056497800",
+                      "slippage": "2.141511",
+                      "funding": "-0.02084812654416",
+                      "net": "-32.54396910454416",
+                      "gross": "-26.02104500000000",
+                      "concentration": "0.4128803107459984729096135535",
+                      "openAtCut": true,
+                      "ledgerHash": "6d5bdac92adfc6095ae4b6aea0550142b73bdac2788b6b7821c9693e90b2e6cf"
+                    },
+                    {
+                      "trades": 35,
+                      "returnPct": "21.01007323011751",
+                      "drawdownPct": "21.19895420135469249714210305",
+                      "fees": "3.71639985750",
+                      "slippage": "1.841946",
+                      "funding": "9.64757508761751",
+                      "net": "21.01007323011751",
+                      "gross": "16.92084400000000",
+                      "concentration": "0.4913711254605040412733477377",
+                      "openAtCut": true,
+                      "ledgerHash": "954eededc5db9edf98947fb63b5024a41ace6617aa0ca0d620ce3c48db6b79f4"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "e43a0dab9466f3d6d05c4b9b007aef830834541c2568d834872ec849173a886d",
+                  "returnPct": {
+                    "5": "-48.27540888540045880616090784",
+                    "50": "3.420769268298646941317231800",
+                    "95": "235.8037695099048120744586941"
+                  },
+                  "drawdownPct": {
+                    "5": "12.71604599455155000000000002",
+                    "50": "31.73748787232832721384641247",
+                    "95": "51.22019261527889740507031813"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "62782894e221db9fe085e6c4d881f302fcd6c59dcbd2e046672587462c456b8e",
+                  "profitablePct": 45.0
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "e9ca253f7f31ebe1a6078d42f103b27f643507e1e1b2b6503e2bc9c9eafb9c43",
+                "pulseCount": 183,
+                "strategyId": "BARDUSDT:occ_ema_v1_0_0_n300",
+                "cacheKey": "df5c4a0a8a904c3f418ccb83a4c838aba9c22e5ff0cf89f19faa90efd160104a",
+                "inputHash": "710fc54819aa56e9b33213acab691280f1361a59f39ade17d99ddc096aee7fd1",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 100
+                    },
+                    "medianPct": "-9.44205404687682",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  },
+                  {
+                    "parameters": {
+                      "ema_period": 726
+                    },
+                    "medianPct": "-9.61771676950261",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              },
+              {
+                "parameters": {
+                  "ema_period": 726
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 41,
+                      "returnPct": "7.25603358385998",
+                      "drawdownPct": "27.89091067541618469189653285",
+                      "fees": "4.63021024015",
+                      "slippage": "1.838070",
+                      "funding": "-0.27512317599002",
+                      "net": "7.25603358385998",
+                      "gross": "13.99943700000000",
+                      "concentration": "0.7963971817044002173077659513",
+                      "openAtCut": true,
+                      "ledgerHash": "34b914c45d627db8a4a6499e7f52cb8dda5756bcdc6fb43687352c47c9e51cec"
+                    },
+                    "validation": {
+                      "trades": 16,
+                      "returnPct": "-9.61771676950261",
+                      "drawdownPct": "12.1161544037812100",
+                      "fees": "1.69914003875",
+                      "slippage": "0.833622",
+                      "funding": "-0.01453573075261",
+                      "net": "-9.61771676950261",
+                      "gross": "-7.07041900000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "cb5116186a37d4cd304f3659b50816b0d070956e0215a112bf64fc2a2f6ec5e3"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 58,
+                      "returnPct": "-3.31979773653425",
+                      "drawdownPct": "27.89091067541618469189653285",
+                      "fees": "6.48838308470",
+                      "slippage": "2.749566",
+                      "funding": "-0.28756265183425",
+                      "net": "-3.31979773653425",
+                      "gross": "6.20571400000000",
+                      "concentration": "0.4823506925777625863936287551",
+                      "openAtCut": true,
+                      "ledgerHash": "3839aceb931ac27a282e6c53be39f993b0eb7753f738984eb4e0c7334692726e"
+                    },
+                    "validation": {
+                      "trades": 61,
+                      "returnPct": "-36.16145461363096",
+                      "drawdownPct": "36.80841529928605396492605488",
+                      "fees": "5.36098500245",
+                      "slippage": "2.630718",
+                      "funding": "0.03794538881904",
+                      "net": "-36.16145461363096",
+                      "gross": "-28.20769700000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "e41abb0a29944115943234dfee29bcff54a9bf240c0ce12b52351dde5ae94c82"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 120,
+                      "returnPct": "-40.37401253750532",
+                      "drawdownPct": "52.47205463390168601515766650",
+                      "fees": "11.54697920805",
+                      "slippage": "5.231817",
+                      "funding": "-0.25359432945532",
+                      "net": "-40.37401253750532",
+                      "gross": "-23.34162200000000",
+                      "concentration": "0.4786107781958164336797876634",
+                      "openAtCut": true,
+                      "ledgerHash": "78baac2e9253f7581cd15d895086e4b49936599e2e7b3a89bb9e02acbac19bf1"
+                    },
+                    "validation": {
+                      "trades": 23,
+                      "returnPct": "22.82455811958361",
+                      "drawdownPct": "21.19866437801207402581103592",
+                      "fees": "2.43219858255",
+                      "slippage": "1.203906",
+                      "funding": "9.88727370213361",
+                      "net": "22.82455811958361",
+                      "gross": "16.57338900000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "9fc81fe8ea90534bdf5639f006f0641fe49255830858167fb7540a434039fb97"
+                    }
+                  }
+                ],
+                "trades": 100,
+                "positive": 1,
+                "medianPct": "-9.61771676950261",
+                "worstDrawdownPct": "36.80841529928605396492605488",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 16,
+                      "returnPct": "-10.21409382809122",
+                      "drawdownPct": "12.6962664228819200",
+                      "fees": "2.30951201100",
+                      "slippage": "0.830925",
+                      "funding": "-0.01463981709122",
+                      "net": "-10.21409382809122",
+                      "gross": "-7.05901700000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "d93772daaa3760506cd9ca0da52b98723eb7f55461b4dd8775b471174f9dc309"
+                    },
+                    {
+                      "trades": 61,
+                      "returnPct": "-37.71726582113324",
+                      "drawdownPct": "38.31136390803700327503844189",
+                      "fees": "7.22787813450",
+                      "slippage": "2.600925",
+                      "funding": "0.03762231336676",
+                      "net": "-37.71726582113324",
+                      "gross": "-27.92608500000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "39dfe00b72498669df76c77aeef0009b214516afa7ed1c314cb70bcd5d25eb6c"
+                    },
+                    {
+                      "trades": 23,
+                      "returnPct": "21.67421744466689",
+                      "drawdownPct": "21.19901326438789518937287942",
+                      "fees": "3.30150289800",
+                      "slippage": "1.198410",
+                      "funding": "9.79425634266689",
+                      "net": "21.67421744466689",
+                      "gross": "16.37987400000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "caab36bf9a35eec8c59e91ff5ce1fabcb580c7c370c11efc7c6c353fc1a9ec35"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 16,
+                      "returnPct": "-10.15650037455363",
+                      "drawdownPct": "12.6402675810588300",
+                      "fees": "1.69447621255",
+                      "slippage": "1.385550",
+                      "funding": "-0.01464716200363",
+                      "net": "-10.15650037455363",
+                      "gross": "-7.06182700000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "8188f4a8b720569fe77f3db9f6b4e7d2020b1eb3a2f8543b02067a1866f0b8ef"
+                    },
+                    {
+                      "trades": 61,
+                      "returnPct": "-37.56919771043643",
+                      "drawdownPct": "38.16846620907469061803744933",
+                      "fees": "5.30730531265",
+                      "slippage": "4.340495",
+                      "funding": "0.03762660221357",
+                      "net": "-37.56919771043643",
+                      "gross": "-27.95902400000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "606769ad04521b2956cfa6e9577b62a434f43240800a7d8720f75dfc8c58ae52"
+                    },
+                    {
+                      "trades": 23,
+                      "returnPct": "21.77813868012300",
+                      "drawdownPct": "21.19927014120810276872030781",
+                      "fees": "2.42254675740",
+                      "slippage": "1.998535",
+                      "funding": "9.80256843752300",
+                      "net": "21.77813868012300",
+                      "gross": "16.39665200000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "f9dfb1c7079ab333aca361a85a972a8bf321d3d9fcd4b60b5e423ab82e200c7f"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 16,
+                      "returnPct": "-4.50948186608691",
+                      "drawdownPct": "9.545171965950650240338370230",
+                      "fees": "1.77139738820",
+                      "slippage": "0.867585",
+                      "funding": "-0.01352447788691",
+                      "net": "-4.50948186608691",
+                      "gross": "-1.85697500000000",
+                      "concentration": "0.7136321890764363503757367260",
+                      "openAtCut": true,
+                      "ledgerHash": "51d023a5d90704abba4bd11affe17813f06ec31d194ff82fcb38d652cb37bee0"
+                    },
+                    {
+                      "trades": 61,
+                      "returnPct": "-37.88136111884934",
+                      "drawdownPct": "38.29289968414727690832833867",
+                      "fees": "5.26508066150",
+                      "slippage": "2.582982",
+                      "funding": "0.01672554265066",
+                      "net": "-37.88136111884934",
+                      "gross": "-30.05002400000000",
+                      "concentration": "0.3854873580601509370025795527",
+                      "openAtCut": true,
+                      "ledgerHash": "367825ee8197e05ecb33d7da60d495621b5e81128bdbdc2a77cb2043452f7b57"
+                    },
+                    {
+                      "trades": 23,
+                      "returnPct": "16.83725789150813",
+                      "drawdownPct": "23.28004871562640011672727541",
+                      "fees": "2.46640676810",
+                      "slippage": "1.219572",
+                      "funding": "9.24786065960813",
+                      "net": "16.83725789150813",
+                      "gross": "11.27537600000000",
+                      "concentration": "0.4094765789802467305355954029",
+                      "openAtCut": true,
+                      "ledgerHash": "5416e2e83fd9d3a55d076dfb5d722a5b7b0be94219008151e8f98f60e12dcf12"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "3197f15aacc8a7c05935cb847c00f2636a170e55d340c0326ca24af0fbd5b932",
+                  "returnPct": {
+                    "5": "-56.70092280552968482826352775",
+                    "50": "-32.61626843980563384181710490",
+                    "95": "32.42421260505792345048431370"
+                  },
+                  "drawdownPct": {
+                    "5": "18.10515804528450390050865665",
+                    "50": "41.98678929251562988876296635",
+                    "95": "58.26733336740505425854017452"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "8f7115f744a1d0b8591d8c0af7acf0cc272f05892dea1f4b702192a41e2be828",
+                  "profitablePct": 8.5
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "2375594ed1f5b52e3ec76ea8c309cb4baa8fe2f87db561e42964214beaec69b9",
+                "pulseCount": 145,
+                "strategyId": "BARDUSDT:occ_ema_v1_0_0_n726",
+                "cacheKey": "ac52d01a8fd3ed12249c03a8ee7450de954295672eb8f2bc59cdb3f1b09ed7e8",
+                "inputHash": "710fc54819aa56e9b33213acab691280f1361a59f39ade17d99ddc096aee7fd1",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 300
+                    },
+                    "medianPct": "-0.51763625310588",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "final": [],
+            "funding": {
+              "formation": [
+                {
+                  "start": 1789430400000,
+                  "hours": 4,
+                  "intervals": 359
+                }
+              ]
+            },
+            "freeze": {
+              "symbol": "BARDUSDT",
+              "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+              "dataHash": "710fc54819aa56e9b33213acab691280f1361a59f39ade17d99ddc096aee7fd1",
+              "trials": 3,
+              "evidenceHash": "3e7bb887b9641139d8aad1674cfa5d4d194bda2dd00ec9898becdd1773a2f82d",
+              "parameters": null,
+              "status": "abstained",
+              "hash": "2e586a23141a9e24ed29026d6e6f8d0a5d715a6d685284416e72aa096c9f342c"
+            },
+            "usage": {
+              "signals": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "AlgoMaker.compute_indicators",
+                "completed": 3,
+                "version": "0.0.219"
+              },
+              "indicator": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "QI_OCC_EMA",
+                "completed": 3,
+                "version": "0.0.219"
+              },
+              "optimizer": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.grid",
+                "completed": 1,
+                "version": "parametric@1"
+              },
+              "walkforward": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.expanding",
+                "completed": 9,
+                "version": "parametric@1"
+              },
+              "robustness": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.stress",
+                "completed": 27,
+                "version": "parametric@1"
+              },
+              "final": {
+                "requested": "AlgoMaker+Factory",
+                "executor": null,
+                "completed": 0,
+                "version": "parametric@1"
+              },
+              "execution": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.stop_and_reverse@1.0.0",
+                "completed": 45,
+                "version": "parametric@1"
+              },
+              "sensitivity": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.adjacent",
+                "completed": 3,
+                "version": "parametric@1"
+              },
+              "generator": {
+                "requested": null,
+                "executor": null,
+                "completed": 0,
+                "version": "parametric@1"
+              },
+              "montecarlo": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.compound_blocks",
+                "completed": 3,
+                "version": "parametric@1"
+              },
+              "dailyDiagnostic": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "AlgoMaker.mc_from_daily_blocks",
+                "completed": 3,
+                "version": "0.0.219"
+              }
+            }
+          }
+        },
+        {
+          "symbol": "BTWUSDT",
+          "status": "evaluated",
+          "reason": null,
+          "executed": 3,
+          "unavailable": 0,
+          "stresses": 27,
+          "calls": {
+            "signals": 3,
+            "indicator": 3,
+            "optimizer": 1,
+            "walkforward": 9,
+            "robustness": 27,
+            "final": 0,
+            "execution": 45,
+            "sensitivity": 3,
+            "generator": 0,
+            "montecarlo": 3,
+            "dailyDiagnostic": 3
+          },
+          "simulations": 600,
+          "nativeSimulations": 600,
+          "selected": null,
+          "freeze": "58eae53d79dba8583588d136f5e026c26fe6a181ad83a13fd7d2a012d0e8d545",
+          "rejected": 0,
+          "eligible": 0,
+          "fundingAudit": [
+            {
+              "start": 1789430400000,
+              "hours": 4,
+              "intervals": 530
+            },
+            {
+              "start": 1797062400000,
+              "hours": 1,
+              "intervals": 39
+            }
+          ],
+          "detail": {
+            "symbol": "BTWUSDT",
+            "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+            "periods": [
+              {
+                "parameters": {
+                  "ema_period": 100
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 128,
+                      "returnPct": "-48.9221141161810",
+                      "drawdownPct": "69.92770893896573661069962647",
+                      "fees": "8.4059024500",
+                      "slippage": "3.90310",
+                      "funding": "-1.8236116661810",
+                      "net": "-48.9221141161810",
+                      "gross": "-34.7895000000000",
+                      "concentration": "0.1540550753027140475514224706",
+                      "openAtCut": true,
+                      "ledgerHash": "22213b2e092a410436da90ba853de3afc7f87f34ea065e65b7f8929691d3ef47"
+                    },
+                    "validation": {
+                      "trades": 78,
+                      "returnPct": "-57.7679480583290",
+                      "drawdownPct": "64.03262794070837500745058929",
+                      "fees": "5.2047803500",
+                      "slippage": "2.14100",
+                      "funding": "-2.3047677083290",
+                      "net": "-57.7679480583290",
+                      "gross": "-48.1174000000000",
+                      "concentration": "0.3326205173086994685335987875",
+                      "openAtCut": true,
+                      "ledgerHash": "1b8f18b2b3f71e797f65dfa26e558535a05154605874561fe2bffe251accddd4"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 207,
+                      "returnPct": "-77.0221980593600",
+                      "drawdownPct": "82.42350444540131578356740965",
+                      "fees": "10.7416573000",
+                      "slippage": "4.86430",
+                      "funding": "-3.0028407593600",
+                      "net": "-77.0221980593600",
+                      "gross": "-58.4134000000000",
+                      "concentration": "0.1333570233271802216441110921",
+                      "openAtCut": true,
+                      "ledgerHash": "e15c9a966123e9ed8a3db1123b150ffea3080aea94d76d2191824f746dbbb24c"
+                    },
+                    "validation": {
+                      "trades": 25,
+                      "returnPct": "31.5507751085610",
+                      "drawdownPct": "24.50592345088053245952796886",
+                      "fees": "3.1779242000",
+                      "slippage": "1.38090",
+                      "funding": "-6.7450006914390",
+                      "net": "31.5507751085610",
+                      "gross": "42.8546000000000",
+                      "concentration": "0.4472768708003677938330632453",
+                      "openAtCut": true,
+                      "ledgerHash": "66aa313c08e9740f5d1a1cda4444b0bf759e4ff9731b7c23f5f607b2a70a68df"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 233,
+                      "returnPct": "-71.8467591143660",
+                      "drawdownPct": "85.19725043007037387541950016",
+                      "fees": "11.2879882500",
+                      "slippage": "5.10110",
+                      "funding": "-4.4475708643660",
+                      "net": "-71.8467591143660",
+                      "gross": "-51.0101000000000",
+                      "concentration": "0.1197237688915220531986012202",
+                      "openAtCut": true,
+                      "ledgerHash": "f898f8ac8a54acb2dd23fd867a412789a3ab7ebe5ef7f3170c17f46275a44807"
+                    },
+                    "validation": {
+                      "trades": 63,
+                      "returnPct": "-34.1050650770700",
+                      "drawdownPct": "46.20374590490320925992648109",
+                      "fees": "5.1338919500",
+                      "slippage": "2.26230",
+                      "funding": "-3.4405731270700",
+                      "net": "-34.1050650770700",
+                      "gross": "-23.2683000000000",
+                      "concentration": "0.2419837914516958557854282741",
+                      "openAtCut": true,
+                      "ledgerHash": "a1fc55c1546e785d019c98435530930b53b1507dcde1cd2abb1510294de7c305"
+                    }
+                  }
+                ],
+                "trades": 166,
+                "positive": 1,
+                "medianPct": "-34.1050650770700",
+                "worstDrawdownPct": "64.03262794070837500745058929",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 78,
+                      "returnPct": "-58.4863427960330",
+                      "drawdownPct": "64.60636500402856480736808692",
+                      "fees": "7.0183515000",
+                      "slippage": "2.11820",
+                      "funding": "-2.3145912960330",
+                      "net": "-58.4863427960330",
+                      "gross": "-47.0352000000000",
+                      "concentration": "0.3345659105431898013492801395",
+                      "openAtCut": true,
+                      "ledgerHash": "56dbd475e94ca6a1418f561e1ad2642ae616c79e58b468de4d644dbd41e0f11a"
+                    },
+                    {
+                      "trades": 25,
+                      "returnPct": "30.3951663085610",
+                      "drawdownPct": "24.63380141852513546190312632",
+                      "fees": "4.3335330000",
+                      "slippage": "1.38090",
+                      "funding": "-6.7450006914390",
+                      "net": "30.3951663085610",
+                      "gross": "42.8546000000000",
+                      "concentration": "0.4483512728936777496320867183",
+                      "openAtCut": true,
+                      "ledgerHash": "9f03ea1324e35da5988ea02301a22541c38658faebdacb73b435f3596115cc0e"
+                    },
+                    {
+                      "trades": 63,
+                      "returnPct": "-35.7595444828630",
+                      "drawdownPct": "47.59860282909376674968590163",
+                      "fees": "6.8828085000",
+                      "slippage": "2.22600",
+                      "funding": "-3.4351359828630",
+                      "net": "-35.7595444828630",
+                      "gross": "-23.2156000000000",
+                      "concentration": "0.2161528775841662109825484588",
+                      "openAtCut": true,
+                      "ledgerHash": "2b23dae67247a556ce9ac45716ec11e9cda7d859bc93b76a2f45dd26ccd8f825"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 78,
+                      "returnPct": "-58.4647988960330",
+                      "drawdownPct": "64.58870942519918573509703501",
+                      "fees": "5.1468076000",
+                      "slippage": "3.96820",
+                      "funding": "-2.3145912960330",
+                      "net": "-58.4647988960330",
+                      "gross": "-47.0352000000000",
+                      "concentration": "0.3344759294533944735599900972",
+                      "openAtCut": true,
+                      "ledgerHash": "465fb391777034aa6e729d50a5762719f10dd985b7c8cf5bf15c1f6b0352e56b"
+                    },
+                    {
+                      "trades": 25,
+                      "returnPct": "30.4727982085610",
+                      "drawdownPct": "24.62165835211055268920562177",
+                      "fees": "3.1779011000",
+                      "slippage": "2.45890",
+                      "funding": "-6.7450006914390",
+                      "net": "30.4727982085610",
+                      "gross": "42.8546000000000",
+                      "concentration": "0.4482808792217714045992453269",
+                      "openAtCut": true,
+                      "ledgerHash": "f2cfe4c3cb5694583211ea288343ac387193ff3b03c3c1b3b555d1ab06674280"
+                    },
+                    {
+                      "trades": 63,
+                      "returnPct": "-35.7720958828630",
+                      "drawdownPct": "47.60536737597648300806881089",
+                      "fees": "5.0473599000",
+                      "slippage": "4.07400",
+                      "funding": "-3.4351359828630",
+                      "net": "-35.7720958828630",
+                      "gross": "-23.2156000000000",
+                      "concentration": "0.2162579085982962104666855116",
+                      "openAtCut": true,
+                      "ledgerHash": "ea1320ad020b7bc6726e94e212639b25786a2058e3b605deea23c91c3705439a"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 78,
+                      "returnPct": "-78.9952894922910",
+                      "drawdownPct": "80.72813803606700696923751104",
+                      "fees": "2.9720350000",
+                      "slippage": "1.22960",
+                      "funding": "-1.5735544922910",
+                      "net": "-78.9952894922910",
+                      "gross": "-73.2201000000000",
+                      "concentration": "0.3659899582394097018929859393",
+                      "openAtCut": true,
+                      "ledgerHash": "df75d2e9adf57b4c8ebae850f9f92f16dfa3648e2785d325cebfcf09fc11151b"
+                    },
+                    {
+                      "trades": 25,
+                      "returnPct": "23.2519980103290",
+                      "drawdownPct": "25.45991309568220757354387535",
+                      "fees": "3.1248239000",
+                      "slippage": "1.35280",
+                      "funding": "-6.7359780896710",
+                      "net": "23.2519980103290",
+                      "gross": "34.4656000000000",
+                      "concentration": "0.4555532162493237046580413676",
+                      "openAtCut": true,
+                      "ledgerHash": "c34e17ce917d29dd5bb5ad189641a54b4de3f5f9eef220f9c64256fd5e965d85"
+                    },
+                    {
+                      "trades": 63,
+                      "returnPct": "-18.2009656737480",
+                      "drawdownPct": "41.25227713788564430871200864",
+                      "fees": "5.9055337000",
+                      "slippage": "2.65450",
+                      "funding": "-4.0666319737480",
+                      "net": "-18.2009656737480",
+                      "gross": "-5.5743000000000",
+                      "concentration": "0.1743244264918313273746682770",
+                      "openAtCut": true,
+                      "ledgerHash": "3b55deb14e4d8d9d2928597e6d98678e3ccc488ebf98aa854545dfbe5a8bb88f"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "d83582d8b5e070360a37adb18e1ceee08d96fae8c4e85ba35fc6c7e52f3b2f32",
+                  "returnPct": {
+                    "5": "-90.29540752659603021483254797",
+                    "50": "-61.39874767060221883669497552",
+                    "95": "18.20008760259638662184142110"
+                  },
+                  "drawdownPct": {
+                    "5": "35.64936944354044544820446328",
+                    "50": "72.13811347122335720094980675",
+                    "95": "92.34515857911748757644101687"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "b45e6cb44d4ced6fbae6328d28bfb920256a90e1ed06f6dcfa412c5974287e77",
+                  "profitablePct": 19.0
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "43428d1006accb6677c237294756809a38cf0918f20db1ef465d4f36abee45cb",
+                "pulseCount": 298,
+                "strategyId": "BTWUSDT:occ_ema_v1_0_0_n100",
+                "cacheKey": "418f5d55df299cdef470f0920a9c0c9774a4165ed5974784d8295d334b4c5c87",
+                "inputHash": "0cfcb93b5116c85c2bd8907738641f14bd1515c0904aa0233b5976a46401b662",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 300
+                    },
+                    "medianPct": "-26.9747592636990",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              },
+              {
+                "parameters": {
+                  "ema_period": 300
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 80,
+                      "returnPct": "-45.1887507877230",
+                      "drawdownPct": "70.07037014754138526957323788",
+                      "fees": "3.9345416000",
+                      "slippage": "1.82830",
+                      "funding": "-2.0026091877230",
+                      "net": "-45.1887507877230",
+                      "gross": "-37.4233000000000",
+                      "concentration": "0.2259251087415770049392841775",
+                      "openAtCut": true,
+                      "ledgerHash": "0b4cd40a00b82b73e2c0572a9a46cefbb4b5d19f4616508272e23c3ed825605e"
+                    },
+                    "validation": {
+                      "trades": 56,
+                      "returnPct": "-59.1512366078540",
+                      "drawdownPct": "60.08351302011170655961903613",
+                      "fees": "3.2466692500",
+                      "slippage": "1.33460",
+                      "funding": "-2.8721673578540",
+                      "net": "-59.1512366078540",
+                      "gross": "-51.6978000000000",
+                      "concentration": "0.5358910613603478426056678972",
+                      "openAtCut": true,
+                      "ledgerHash": "0e7fcd67557bb0a8755972f777fe5f8fae576985504b9879ef719b62820ab7c0"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 137,
+                      "returnPct": "-76.4041708273550",
+                      "drawdownPct": "79.05369044229954955579256427",
+                      "fees": "5.3210102000",
+                      "slippage": "2.39970",
+                      "funding": "-3.2494606273550",
+                      "net": "-76.4041708273550",
+                      "gross": "-65.4340000000000",
+                      "concentration": "0.2508168468995892552008639158",
+                      "openAtCut": true,
+                      "ledgerHash": "2799d5a56d1f01f4bb39a34b6548a82c428eae8e48b622cc8045733c01f7c1b7"
+                    },
+                    "validation": {
+                      "trades": 11,
+                      "returnPct": "3.8871797723110",
+                      "drawdownPct": "34.90280262884231755934916795",
+                      "fees": "0.9485239500",
+                      "slippage": "0.40070",
+                      "funding": "-6.3308962776890",
+                      "net": "3.8871797723110",
+                      "gross": "11.5673000000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "4da6460a590629e76e7b8e7c92d4e48b5bf90b6cba5d79af1cf47b89a68860c0"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 149,
+                      "returnPct": "-75.5825620934230",
+                      "drawdownPct": "84.25089381402801519524473409",
+                      "fees": "5.5260876000",
+                      "slippage": "2.48590",
+                      "funding": "-4.6753744934230",
+                      "net": "-75.5825620934230",
+                      "gross": "-62.8952000000000",
+                      "concentration": "0.2479014792484939687699721300",
+                      "openAtCut": true,
+                      "ledgerHash": "1431706ad0f1405705835515f1262a0e94afb00dc117deb6b3657fa477a98575"
+                    },
+                    "validation": {
+                      "trades": 45,
+                      "returnPct": "-26.9747592636990",
+                      "drawdownPct": "43.67027244910756798427749628",
+                      "fees": "3.7472374500",
+                      "slippage": "1.70000",
+                      "funding": "-3.0995218136990",
+                      "net": "-26.9747592636990",
+                      "gross": "-18.4280000000000",
+                      "concentration": "0.4943770499548753364548987978",
+                      "openAtCut": true,
+                      "ledgerHash": "c5a106a7a828855c7eda5b516fd04537e408758a4d7ca0aface51373befe0f91"
+                    }
+                  }
+                ],
+                "trades": 112,
+                "positive": 1,
+                "medianPct": "-26.9747592636990",
+                "worstDrawdownPct": "60.08351302011170655961903613",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 56,
+                      "returnPct": "-59.8427678578540",
+                      "drawdownPct": "60.73068369277853990748645419",
+                      "fees": "4.3972005000",
+                      "slippage": "1.32590",
+                      "funding": "-2.8721673578540",
+                      "net": "-59.8427678578540",
+                      "gross": "-51.2475000000000",
+                      "concentration": "0.5380720351021789188490425603",
+                      "openAtCut": true,
+                      "ledgerHash": "b78576fb4fe2d077c13c683f9a625ae617ce21c229b6852b2333996bdbcaaad8"
+                    },
+                    {
+                      "trades": 11,
+                      "returnPct": "3.5422619723110",
+                      "drawdownPct": "35.12152681882738467598461855",
+                      "fees": "1.2934417500",
+                      "slippage": "0.40070",
+                      "funding": "-6.3308962776890",
+                      "net": "3.5422619723110",
+                      "gross": "11.5673000000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "669a60f45deade7d56c1ac8ad78fa86256eabd1e890f503106d73c6a5c710806"
+                    },
+                    {
+                      "trades": 45,
+                      "returnPct": "-28.4079540600100",
+                      "drawdownPct": "44.93066617632031084305954155",
+                      "fees": "5.0593620000",
+                      "slippage": "1.68320",
+                      "funding": "-3.0135920600100",
+                      "net": "-28.4079540600100",
+                      "gross": "-18.6518000000000",
+                      "concentration": "0.5223982496467291119413037367",
+                      "openAtCut": true,
+                      "ledgerHash": "0c57391cdb0c54a76f4f876832161f91f73cd50e5a6d4b9213b905afa820b942"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 56,
+                      "returnPct": "-59.8371871078540",
+                      "drawdownPct": "60.72608585247314569074301975",
+                      "fees": "3.2246197500",
+                      "slippage": "2.49290",
+                      "funding": "-2.8721673578540",
+                      "net": "-59.8371871078540",
+                      "gross": "-51.2475000000000",
+                      "concentration": "0.5382265290221570294772655573",
+                      "openAtCut": true,
+                      "ledgerHash": "0cbca824fcda88082cfce7eb70be4c283196ea6708213ca91899834be5c131d4"
+                    },
+                    {
+                      "trades": 11,
+                      "returnPct": "3.5461836223110",
+                      "drawdownPct": "35.12077392587279442453627626",
+                      "fees": "0.9485201000",
+                      "slippage": "0.74170",
+                      "funding": "-6.3308962776890",
+                      "net": "3.5461836223110",
+                      "gross": "11.5673000000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "e03cd80f3d727b6aaa768f76674630d41cb98515063d17aba224ef901254322b"
+                    },
+                    {
+                      "trades": 45,
+                      "returnPct": "-28.4084942100100",
+                      "drawdownPct": "44.93036420238368224717942232",
+                      "fees": "3.7229021500",
+                      "slippage": "2.98480",
+                      "funding": "-3.0135920600100",
+                      "net": "-28.4084942100100",
+                      "gross": "-18.6872000000000",
+                      "concentration": "0.5223248532924255594432967064",
+                      "openAtCut": true,
+                      "ledgerHash": "c4f6c95dbce1e41d15a6905aae334b2cd91a16e69392f826d62d21cc391b1ed7"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 56,
+                      "returnPct": "-68.7248070073970",
+                      "drawdownPct": "71.58666123041795538278917714",
+                      "fees": "2.8950933000",
+                      "slippage": "1.17410",
+                      "funding": "-2.3220137073970",
+                      "net": "-68.7248070073970",
+                      "gross": "-62.3336000000000",
+                      "concentration": "0.2372444925807173831524192076",
+                      "openAtCut": true,
+                      "ledgerHash": "d7e24aadd2d02746da9efdb67a01627345312b24c1271d8ea37418dd77968414"
+                    },
+                    {
+                      "trades": 11,
+                      "returnPct": "25.2782873840600",
+                      "drawdownPct": "30.21288425615774040709864630",
+                      "fees": "1.1158653000",
+                      "slippage": "0.47910",
+                      "funding": "-6.3783473159400",
+                      "net": "25.2782873840600",
+                      "gross": "33.2516000000000",
+                      "concentration": "0.7448842231356725802930514419",
+                      "openAtCut": true,
+                      "ledgerHash": "2d8f247595582e4cf279189d9c3d1ce0e1392949045eb3e90923fd7ccb1f074e"
+                    },
+                    {
+                      "trades": 45,
+                      "returnPct": "-25.0511656874800",
+                      "drawdownPct": "42.32340726377944003444965164",
+                      "fees": "4.0168161000",
+                      "slippage": "1.81640",
+                      "funding": "-3.3893495874800",
+                      "net": "-25.0511656874800",
+                      "gross": "-15.8286000000000",
+                      "concentration": "0.3274577444201185902467581751",
+                      "openAtCut": true,
+                      "ledgerHash": "fafcedb3dad0109800ae6d082c4b50d1b32705c1fa9f9021fde8f73d15599562"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "a1c6b2d963e21ed20a9e7b81e895ddb2e87c8698bacbbd607a66397decf1472a",
+                  "returnPct": {
+                    "5": "-86.62836513562748378322668907",
+                    "50": "-70.78074320506688176353145661",
+                    "95": "-37.27092550593101684549930201"
+                  },
+                  "drawdownPct": {
+                    "5": "51.60706606277180826900272641",
+                    "50": "75.27968576651294907011101972",
+                    "95": "87.81942343255819456072028379"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "206f2b74ae64ae8c0a1ac44bcaf589f3bd4f7a1abf6c65cb97b394dc90a90d49",
+                  "profitablePct": 1.5
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "5354adcf9ea160e8daba35f38bfe2f80c5ac027a9255e8c509361cc3e5e413b9",
+                "pulseCount": 196,
+                "strategyId": "BTWUSDT:occ_ema_v1_0_0_n300",
+                "cacheKey": "12c0efb06bca6e455803530dabc5c2bfa982baf19a434f28b83c41464250c7ca",
+                "inputHash": "0cfcb93b5116c85c2bd8907738641f14bd1515c0904aa0233b5976a46401b662",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 100
+                    },
+                    "medianPct": "-34.1050650770700",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  },
+                  {
+                    "parameters": {
+                      "ema_period": 726
+                    },
+                    "medianPct": "-27.6033685036100",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              },
+              {
+                "parameters": {
+                  "ema_period": 726
+                },
+                "windows": [
+                  {
+                    "train": {
+                      "trades": 47,
+                      "returnPct": "-1.9578981844090",
+                      "drawdownPct": "64.15549694251620509821056660",
+                      "fees": "3.8146592000",
+                      "slippage": "1.70030",
+                      "funding": "-4.6020389844090",
+                      "net": "-1.9578981844090",
+                      "gross": "8.1591000000000",
+                      "concentration": "0.6204006341052934266586724256",
+                      "openAtCut": true,
+                      "ledgerHash": "f2dd7488027b1d4610ca0383088ec83796c85ced1f3e52ee821897b384eb05b8"
+                    },
+                    "validation": {
+                      "trades": 26,
+                      "returnPct": "-62.2899978344120",
+                      "drawdownPct": "64.40411646873343305112213538",
+                      "fees": "1.7792065500",
+                      "slippage": "0.73840",
+                      "funding": "-4.7563912844120",
+                      "net": "-62.2899978344120",
+                      "gross": "-55.0160000000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "d19abade0b3e096b90ccb9fb34eecd25e3b1863ba159a67395624519ed563a15"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 74,
+                      "returnPct": "-67.5496109506270",
+                      "drawdownPct": "80.03820734547715118816649355",
+                      "fees": "5.0167375500",
+                      "slippage": "2.19990",
+                      "funding": "-7.4401734006270",
+                      "net": "-67.5496109506270",
+                      "gross": "-52.8928000000000",
+                      "concentration": "0.3986116852098587983623946729",
+                      "openAtCut": true,
+                      "ledgerHash": "383f6a17a30c6f8ea13fcbe1df0667999dfb6a87004212f777540509ef1e895c"
+                    },
+                    "validation": {
+                      "trades": 3,
+                      "returnPct": "4.7287241261710",
+                      "drawdownPct": "35.74057259642698552274449665",
+                      "fees": "0.3000728500",
+                      "slippage": "0.12110",
+                      "funding": "-6.2518030238290",
+                      "net": "4.7287241261710",
+                      "gross": "11.4017000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "756c5479c2d76ec6c0556098e6808734c601c4d30fed38c2c6048b698a2bc691"
+                    }
+                  },
+                  {
+                    "train": {
+                      "trades": 78,
+                      "returnPct": "-66.5642606856250",
+                      "drawdownPct": "83.57531773788444349124866721",
+                      "fees": "5.0925242500",
+                      "slippage": "2.23010",
+                      "funding": "-8.8496364356250",
+                      "net": "-66.5642606856250",
+                      "gross": "-50.3920000000000",
+                      "concentration": "0.3986116852098587983623946729",
+                      "openAtCut": true,
+                      "ledgerHash": "2372ccdd522931d067945087967f40a16b80b4cf1143dd75b2da240049ebbb9d"
+                    },
+                    "validation": {
+                      "trades": 23,
+                      "returnPct": "-27.6033685036100",
+                      "drawdownPct": "42.24738558031464200956650005",
+                      "fees": "1.7775037500",
+                      "slippage": "0.81790",
+                      "funding": "-3.1698647536100",
+                      "net": "-27.6033685036100",
+                      "gross": "-21.8381000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "e89b37c5d616a002f77b5782d9fadf7330219055213bf45564eff895aa586c44"
+                    }
+                  }
+                ],
+                "trades": 52,
+                "positive": 1,
+                "medianPct": "-27.6033685036100",
+                "worstDrawdownPct": "64.40411646873343305112213538",
+                "stresses": {
+                  "fees": [
+                    {
+                      "trades": 26,
+                      "returnPct": "-60.6370606082780",
+                      "drawdownPct": "62.74889764403132890826347354",
+                      "fees": "2.3986447500",
+                      "slippage": "0.73000",
+                      "funding": "-4.3500158582780",
+                      "net": "-60.6370606082780",
+                      "gross": "-53.1584000000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "25d4fd8191b7925daef4bbdd7a67686f7418eaffd306f76f3d8d198d288feb73"
+                    },
+                    {
+                      "trades": 3,
+                      "returnPct": "4.6196067261710",
+                      "drawdownPct": "35.78232500732414844944231343",
+                      "fees": "0.4091902500",
+                      "slippage": "0.12110",
+                      "funding": "-6.2518030238290",
+                      "net": "4.6196067261710",
+                      "gross": "11.4017000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "ca3db7d09b612d987588369f29110e21722a6c6078b41c59111bda16c9adfdd9"
+                    },
+                    {
+                      "trades": 23,
+                      "returnPct": "-28.2497335036100",
+                      "drawdownPct": "42.88122568703199676374765537",
+                      "fees": "2.4238687500",
+                      "slippage": "0.81790",
+                      "funding": "-3.1698647536100",
+                      "net": "-28.2497335036100",
+                      "gross": "-21.8381000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "7d804b5270e1b387819471f66f7c228b6512ee0aa00236be670c0a0d3a7423b1"
+                    }
+                  ],
+                  "slippage": [
+                    {
+                      "trades": 26,
+                      "returnPct": "-60.6224280582780",
+                      "drawdownPct": "62.73251012276642910109188804",
+                      "fees": "1.7590122000",
+                      "slippage": "1.35500",
+                      "funding": "-4.3500158582780",
+                      "net": "-60.6224280582780",
+                      "gross": "-53.1584000000000",
+                      "concentration": "1",
+                      "openAtCut": true,
+                      "ledgerHash": "df75a9d55d603e3397044c73ec074bd7b19d6e84e17bcabbaab42c08699ca0eb"
+                    },
+                    {
+                      "trades": 3,
+                      "returnPct": "4.6197323761710",
+                      "drawdownPct": "35.77857322800789480896577436",
+                      "fees": "0.3000646000",
+                      "slippage": "0.23010",
+                      "funding": "-6.2518030238290",
+                      "net": "4.6197323761710",
+                      "gross": "11.4017000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "f1566d90085ec96497581456e8bb643a45cbcdfe7fe3139bba122bfeb550e4f8"
+                    },
+                    {
+                      "trades": 23,
+                      "returnPct": "-28.1863657536100",
+                      "drawdownPct": "42.81952634843948814571221296",
+                      "fees": "1.7775010000",
+                      "slippage": "1.40090",
+                      "funding": "-3.1698647536100",
+                      "net": "-28.1863657536100",
+                      "gross": "-21.8381000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "18d9b4ed2162cf0e32be937fef3f77970e074009e70039788c20db5dbb46255a"
+                    }
+                  ],
+                  "delay": [
+                    {
+                      "trades": 26,
+                      "returnPct": "-54.0732303623740",
+                      "drawdownPct": "58.84702648660119719218764698",
+                      "fees": "1.7075696000",
+                      "slippage": "0.71180",
+                      "funding": "-4.3662607623740",
+                      "net": "-54.0732303623740",
+                      "gross": "-47.2876000000000",
+                      "concentration": "0.3922440985910067408297741111",
+                      "openAtCut": true,
+                      "ledgerHash": "a89ad2a23c4010b9b43d81d6c5702ae8eafd845f1be84ad416f70f7233e6827d"
+                    },
+                    {
+                      "trades": 3,
+                      "returnPct": "5.0545456761710",
+                      "drawdownPct": "39.18844732879420122989566058",
+                      "fees": "0.3032513000",
+                      "slippage": "0.12620",
+                      "funding": "-6.2518030238290",
+                      "net": "5.0545456761710",
+                      "gross": "11.7358000000000",
+                      "concentration": null,
+                      "openAtCut": true,
+                      "ledgerHash": "ac178f8694f985ef680637a0f6ad62d77831045a0d2c140b32ee566f687c0ad2"
+                    },
+                    {
+                      "trades": 23,
+                      "returnPct": "-18.3486603155840",
+                      "drawdownPct": "35.71524880885400",
+                      "fees": "1.8700852500",
+                      "slippage": "0.84740",
+                      "funding": "-3.8119750655840",
+                      "net": "-18.3486603155840",
+                      "gross": "-11.8192000000000",
+                      "concentration": "0.5492034084252953439232215692",
+                      "openAtCut": true,
+                      "ledgerHash": "5d31e1be14036ec97d100b2414203aedae793eb937e75fc0e4f653241cfd9c96"
+                    }
+                  ]
+                },
+                "mc": {
+                  "method": "Factory.compound_blocks",
+                  "seed": 127,
+                  "simulations": 200,
+                  "blockDays": 3,
+                  "days": 30,
+                  "inputHash": "fe432e29c043af29f4efde66b85c3f6fb095ce6ac5c7006c827c80cba7fc293e",
+                  "returnPct": {
+                    "5": "-90.00211339561884651794140577",
+                    "50": "-72.17648280787576799664555678",
+                    "95": "-16.86675741013558102249325726"
+                  },
+                  "drawdownPct": {
+                    "5": "47.66904785309491623127266287",
+                    "50": "77.70981231514111149903559347",
+                    "95": "90.78542155439081397334263462"
+                  }
+                },
+                "dailyDiagnostic": {
+                  "method": "AlgoMaker.mc_from_daily_blocks",
+                  "additive": true,
+                  "gate": false,
+                  "seed": 127,
+                  "simulations": 200,
+                  "inputHash": "46e08567700a44b2619aa4b8015645b25e634ba3f9b255b461ca6d028c4c8867",
+                  "profitablePct": 2.5
+                },
+                "reasons": [
+                  "positive_windows"
+                ],
+                "signalHash": "375a0a1f7350b9bde0c0973eb449eebd88333e7a87e1dc0b1bc762fc612fd903",
+                "pulseCount": 103,
+                "strategyId": "BTWUSDT:occ_ema_v1_0_0_n726",
+                "cacheKey": "6d72bf0ea19c3ec43e9e4cda3b65e481d82e4607db9cff8a39e10f60b5e4c3f4",
+                "inputHash": "0cfcb93b5116c85c2bd8907738641f14bd1515c0904aa0233b5976a46401b662",
+                "neighbors": [
+                  {
+                    "parameters": {
+                      "ema_period": 300
+                    },
+                    "medianPct": "-26.9747592636990",
+                    "reasons": [
+                      "positive_windows"
+                    ]
+                  }
+                ]
+              }
+            ],
+            "final": [],
+            "funding": {
+              "formation": [
+                {
+                  "start": 1789430400000,
+                  "hours": 4,
+                  "intervals": 359
+                }
+              ]
+            },
+            "freeze": {
+              "symbol": "BTWUSDT",
+              "planHash": "61e1cd68c24f5d5d1241bcb07b7126b102c395308bd6671a45dcdf422a5e284a",
+              "dataHash": "0cfcb93b5116c85c2bd8907738641f14bd1515c0904aa0233b5976a46401b662",
+              "trials": 3,
+              "evidenceHash": "1ec5fd8996376cd9f4d0a458d1bd57c33bf17b2a7d26598d3010add4f1409d52",
+              "parameters": null,
+              "status": "abstained",
+              "hash": "58eae53d79dba8583588d136f5e026c26fe6a181ad83a13fd7d2a012d0e8d545"
+            },
+            "usage": {
+              "signals": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "AlgoMaker.compute_indicators",
+                "completed": 3,
+                "version": "0.0.219"
+              },
+              "indicator": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "QI_OCC_EMA",
+                "completed": 3,
+                "version": "0.0.219"
+              },
+              "optimizer": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.grid",
+                "completed": 1,
+                "version": "parametric@1"
+              },
+              "walkforward": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.expanding",
+                "completed": 9,
+                "version": "parametric@1"
+              },
+              "robustness": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.stress",
+                "completed": 27,
+                "version": "parametric@1"
+              },
+              "final": {
+                "requested": "AlgoMaker+Factory",
+                "executor": null,
+                "completed": 0,
+                "version": "parametric@1"
+              },
+              "execution": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.stop_and_reverse@1.0.0",
+                "completed": 45,
+                "version": "parametric@1"
+              },
+              "sensitivity": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.adjacent",
+                "completed": 3,
+                "version": "parametric@1"
+              },
+              "generator": {
+                "requested": null,
+                "executor": null,
+                "completed": 0,
+                "version": "parametric@1"
+              },
+              "montecarlo": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "Factory.compound_blocks",
+                "completed": 3,
+                "version": "parametric@1"
+              },
+              "dailyDiagnostic": {
+                "requested": "AlgoMaker+Factory",
+                "executor": "AlgoMaker.mc_from_daily_blocks",
+                "completed": 3,
+                "version": "0.0.219"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

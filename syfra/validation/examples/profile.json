@@ -1,0 +1,58 @@
+{
+  "schema": 1,
+  "kind": "synthetic",
+  "base": {
+    "research": {
+      "request": "Exija PF acima de 1.2",
+      "compiled": {
+        "intent": "start_research_and_paper",
+        "preset": "zustmme.bybit.pivot_sweep.v5",
+        "venue": "bybit_linear",
+        "symbolUniverse": "listed_crypto_usdt_perpetuals",
+        "fixedQuoteUsdt": 250,
+        "initialCapitalUsdt": 1000,
+        "minProfitFactorExclusive": 1.2,
+        "maxDrawdownPctInclusive": 20,
+        "oosDays": 30,
+        "entryWindowSeconds": 30,
+        "factoryCpuCores": 3,
+        "livePolicyVersion": 2
+      },
+      "model": "screen.v1",
+      "data": "closed.v1",
+      "policy": "strict",
+      "destination": "paper",
+      "scope": {
+        "campaign": "demo",
+        "account": "offline"
+      }
+    }
+  },
+  "candidate": {
+    "research": {
+      "request": "Exija PF acima de 1.3",
+      "compiled": {
+        "intent": "start_research_and_paper",
+        "preset": "zustmme.bybit.pivot_sweep.v5",
+        "venue": "bybit_linear",
+        "symbolUniverse": "listed_crypto_usdt_perpetuals",
+        "fixedQuoteUsdt": 250,
+        "initialCapitalUsdt": 1000,
+        "minProfitFactorExclusive": 1.3,
+        "maxDrawdownPctInclusive": 20,
+        "oosDays": 30,
+        "entryWindowSeconds": 30,
+        "factoryCpuCores": 3,
+        "livePolicyVersion": 2
+      },
+      "model": "screen.v1",
+      "data": "closed.v1",
+      "policy": "strict",
+      "destination": "paper",
+      "scope": {
+        "campaign": "demo",
+        "account": "offline"
+      }
+    }
+  }
+}

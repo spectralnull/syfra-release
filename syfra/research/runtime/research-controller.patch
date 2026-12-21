@@ -1,0 +1,519 @@
+diff --git a/ops/control.py b/ops/control.py
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -1,6 +1,6 @@
+ """Loopback Syfra controller adapter and persistent systemd worker supervisor."""
+ import argparse
+-from datetime import datetime, timezone
++from datetime import date, datetime, timezone
+ import hashlib
+ import json
+ import os
+@@ -12,6 +12,8 @@
+
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from ops.control_state import ControlGate, active_lock, atomic_json, read_json
++from ops.cpu_list import physical_cpus, select_cpus
++from research_profile import DEFAULT_PROFILE, campaign_id, capabilities, normalize_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -56,11 +58,18 @@
+         args += ["--", "/usr/bin/python3", "-B", str(PROJECT / "ops/control.py"),
+                  "--state-dir", str(root), "supervise"]
+     else:
+-        cpus = run(["/usr/bin/python3", "-B", str(PROJECT / "ops/cpu_list.py"), "3"])
+-        args.append("--property=CPUAffinity=" + cpus)
++        if role == "factory":
++            profile = ControlGate(root).policy().get("researchProfile") or DEFAULT_PROFILE
++            count = profile["factoryCpuCores"]
++            cpus = select_cpus(count)
++        else:
++            cpus = physical_cpus()[:3]
++        args.append("--property=CPUAffinity=" + " ".join(map(str, cpus)))
+         if role == "factory":
+             args.append("--property=Nice=5")
+         args += ["--", str(PROJECT / "ops/start-worker.sh"), role, str(root)]
++        if role == "factory":
++            args.append(str(count))
+     try:
+         run(args)
+     except RuntimeError:
+@@ -85,6 +94,28 @@
+
+ def period_of(factory):
+     return (factory.get("profile", {}).get("oos_end_exclusive") or "")[:10]
++
++
++def snapshot_matches(policy, factory):
++    if policy["periodEnd"] and policy["periodEnd"] != period_of(factory):
++        return False
++    profile = factory.get("profile", {})
++    selected = policy.get("researchProfile")
++    if profile.get("research_profile", DEFAULT_PROFILE) != (selected or DEFAULT_PROFILE):
++        return False
++    if selected:
++        try:
++            return factory.get("campaign_id") == campaign_id(profile.get("catalog_id"), selected)
++        except ValueError:
++            return False
++    return True
++
++
++def factory_ended(policy, data):
++    return (snapshot_matches(policy, data) and
++            (data.get("status") == "completed" or
++             (data.get("status") == "completed_with_errors" and
++              data.get("applied_revision") == policy["revision"])))
+
+
+ def projection(root, policy, unavailable=None):
+@@ -105,7 +136,7 @@
+     intent = policy["intent"]
+     rev = policy["revision"]
+     target = policy["periodEnd"]
+-    correct_period = not target or target == period_of(factory)
++    correct_period = snapshot_matches(policy, factory)
+     if errors.get("factory"):
+         if intent == "pause" and not factory_live:
+             f = component("paused", errors["factory"], rev)
+@@ -129,6 +160,9 @@
+     paper_rev = paper.get("applied_revision")
+     if errors.get("monitor"):
+         p = component("error", errors["monitor"], paper_rev)
++    elif (executor_live and young(heartbeat) and intent == "start" and policy.get("researchProfile") and
++          (rev != paper_rev or not correct_period or paper.get("campaign_id") != factory.get("campaign_id"))):
++        p = component("warming", "Awaiting paper heartbeat for the selected campaign.", paper_rev)
+     elif executor_live and young(heartbeat):
+         observed = paper.get("status", "unknown")
+         p = component(observed, "; ".join(paper.get("errors", [])[:2]) or None, paper_rev)
+@@ -142,7 +176,9 @@
+         admission = component("pausing", revision=paper_rev)
+     else:
+         admission = component("warming" if intent else "unknown", revision=paper_rev)
+-    return dict(available=not unavailable, revision=rev, intent=intent, campaignId=factory.get("campaign_id"),
++    campaign_id = factory.get("campaign_id") if correct_period or not policy.get("researchProfile") else None
++    return dict(available=not unavailable, revision=rev, intent=intent, campaignId=campaign_id,
++                researchProfile=policy.get("researchProfile"),
+                 lastCommand=policy["lastCommand"], periodEnd=target or period_of(factory) or None,
+                 factory=f, executor=p, admission=admission, error=unavailable or errors.get("supervisor"))
+
+@@ -156,12 +192,8 @@
+                     needed = not active_lock(root / "monitor/monitor.lock")
+                 else:
+                     data = read_json(root / "factory.json")
+-                    ended = (data.get("status") == "completed" or
+-                             (data.get("status") == "completed_with_errors" and
+-                              data.get("applied_revision") == policy["revision"]))
+-                    same_period = not policy["periodEnd"] or policy["periodEnd"] == period_of(data)
+                     needed = (policy["intent"] == "start" and not active_lock(root / "factory.lock") and
+-                              (not ended or not same_period))
++                              not factory_ended(policy, data))
+                 if needed:
+                     launch(root, role)
+                 unit = unit_name(root, role)
+@@ -173,7 +205,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -192,23 +224,75 @@
+
+ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+     gate = ControlGate(root)
+-    unavailable = manager()
++    if verb == "capabilities":
++        manifest = capabilities()
++        manifest["profileSchema"]["properties"]["factoryCpuCores"]["maximum"] = min(8, len(physical_cpus()))
++        return 200, manifest
+     if verb == "status":
+-        return 200, projection(root, gate.policy(), unavailable)
+-    fields = {"requestId", "expectedRevision", "periodEnd" if verb == "period" else "action"}
+-    if not isinstance(obj, dict) or set(obj) != fields or type(obj["expectedRevision"]) is not int or obj["expectedRevision"] < 0:
++        return 200, projection(root, gate.policy(), manager())
++    if not isinstance(obj, dict):
+         return 400, {"error": "Invalid command fields."}
+     try:
+-        UUID(obj["requestId"])
++        UUID(obj.get("requestId"))
+     except (ValueError, TypeError, AttributeError):
+         return 400, {"error": "A UUID requestId is required."}
++    if verb == "receipt":
++        if set(obj) != {"requestId"}:
++            return 400, {"error": "Expected a requestId."}
++        return gate.research_receipt(obj["requestId"])
++    fields = {"requestId", "expectedRevision", "periodEnd" if verb == "period" else "action"}
++    if verb == "research":
++        fields = {"requestId", "expectedRevision", "periodEnd", "profile"}
++    if set(obj) != fields or type(obj["expectedRevision"]) is not int or obj["expectedRevision"] < 0:
++        return 400, {"error": "Invalid command fields."}
+     command = dict(obj)
+-    if verb == "period":
++    if verb == "research":
++        command["action"] = "research"
++        try:
++            command["profile"] = normalize_profile(obj["profile"])
++            end = date.fromisoformat(obj["periodEnd"])
++            if end.isoformat() != obj["periodEnd"]:
++                raise ValueError("Use YYYY-MM-DD for the UTC exclusive end.")
++        except (ValueError, TypeError) as exc:
++            return 400, {"error": str(exc)}
++    elif verb == "period":
+         command["action"] = "period"
+     elif obj["action"] not in ("start", "pause"):
+         return 400, {"error": "Unknown action."}
++    unavailable = manager()
++
++    def same_research(old):
++        period = old["periodEnd"] or period_of(read_json(root / "factory.json"))
++        return (command["periodEnd"] == period and
++                command["profile"] == (old.get("researchProfile") or DEFAULT_PROFILE))
++
+     def validate(old):
+-        if verb == "period":
++        if verb == "research":
++            factory = read_json(root / "factory.json")
++            period = command["periodEnd"]
++            same = same_research(old)
++            today = datetime.now(timezone.utc).date().isoformat()
++            if period > today:
++                return 400, "The exclusive UTC end must not be in the future."
++            if period != today:
++                recorded = (root / "catalogs" / (period + ".json.gz")).is_file()
++                legacy = period_of(factory) == period and (root / "catalog.json.gz").is_file()
++                if not recorded and not legacy:
++                    return 409, "No pinned Bybit catalog for the requested UTC date."
++            if not same and (active_lock(root / "factory.lock") or
++                             (old["intent"] == "start" and not factory_ended(old, factory))):
++                return 409, "Factory is busy with another research selection."
++            try:
++                select_cpus(command["profile"]["factoryCpuCores"])
++            except ValueError as exc:
++                return 400, str(exc)
++            for lockfile, heartbeat, name in (
++                ("control-supervisor.lock", "control-runtime.json", "controller"),
++                ("monitor/monitor.lock", "monitor/status.json", "paper Monitor"),
++            ):
++                if active_lock(root / lockfile) and read_json(root / heartbeat).get("research_protocol") != 1:
++                    return 409, f"The running {name} has not published research profile support. Check its heartbeat or restart the updated service."
++        elif verb == "period":
+             if obj["periodEnd"] != datetime.now(timezone.utc).date().isoformat():
+                 return 400, "Select today's UTC date for a contemporaneous catalog."
+             factory = read_json(root / "factory.json")
+@@ -228,13 +312,15 @@
+                 ensure_controller()
+             except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                 pass  # The original acceptance receipt stays valid. GET reports service health.
+-    return gate.store(command, validate, ensure_controller, lambda policy: projection(root, policy), repair=repair)
++    return gate.store(command, validate, ensure_controller, lambda policy: projection(root, policy),
++                      repair=repair, same_research=same_research)
+
+
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--state-dir", required=True, type=Path)
+-    parser.add_argument("verb", choices=("status", "command", "period", "supervise", "bootstrap"))
++    parser.add_argument("verb", choices=("status", "command", "period", "research", "receipt",
++                                         "capabilities", "supervise", "bootstrap"))
+     args = parser.parse_args()
+     root = args.state_dir.resolve()
+     if args.verb == "supervise":
+@@ -249,11 +335,11 @@
+             else:
+                 result = dispatch(root, "command", dict(action="start", expectedRevision=0, requestId=str(uuid4())))
+         else:
+-            raw = sys.stdin.buffer.read(8193) if args.verb != "status" else b""
++            raw = sys.stdin.buffer.read(8193) if args.verb not in ("status", "capabilities") else b""
+             if len(raw) > 8192:
+                 result = (400, {"error":"Command too large."})
+             else:
+-                result = dispatch(root, args.verb, json.loads(raw) if args.verb != "status" else None)
++                result = dispatch(root, args.verb, json.loads(raw) if args.verb not in ("status", "capabilities") else None)
+     except (json.JSONDecodeError, UnicodeDecodeError):
+         result = (400, {"error":"Invalid JSON."})
+     except Exception as exc:
+diff --git a/ops/control_state.py b/ops/control_state.py
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -1,11 +1,13 @@
+ """Durable command journal shared by the controller and the two paper workers."""
+-from contextlib import contextmanager
++from contextlib import closing, contextmanager
+ from datetime import datetime, timezone
+ import fcntl
+ import json
+ from pathlib import Path
+ import sqlite3
+ import time
++
++from research_profile import DEFAULT_PROFILE
+
+ DEFAULT = dict(revision=0, intent=None, periodEnd=None, resumeAfterMs=0, lastCommand=None)
+
+@@ -28,16 +30,25 @@
+     def policy(self):
+         if not self.file.exists():
+             return dict(DEFAULT)
+-        from contextlib import closing
+         with closing(sqlite3.connect(self.file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='commands'").fetchone():
+                 return dict(DEFAULT)
+             row = db.execute("SELECT policy FROM commands ORDER BY revision DESC LIMIT 1").fetchone()
+             return json.loads(row[0]) if row else dict(DEFAULT)
+
+-    def store(self, command, validate, ensure, project, now=None, repair=None):
++    def research_receipt(self, request_id):
++        if self.file.exists():
++            with closing(sqlite3.connect(self.file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
++                if db.execute("SELECT 1 FROM sqlite_master WHERE name='commands'").fetchone():
++                    row = db.execute("SELECT command,accepted FROM commands WHERE request_id=?", (request_id,)).fetchone()
++                    if row:
++                        if json.loads(row[0])["action"] != "research":
++                            return 409, {"error": "Request ID belongs to another command."}
++                        return 200, json.loads(row[1])
++        return 404, {"error": "No controller receipt for this request."}
++
++    def store(self, command, validate, ensure, project, now=None, repair=None, same_research=None):
+         """Start the durable supervisor before committing its work. Never write the paper ledger."""
+-        from contextlib import closing
+         self.root.mkdir(parents=True, exist_ok=True)
+         with self.lock(exclusive=True), closing(sqlite3.connect(self.file)) as db, db:
+             db.execute("""CREATE TABLE IF NOT EXISTS commands (
+@@ -62,26 +73,33 @@
+             ensure()
+             at = time.time_ns() // 1_000_000 if now is None else now
+             action = command["action"]
+-            intent = "start" if action == "period" else action
++            intent = "start" if action in ("period", "research") else action
+             rev = old["revision"] + 1
+             receipt = dict(action=action, requestId=command["requestId"], revision=rev,
+                            requestedAt=datetime.fromtimestamp(at / 1000, timezone.utc).isoformat())
+-            if action == "period":
++            if action in ("period", "research"):
+                 receipt["periodEnd"] = command["periodEnd"]
+             policy = dict(old, revision=rev, intent=intent, lastCommand=receipt)
+-            if intent == "start" and (old["intent"] != "start" or action == "period"):
++            if intent == "start" and (old["intent"] != "start" or action == "period" or
++                                      (action == "research" and not same_research(old))):
+                 policy["resumeAfterMs"] = at
+-            if action == "period":
++            if action in ("period", "research"):
+                 policy["periodEnd"] = command["periodEnd"]
++            if action == "research":
++                policy["researchProfile"] = command["profile"]
++            elif action == "period":
++                policy.pop("researchProfile", None)
+             accepted = project(policy)
+             db.execute("INSERT INTO commands VALUES(?,?,?,?,?)",
+                        (rev, command["requestId"], json.dumps(command), json.dumps(policy), json.dumps(accepted)))
+             return 202, accepted
+
+
+-def allows_entries(policy, bar_end, campaign_end):
++def allows_entries(policy, bar_end, campaign_end, research_profile=None):
+     return (policy["intent"] != "pause" and bar_end > policy["resumeAfterMs"] and
+-            (not policy["periodEnd"] or campaign_end == policy["periodEnd"]))
++            (not policy["periodEnd"] or campaign_end == policy["periodEnd"]) and
++            (policy.get("researchProfile") or DEFAULT_PROFILE)
++            == (DEFAULT_PROFILE if research_profile is None else research_profile))
+
+
+ def active_lock(path):
+diff --git a/ops/cpu_list.py b/ops/cpu_list.py
+--- a/ops/cpu_list.py
++++ b/ops/cpu_list.py
+@@ -3,11 +3,23 @@
+ import sys
+ from pathlib import Path
+
+-count = int(sys.argv[1])
+-cores = {}
+-for cpu in sorted(os.sched_getaffinity(0)):
+-    group = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
+-    cores.setdefault(group, cpu)
+-if not 1 <= count <= len(cores):
+-    sys.exit(f"Factory requer de 1 a {len(cores)} núcleos físicos neste host.")
+-print(" ".join(map(str, list(cores.values())[:count])))
++def physical_cpus():
++    cores = {}
++    for cpu in sorted(os.sched_getaffinity(0)):
++        group = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list").read_text().strip()
++        cores.setdefault(group, cpu)
++    return list(cores.values())
++
++
++def select_cpus(count):
++    cores = physical_cpus()
++    if not 1 <= count <= len(cores):
++        raise ValueError(f"Factory requer de 1 a {len(cores)} núcleos físicos neste host.")
++    return cores[:count]
++
++
++if __name__ == "__main__":
++    try:
++        print(" ".join(map(str, select_cpus(int(sys.argv[1])))))
++    except ValueError as exc:
++        sys.exit(str(exc))
+diff --git a/ops/start-worker.sh b/ops/start-worker.sh
+--- a/ops/start-worker.sh
++++ b/ops/start-worker.sh
+@@ -10,7 +10,7 @@
+ export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$project:$qi/src:$deps" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ "$engine" -B -c "from importlib.metadata import version; import quantinsight.structure_flow.bybit_factory; assert version('mm-engine')=='0.0.219'"
+ case "$role" in
+-    factory) exec "$engine" -B "$project/factory/campaign.py" --state-dir "$state" --workers 3 ;;
++    factory) exec "$engine" -B "$project/factory/campaign.py" --state-dir "$state" --workers "${3:-3}" ;;
+     monitor) exec "$engine" -B "$project/monitor/paper.py" --state-dir "$state" ;;
+     *) exit 2 ;;
+ esac
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+new file mode 100644
+--- /dev/null
++++ b/ops/test_research_control.py
+@@ -0,0 +1,142 @@
++import concurrent.futures
++from datetime import datetime, timezone
++import fcntl
++from pathlib import Path
++from tempfile import TemporaryDirectory
++import unittest
++from unittest.mock import patch
++from uuid import uuid4
++
++from ops.control import dispatch, ensure_unit, projection, reconcile
++from ops.control_state import ControlGate, allows_entries, atomic_json
++from research_profile import DEFAULT_PROFILE, campaign_id
++
++CATALOG = "a" * 64
++
++
++class ResearchControllerTests(unittest.TestCase):
++    def setUp(self):
++        temp = TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name)
++        self.today = datetime.now(timezone.utc).date().isoformat()
++        self.units = set()
++        self.profile = {**DEFAULT_PROFILE, "initialCapitalUsdt": 2500, "factoryCpuCores": 1}
++
++    def request(self, verb, body):
++        return dispatch(self.root, verb, body, manager=lambda: None,
++                        ensure=lambda root, role: self.units.add(role))
++
++    def selection(self, rev=0, **changes):
++        return {"requestId": str(uuid4()), "expectedRevision": rev, "periodEnd": self.today,
++                "profile": self.profile, **changes}
++
++    def status(self, name, profile, **fields):
++        return {"status": name, "campaign_id": campaign_id(CATALOG, profile), **fields,
++                "profile": {"oos_end_exclusive": self.today, "catalog_id": CATALOG, "research_profile": profile}}
++
++    def test_concurrent_duplicate_and_observable_receipt(self):
++        command = self.selection()
++        self.assertEqual(self.request("receipt", {"requestId": command["requestId"]})[0], 404)
++        self.assertFalse((self.root / "control.sqlite3").exists())
++        with concurrent.futures.ThreadPoolExecutor(2) as pool:
++            replies = list(pool.map(lambda _: self.request("research", command), range(2)))
++        self.assertEqual(replies[0], replies[1])
++        code, accepted = replies[0]
++        self.assertEqual((code, accepted["researchProfile"], accepted["campaignId"]), (202, self.profile, None))
++        self.assertEqual(self.request("receipt", {"requestId": command["requestId"]}), (200, accepted))
++        self.assertEqual(self.request("research", {**command, "profile": DEFAULT_PROFILE})[0], 409)
++        self.assertEqual(self.request("research", self.selection(0))[0], 409)
++        self.assertEqual(self.units, {"control"})
++        self.assertFalse((self.root / "monitor").exists())
++
++    def test_prevents_replacing_a_pending_or_running_selection(self):
++        command = self.selection()
++        self.assertEqual(self.request("research", command)[0], 202)
++        # The Factory is launching and has not yet acquired its worker lock.
++        self.assertEqual(self.request("research", self.selection(1, profile=DEFAULT_PROFILE))[0], 409)
++        with (self.root / "factory.lock").open("a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            self.assertEqual(self.request("research", self.selection(1, profile=DEFAULT_PROFILE))[0], 409)
++            atomic_json(self.root / "factory.json", self.status("running", self.profile,
++                        applied_revision=1, updated_at=datetime.now(timezone.utc).isoformat()))
++            gate = ControlGate(self.root)
++            boundary = gate.policy()["resumeAfterMs"]
++            same = self.request("research", self.selection(1))
++            self.assertEqual((same[0], same[1]["factory"]["state"]), (202, "running"))
++            self.assertEqual(gate.policy()["resumeAfterMs"], boundary)
++        self.assertEqual(self.request("command", {"action": "pause", "requestId": str(uuid4()),
++                                                 "expectedRevision": 2})[0], 202)
++        atomic_json(self.root / "factory.json", self.status("paused", self.profile))
++        self.assertEqual(self.request("research", self.selection(3))[0], 202)
++        self.assertEqual(gate.policy()["intent"], "start")
++
++    def test_legacy_completion_same_day_new_profile_and_partial_workers(self):
++        legacy = {"status": "completed", "campaign_id": campaign_id(CATALOG, DEFAULT_PROFILE),
++                  "profile": {"oos_end_exclusive": self.today, "catalog_id": CATALOG}}
++        atomic_json(self.root / "factory.json", legacy)
++        first = self.request("research", self.selection(profile=DEFAULT_PROFILE))
++        self.assertEqual((first[0], first[1]["campaignId"], first[1]["factory"]["state"]),
++                         (202, legacy["campaign_id"], "completed"))
++        gate = ControlGate(self.root)
++        launched = []
++        reconcile(self.root, gate.policy(), lambda root, role: launched.append(role))
++        self.assertEqual(launched, ["monitor"])
++        second = self.request("research", self.selection(1))
++        self.assertEqual((second[0], second[1]["campaignId"], second[1]["factory"]["state"]),
++                         (202, None, "starting"))
++        launched.clear()
++        def partial(root, role):
++            launched.append(role)
++            if role == "monitor":
++                raise OSError("paper unavailable")
++        reconcile(self.root, gate.policy(), partial)
++        self.assertEqual(launched, ["monitor", "factory"])
++        self.assertEqual(projection(self.root, gate.policy())["executor"]["reason"], "paper unavailable")
++        atomic_json(self.root / "factory.json", self.status("completed", self.profile))
++        launched.clear()
++        reconcile(self.root, gate.policy(), lambda root, role: launched.append(role))
++        self.assertEqual(launched, ["monitor"])
++        policy = gate.policy()
++        later = policy["resumeAfterMs"] + 1
++        self.assertFalse(allows_entries(policy, later, self.today, DEFAULT_PROFILE))
++        self.assertTrue(allows_entries(policy, later, self.today, self.profile))
++
++    def test_capacity_affinity_and_pool_use_the_admitted_count(self):
++        with patch("ops.cpu_list.physical_cpus", return_value=[2, 7]):
++            invalid = self.selection(profile={**self.profile, "factoryCpuCores": 3})
++            self.assertEqual(self.request("research", invalid)[0], 400)
++            self.assertEqual(self.units, set())
++            self.profile["factoryCpuCores"] = 2
++            self.assertEqual(self.request("research", self.selection())[0], 202)
++            with patch("ops.control.unit_active", return_value=False), patch("ops.control.run") as run:
++                ensure_unit(self.root, "factory")
++                args = run.call_args[0][0]
++                self.assertIn("--property=CPUAffinity=2 7", args)
++                self.assertEqual(args[-3:], ["factory", str(self.root), "2"])
++
++    def test_capabilities_and_dates_are_independent_of_the_service_manager(self):
++        def never():
++            self.fail("Read-only receipt and capabilities must work without systemd.")
++        c, manifest = dispatch(self.root, "capabilities", None, manager=never)
++        self.assertEqual((c, manifest["version"], manifest["defaults"]), (200, 1, DEFAULT_PROFILE))
++        self.assertFalse((self.root / "control.sqlite3").exists())
++        command = self.selection(periodEnd="2026-02-30")
++        self.assertEqual(self.request("research", command)[0], 400)
++        command["periodEnd"] = "2020-01-01"
++        self.assertEqual(self.request("research", command)[0], 409)
++        self.assertEqual(self.units, set())
++        (self.root / "catalogs").mkdir()
++        (self.root / "catalogs/2020-01-01.json.gz").touch()
++        self.assertEqual(self.request("research", command)[0], 202)
++        self.assertEqual(dispatch(self.root, "receipt", {"requestId": command["requestId"]}, manager=never)[0], 200)
++
++    def test_refuses_unupgraded_paper_before_changing_policy(self):
++        monitor = self.root / "monitor"
++        monitor.mkdir()
++        with (monitor / "monitor.lock").open("a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            self.assertEqual(self.request("research", self.selection())[0], 409)
++            self.assertEqual(ControlGate(self.root).policy()["revision"], 0)
++            atomic_json(monitor / "status.json", {"research_protocol": 1})
++            self.assertEqual(self.request("research", self.selection())[0], 202)

@@ -1,0 +1,315 @@
+diff --git a/research_profile.py b/research_profile.py
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -7,6 +7,8 @@
+ PRESET = "zustmme.bybit.pivot_sweep.v5"
+ FEE_BPS = 5.5
+ SLIPPAGE_BPS = 2
++LIVE_POLICY_VERSION = 2
++DEFAULT_MAX_LEVERAGE = 10
+ FIXED = {
+     "intent": "start_research_and_paper",
+     "preset": PRESET,
+@@ -28,6 +30,12 @@
+ def normalize_profile(raw):
+     if isinstance(raw, dict):
+         raw = {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw}
++    live_policy = {}
++    if isinstance(raw, dict) and "livePolicyVersion" in raw:
++        version = raw.pop("livePolicyVersion")
++        if type(version) is not int or version != LIVE_POLICY_VERSION:
++            raise ValueError("Unsupported live policy version.")
++        live_policy["livePolicyVersion"] = version
+     if not isinstance(raw, dict) or raw.keys() != DEFAULT_PROFILE.keys():
+         raise ValueError("Research profile fields must match the capability manifest.")
+     if any(raw[k] != v for k, v in FIXED.items()):
+@@ -48,7 +56,8 @@
+         if type(raw[name]) is not int or not 1 <= raw[name] <= maximum:
+             raise ValueError(f"{name} requires an integer from 1 to {maximum}.")
+         result[name] = raw[name]
+-    return {**result, "factoryCpuCores": cores}
++    # Keeping this field absent on old receipts preserves their campaign digest.
++    return {**result, "factoryCpuCores": cores, **live_policy}
+
+
+ def same_profile(left, right):
+@@ -75,13 +84,15 @@
+
+
+ def capabilities():
++    defaults = {**DEFAULT_PROFILE, "livePolicyVersion": LIVE_POLICY_VERSION}
+     return {
+         "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1,
+-        "defaults": dict(DEFAULT_PROFILE),
++        "defaults": defaults,
+         "profileSchema": {
+-            "type": "object", "additionalProperties": False, "required": list(DEFAULT_PROFILE),
++            "type": "object", "additionalProperties": False, "required": list(defaults),
+             "properties": {
+                 **{k: {"type": "string", "const": v} for k, v in FIXED.items()},
++                "livePolicyVersion": {"type": "integer", "const": LIVE_POLICY_VERSION},
+                 **{k: {"type": "number", "minimum": lo, "maximum": hi, "multipleOf": 0.000001}
+                    for k, (lo, hi) in LIMITS.items()},
+                 "oosDays": {"type": "integer", "minimum": 1, "maximum": 365},
+@@ -94,7 +105,7 @@
+         "zoneSource": "Pivôs de preço confirmados e sobrepostos da QuantInsight, em Bybit LAST 15m.",
+         "zonePriority": "Priorizar número de pivôs sobrepostos; desempatar por distância à abertura do candle.",
+         "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "sinais personalizados"],
+-        "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16],
++        "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "maxLeverage": DEFAULT_MAX_LEVERAGE,
+                       "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
+         "sizing": "O preset do AlgoMaker usa RiskConfig.fixed_quote (fixedQuoteUsdt em USDT por entrada). O Factory publica a política da campanha para revisão e autorização no terminal.",
+         "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
+diff --git a/factory/campaign.py b/factory/campaign.py
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -16,7 +16,7 @@
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+ from ops.control_state import ControlGate, atomic_json
+-from research_profile import DEFAULT_PROFILE, FEE_BPS, PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile
++from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile
+
+
+ def utc():
+@@ -66,11 +66,24 @@
+         "version": 1, "source": "algomaker", "campaignId": ident, "preset": PRESET, "sizing": risk.sizing,
+         "universe": "bybit_linear_usdt_perpetuals", "balanceCap": "availableAtAuthorization",
+         "limits": {
+-            "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": 1, "maxLeverage": "1",
++            "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": 1, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
+             "maxSlippageBps": str(SLIPPAGE_BPS), "maxSpreadBps": str(SLIPPAGE_BPS * 2),
+             "maxBasisBps": str(SLIPPAGE_BPS), "maxQuoteAgeMs": 1000,
+         },
+     }
++
++
++def published_execution_policy(proposed, report):
++    """Recover the terms published for this exact campaign, including the historical 1x preset."""
++    if report["campaign_id"] != proposed["campaignId"]:
++        raise ValueError("The report belongs to another campaign.")
++    recorded = report["profile"].get("execution_policy")
++    if recorded == proposed:
++        return proposed
++    legacy = {**proposed, "limits": {**proposed["limits"], "maxLeverage": "1"}}
++    if "livePolicyVersion" not in (report["profile"].get("research_profile") or {}) and (recorded is None or recorded == legacy):
++        return legacy
++    raise ValueError("Published AlgoMaker policy has changed; refusing to replace it.")
+
+
+ def campaign_profile(snapshot, requested=None):
+@@ -229,11 +242,9 @@
+             catalog = state / "catalog.json.gz"
+         snapshot = BybitUniverseSnapshot.from_dict(load(catalog))
+         expected = campaign_profile(snapshot, research if selected is not None else None)
+-        policy = expected.pop("execution_policy")
++        policy = published_execution_policy(expected.pop("execution_policy"), report)
+         comparable = dict(profile)
+         previous = comparable.pop("execution_policy", None)
+-        if previous is not None and previous != policy:
+-            raise ValueError("Published AlgoMaker policy has changed; refusing to replace it.")
+         # v5 originally recorded the 30s deadline only in its rule parameters.
+         comparable.setdefault("entry_window_seconds", 30)
+         params = dict(comparable["entry_rule_parameters"])
+@@ -358,7 +369,14 @@
+                 rows.append(row)
+     status_file = state / "factory.json"
+     previous = load(status_file) if status_file.exists() else {}
+-    started = previous["started_at"] if previous.get("campaign_id") == profile["campaign_id"] else utc()
++    archive = campaign_dir / "factory.json"
++    if previous.get("campaign_id") == profile["campaign_id"]:
++        profile["execution_policy"] = published_execution_policy(profile["execution_policy"], previous)
++        started = previous["started_at"]
++    else:
++        if archive.exists():
++            profile["execution_policy"] = published_execution_policy(profile["execution_policy"], load(archive))
++        started = utc()
+     if previous and previous.get("campaign_id") != profile["campaign_id"]:
+         old_id = previous["campaign_id"]
+         if Path(old_id).name != old_id or old_id in (".", ".."):
+diff --git a/factory/test_research_profile.py b/factory/test_research_profile.py
+--- a/factory/test_research_profile.py
++++ b/factory/test_research_profile.py
+@@ -8,7 +8,7 @@
+ from types import SimpleNamespace
+ from unittest.mock import Mock, patch
+
+-from campaign import DAY, campaign_profile, run_symbol, capture_catalog, publish_completed_policy, start_campaign, sweep_strategy, when
++from campaign import DAY, campaign_profile, run_symbol, capture_catalog, publish_completed_policy, research, start_campaign, sweep_strategy, when
+ from ledger import campaign_screen, simulate
+ from market import STEP, load, save
+ from research_profile import DEFAULT_PROFILE, capabilities, normalize_profile
+@@ -27,7 +27,8 @@
+         self.assertEqual(changed["campaign_id"], campaign_profile(SNAPSHOT, dict(reversed(PROFILE.items())))["campaign_id"])
+         self.assertEqual(changed["initial_equity"], 2500)
+         self.assertEqual(changed["research_profile"], PROFILE)
+-        self.assertEqual(capabilities()["defaults"], DEFAULT_PROFILE)
++        self.assertEqual(capabilities()["defaults"], {**DEFAULT_PROFILE, "livePolicyVersion": 2})
++        self.assertEqual(capabilities()["inherited"]["maxLeverage"], 10)
+         for extra in ({"factoryCpuCores": True}, {"initialCapitalUsdt":1.2345678}, {"minProfitFactorExclusive":0},
+                       {"maxDrawdownPctInclusive":101}, {"venue":"bingx"}, {"profile":"surprise"}):
+             with self.subTest(extra=extra), self.assertRaises(ValueError):
+@@ -80,8 +81,8 @@
+         self.assertEqual((policy["source"], policy["sizing"], policy["campaignId"]),
+                          ("algomaker", "fixed_quote", report["campaign_id"]))
+         self.assertEqual((policy["limits"]["orderCapUsdt"], policy["limits"]["budgetUsdt"],
+-                          policy["limits"]["maxPositions"], policy["balanceCap"]),
+-                         ("62.5", "62.5", 1, "availableAtAuthorization"))
++                          policy["limits"]["maxPositions"], policy["balanceCap"], policy["limits"]["maxLeverage"]),
++                         ("62.5", "62.5", 1, "availableAtAuthorization", "10"))
+         self.assertEqual(sweep_strategy("BTCUSDT", 8, report["fixed_quote_usdt"]).risk.fixed_quote, 62.5)
+         self.assertNotEqual(report["campaign_id"], campaign_profile(SNAPSHOT, PROFILE)["campaign_id"])
+         self.assertEqual(policy["limits"], campaign_profile(SNAPSHOT, dict(custom, initialCapitalUsdt=3982))["execution_policy"]["limits"])
+@@ -97,11 +98,59 @@
+         self.assertEqual(len(trades), 1)
+         self.assertEqual(abs(Decimal(trades[0]["signed_quantity"])), Decimal(".624"))
+
++    def test_research_uses_fresh_default_and_preserves_published_terms_across_resumes(self):
++        snapshot = SimpleNamespace(**vars(SNAPSHOT), members=[])
++        gate = Mock()
++        gate.policy.return_value = {"revision": 1}
++        def finish(state, workers, gate, profile, data_root, cache, symbols, rows, publish):
++            publish([], "completed", 1)
++
++        with TemporaryDirectory() as temp, patch("campaign.capture_catalog", return_value={}), patch(
++            "quantinsight.market_data.bybit_universe.BybitUniverseSnapshot.from_dict", return_value=snapshot
++        ), patch("campaign.schedule", side_effect=finish):
++            state = Path(temp)
++            target = state / "factory.json"
++            def run():
++                research(state, 1, gate, None, state / "error.json")
++                return load(target)
++
++            report = run()
++            fresh = report["profile"]["execution_policy"]
++            self.assertEqual(fresh["limits"]["maxLeverage"], "10")
++            self.assertEqual(run()["profile"]["execution_policy"], fresh)
++            legacy = {**fresh, "limits": {**fresh["limits"], "maxLeverage": "1"}}
++            report["profile"]["execution_policy"] = legacy
++            save(target, report)
++            self.assertEqual(run()["profile"]["execution_policy"], legacy)
++            target.unlink()
++            self.assertEqual(run()["profile"]["execution_policy"], legacy)
++            # Identical scientific parameters sent as a fresh request under the new manifest.
++            gate.policy.return_value = {"revision": 2, "researchProfile": capabilities()["defaults"]}
++            new = run()
++            self.assertNotEqual(new["campaign_id"], legacy["campaignId"])
++            self.assertEqual(new["profile"]["execution_policy"]["limits"]["maxLeverage"], "10")
++            self.assertEqual(load(state / "campaigns" / legacy["campaignId"] / "factory.json")["profile"]["execution_policy"], legacy)
++            proposed = new["profile"]["execution_policy"]
++            for stored in ({}, {"execution_policy": {**proposed, "limits": {**proposed["limits"], "maxLeverage": "1"}}}):
++                with self.subTest(stored=stored):
++                    damaged = {key: value for key, value in new["profile"].items() if key != "execution_policy"}
++                    save(target, {**new, "profile": {**damaged, **stored}})
++                    with self.assertRaisesRegex(ValueError, "policy has changed"):
++                        run()
++            save(target, new)
++            gate.policy.return_value = {"revision": 3}
++            self.assertEqual(run()["profile"]["execution_policy"], legacy)
++            report["profile"]["execution_policy"] = {**legacy, "limits": {**legacy["limits"], "budgetUsdt": "5000"}}
++            save(target, report)
++            with self.assertRaisesRegex(ValueError, "policy has changed"):
++                run()
++
+     def test_policy_backfill_reconstructs_every_native_risk_and_preserves_results(self):
+         from strategy_rules import RULE_ID, SOURCE, required_source
+         snapshot = SimpleNamespace(**vars(SNAPSHOT), members=[SimpleNamespace(symbol="BTCUSDT")])
+         p = campaign_profile(snapshot)
+         policy = p.pop("execution_policy")
++        policy["limits"]["maxLeverage"] = "1"  # This report predates publication of live limits.
+         p.pop("entry_window_seconds")
+         p["entry_rule_parameters"].pop("entry_window_seconds")
+         cid = p["campaign_id"]
+diff --git a/ops/control.py b/ops/control.py
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -14,7 +14,7 @@
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from ops.control_state import ControlGate, active_lock, atomic_json, read_json
+ from ops.cpu_list import physical_cpus, select_cpus
+-from research_profile import DEFAULT_PROFILE, campaign_id, capabilities, normalize_profile, same_profile
++from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -233,7 +233,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, research_window_protocol=1, execution_policy_protocol=1, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -330,6 +330,9 @@
+                 if not active_lock(root / lockfile):
+                     continue
+                 info = read_json(root / heartbeat)
++                live_version = command["profile"].get("livePolicyVersion")
++                if live_version is not None and info.get("live_policy_version") != live_version:
++                    return 409, f"The running {name} needs an update for this live policy version."
+                 extended = (command.get("paperEntries", True) is False or
+                             any(command["profile"][k] != DEFAULT_PROFILE[k] for k in ("oosDays", "entryWindowSeconds")))
+                 if (info.get("research_protocol") != 1 or info.get("execution_policy_protocol") != 1 or
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -121,7 +121,7 @@
+         def never():
+             self.fail("Read-only receipt and capabilities must work without systemd.")
+         c, manifest = dispatch(self.root, "capabilities", None, manager=never)
+-        self.assertEqual((c, manifest["version"], manifest["defaults"]), (200, 1, DEFAULT_PROFILE))
++        self.assertEqual((c, manifest["version"], manifest["defaults"]), (200, 1, {**DEFAULT_PROFILE, "livePolicyVersion": 2}))
+         self.assertFalse((self.root / "control.sqlite3").exists())
+         command = self.selection(periodEnd="2026-02-30")
+         self.assertEqual(self.request("research", command)[0], 400)
+@@ -200,3 +200,28 @@
+         dest.write_bytes(target.read_bytes())
+         recovered = self.request("receipt", lookup)[1]
+         self.assertEqual((recovered["revision"], recovered["campaignId"]), (accepted["revision"], expected))
++
++    def test_new_preset_receipt_does_not_reuse_the_old_campaign_with_identical_research_inputs(self):
++        original = self.selection()
++        self.assertEqual(self.request("research", original)[0], 202)
++        old = self.status("completed", self.profile)
++        atomic_json(self.root / "factory.json", old)
++        _, manifest = self.request("capabilities", {})
++        new_profile = {**manifest["defaults"], **self.profile}
++        self.assertEqual(new_profile, {**self.profile, "livePolicyVersion": 2})
++        command = self.selection(1, profile=new_profile)
++        monitor = self.root / "monitor"
++        monitor.mkdir()
++        protocols = {"research_protocol": 1, "research_window_protocol": 1, "execution_policy_protocol": 1}
++        with (monitor / "monitor.lock").open("a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            atomic_json(monitor / "status.json", protocols)
++            self.assertEqual(self.request("research", command)[0], 409)
++            atomic_json(monitor / "status.json", {**protocols, "live_policy_version": 2})
++            code, accepted = self.request("research", command)
++        self.assertEqual((code, accepted["campaignId"]), (202, None))
++        active = self.status("running", new_profile)
++        atomic_json(self.root / "factory.json", active)
++        self.assertNotEqual(active["campaign_id"], old["campaign_id"])
++        self.assertEqual(self.request("receipt", {"requestId": command["requestId"]})[1]["campaignId"], active["campaign_id"])
++        self.assertEqual(self.request("research", original)[0], 202)
+diff --git a/monitor/paper.py b/monitor/paper.py
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -18,7 +18,7 @@
+ from strategy_rules import RULE_ID, RULE_HASH, RULE_CONFIG, SOURCE, required_source
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries
+-from research_profile import DEFAULT_PROFILE, campaign_id as profile_campaign_id, normalize_profile, same_profile
++from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -455,7 +455,7 @@
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {"research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),

@@ -1,0 +1,5 @@
+{
+  "schema": 1, "kind": "synthetic",
+  "base": {"native-lab": {"version": "catalog.v1"}},
+  "candidate": {"native-lab": {"version": "functional.v1"}}
+}

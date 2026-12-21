@@ -1,0 +1,486 @@
+diff --git a/research_profile.py b/research_profile.py
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -5,6 +5,8 @@
+ from decimal import Decimal
+
+ PRESET = "zustmme.bybit.pivot_sweep.v5"
++FEE_BPS = 5.5
++SLIPPAGE_BPS = 2
+ FIXED = {
+     "intent": "start_research_and_paper",
+     "preset": PRESET,
+@@ -12,10 +14,11 @@
+     "symbolUniverse": "listed_crypto_usdt_perpetuals",
+ }
+ DEFAULT_PROFILE = {
+-    **FIXED, "oosDays": 30, "entryWindowSeconds": 30, "initialCapitalUsdt": 1000, "minProfitFactorExclusive": 1.2,
++    **FIXED, "fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, "initialCapitalUsdt": 1000, "minProfitFactorExclusive": 1.2,
+     "maxDrawdownPctInclusive": 20, "factoryCpuCores": 3,
+ }
+ LIMITS = {
++    "fixedQuoteUsdt": (0.000001, 1_000_000_000),
+     "initialCapitalUsdt": (0.000001, 1_000_000_000),
+     "minProfitFactorExclusive": (0.000001, 1000),
+     "maxDrawdownPctInclusive": (0, 100),
+@@ -24,7 +27,7 @@
+
+ def normalize_profile(raw):
+     if isinstance(raw, dict):
+-        raw = {"oosDays": 30, "entryWindowSeconds": 30, **raw}
++        raw = {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw}
+     if not isinstance(raw, dict) or raw.keys() != DEFAULT_PROFILE.keys():
+         raise ValueError("Research profile fields must match the capability manifest.")
+     if any(raw[k] != v for k, v in FIXED.items()):
+@@ -64,7 +67,7 @@
+     if normalized == DEFAULT_PROFILE:
+         return prefix + "-pf12"
+     # Retain the historical digest for all profiles with legacy window values.
+-    for key in ("oosDays", "entryWindowSeconds"):
++    for key in ("fixedQuoteUsdt", "oosDays", "entryWindowSeconds"):
+         if normalized[key] == DEFAULT_PROFILE[key]:
+             del normalized[key]
+     wire = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+@@ -73,7 +76,7 @@
+
+ def capabilities():
+     return {
+-        "version": 1, "executionRoutingVersion": 1,
++        "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1,
+         "defaults": dict(DEFAULT_PROFILE),
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": list(DEFAULT_PROFILE),
+@@ -91,8 +94,9 @@
+         "zoneSource": "Pivôs de preço confirmados e sobrepostos da QuantInsight, em Bybit LAST 15m.",
+         "zonePriority": "Priorizar número de pivôs sobrepostos; desempatar por distância à abertura do candle.",
+         "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "sinais personalizados"],
+-        "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "fixedQuoteUsdt": 250,
+-                      "warmupDays": 4, "feeBps": 5.5, "slippageBps": 2},
++        "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16],
++                      "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
++        "sizing": "O preset do AlgoMaker usa RiskConfig.fixed_quote (fixedQuoteUsdt em USDT por entrada). O Factory publica a política da campanha para revisão e autorização no terminal.",
+         "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
+         "screen": "Capital inicial em USDT por backtest; PF líquido estritamente maior e drawdown percentual inclusivo.",
+         "timing": "oosDays conta dias UTC completos. entryWindowSeconds limita a avaliação e a admissão da entrada desde o fechamento, inclusive. Expirado o prazo, descarte a barra.",
+diff --git a/factory/campaign.py b/factory/campaign.py
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -16,7 +16,7 @@
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+ from ops.control_state import ControlGate, atomic_json
+-from research_profile import DEFAULT_PROFILE, campaign_id, normalize_profile
++from research_profile import DEFAULT_PROFILE, FEE_BPS, PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile
+
+
+ def utc():
+@@ -41,16 +41,50 @@
+     return result
+
+
++def sweep_risk(fixed_quote, hold=None):
++    from mm_engine.strategy.ast import RiskConfig
++    return RiskConfig(sizing="fixed_quote", fixed_quote=fixed_quote, exit_after_bars=hold)
++
++
++def sweep_strategy(symbol, hold, fixed_quote):
++    from mm_engine.strategy.ast import StrategyDef, SeriesNode, cmp_gt, const
++    from strategy_rules import bind_entries
++
++    positive = cmp_gt(SeriesNode(field="close"), const(0))
++    name = f"{symbol}:wick_sweep_t{hold}"
++    return bind_entries(StrategyDef(name=name, long_only=False, entry_long=positive, entry_short=positive,
++                                    risk=sweep_risk(fixed_quote, hold)))
++
++
++def execution_policy(ident, fixed_quote):
++    # Use the exact native sizing model sent to the evaluator. The strategy
++    # allocates one cash-backed slot; the integration also caps the executable
++    # spread, cross-venue basis and book age before this sizing reaches a venue.
++    risk = sweep_risk(fixed_quote)
++    amount = format(Decimal(str(risk.fixed_quote)).normalize(), "f")
++    return {
++        "version": 1, "source": "algomaker", "campaignId": ident, "preset": PRESET, "sizing": risk.sizing,
++        "universe": "bybit_linear_usdt_perpetuals", "balanceCap": "availableAtAuthorization",
++        "limits": {
++            "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": 1, "maxLeverage": "1",
++            "maxSlippageBps": str(SLIPPAGE_BPS), "maxSpreadBps": str(SLIPPAGE_BPS * 2),
++            "maxBasisBps": str(SLIPPAGE_BPS), "maxQuoteAgeMs": 1000,
++        },
++    }
++
++
+ def campaign_profile(snapshot, requested=None):
+     from strategy_rules import RULE_ID, RULE_CONFIG, RULE_DESCRIPTION
+
+     end = snapshot.available_at_ms // DAY * DAY
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
+     days, window = effective["oosDays"], effective["entryWindowSeconds"]
+-    return dict(campaign_id=campaign_id(snapshot.snapshot_id, effective),
++    ident = campaign_id(snapshot.snapshot_id, effective)
++    return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective["fixedQuoteUsdt"]),
+                 **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+-                initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=250, fee_bps=5.5, slippage_bps=2,
++                initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
++                fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                 holdings_bars=[8,16], sweep_minutes=15, zone_sources=RULE_CONFIG["zone_sources"],
+                 rule_version=RULE_ID, entry_rule_parameters={**RULE_CONFIG, "decision_delay_ms":window * 1000,
+                                                           "entry_window_seconds":window},
+@@ -96,12 +130,11 @@
+
+ def run_symbol(state, symbol, profile, data_root):
+     import pandas as pd
+-    from mm_engine.strategy.ast import StrategyDef, SeriesNode, cmp_gt, const, RiskConfig
+     from mm_engine.strategy.evaluator import evaluate_strategy
+     from quantinsight.market_data.bybit_universe import BybitUniverseSnapshot
+     from quantinsight.structure_flow.bybit_history import build_bybit_structure_history, recorded_bybit_klines
+     from ledger import simulate
+-    from strategy_rules import bind_entries, required_source, RULE_ID, SOURCE
++    from strategy_rules import required_source, RULE_ID, SOURCE
+     source = required_source(symbol)
+     wire = load(state / "campaigns" / profile["campaign_id"] / "catalog.json.gz")
+     snapshot = BybitUniverseSnapshot.from_dict(wire)
+@@ -131,12 +164,10 @@
+             if tape.bybit_listing_identity != (spec.launch_time_ms, spec.symbol_id):
+                 raise ValueError("research tape differs from captured Bybit listing")
+             frame, evidence, coverage = directional_frame(tape, bars, rows, beginning, profile.get("entry_window_seconds"))
+-    positive = cmp_gt(SeriesNode(field="close"), const(0))
+     result, ledger = [], {}
+     for hold in profile["holdings_bars"]:
+-        key = f"{symbol}:wick_sweep_t{hold}"
+-        strategy = bind_entries(StrategyDef(name=key, long_only=False, entry_long=positive, entry_short=positive,
+-                                            risk=RiskConfig(sizing="fixed_quote", fixed_quote=250, exit_after_bars=hold)))
++        strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"])
++        key = strategy.name
+         signals = evaluate_strategy(strategy, frame)
+         directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
+                       zip(times, signals["entry_long"], signals["entry_short"])}
+@@ -144,7 +175,7 @@
+                            profile=profile.get("research_profile", DEFAULT_PROFILE))
+         ledger[key] = {f: verdict.pop(f) for f in ("equity","trade_ledger","funding_ledger")}
+         row = dict(id=key, strategy_id=key, campaign_id=profile["campaign_id"], symbol=symbol,
+-                   hold_bars=hold, fixed_quote_usdt=250, fee_bps=5.5, slippage_bps=2,
++                   hold_bars=hold, fixed_quote_usdt=profile["fixed_quote_usdt"], fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                    tick_size=str(spec.tick_size), quantity_step=str(spec.quantity_step),
+                    minimum_quantity=str(spec.minimum_quantity), minimum_notional_usdt=str(spec.minimum_notional),
+                    source=SOURCE, zone_source=source, rule_version=RULE_ID, **verdict)
+@@ -163,8 +194,91 @@
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--state-dir", type=Path, default=Path(os.getenv("ZUSTMME_STATE_DIR", ".state")))
+     parser.add_argument("--workers", type=int, default=3, choices=range(1,9))
++    parser.add_argument("--publish-execution-policy", action="store_true",
++                        help="Verify and publish the policy for the existing completed campaign without running research.")
+     args = parser.parse_args()
+-    start_campaign(args.state_dir.resolve(), args.workers)
++    if args.publish_execution_policy:
++        print(publish_completed_policy(args.state_dir.resolve()))
++    else:
++        start_campaign(args.state_dir.resolve(), args.workers)
++
++
++def publish_completed_policy(state):
++    """Backfill only a proven, completed instance of the same research preset."""
++    from quantinsight.market_data.bybit_universe import BybitUniverseSnapshot
++    from strategy_rules import RULE_ID, SOURCE, required_source
++
++    gate = ControlGate(state)
++    with gate.lock(exclusive=True), (state / "factory.lock").open("a") as lock:
++        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        report = load(state / "factory.json")
++        profile = report["profile"]
++        selected = profile.get("research_profile")
++        research = normalize_profile(DEFAULT_PROFILE if selected is None else selected)
++        ident = campaign_id(profile["catalog_id"], research)
++        if report["status"] not in ("completed", "completed_with_errors") or report["campaign_id"] != ident:
++            raise ValueError("The observed Factory must have finished this identified campaign.")
++        current = gate.policy()
++        if (not same_profile(research, current.get("researchProfile")) or
++                current.get("periodEnd") not in (None, profile["oos_end_exclusive"][:10])):
++            raise ValueError("The controller selected another research profile or period.")
++        folder = state / "campaigns" / ident
++        # Earlier releases stored the pinned catalog at the state root.
++        catalog = folder / "catalog.json.gz"
++        if not catalog.exists():
++            catalog = state / "catalog.json.gz"
++        snapshot = BybitUniverseSnapshot.from_dict(load(catalog))
++        expected = campaign_profile(snapshot, research if selected is not None else None)
++        policy = expected.pop("execution_policy")
++        comparable = dict(profile)
++        previous = comparable.pop("execution_policy", None)
++        if previous is not None and previous != policy:
++            raise ValueError("Published AlgoMaker policy has changed; refusing to replace it.")
++        # v5 originally recorded the 30s deadline only in its rule parameters.
++        comparable.setdefault("entry_window_seconds", 30)
++        params = dict(comparable["entry_rule_parameters"])
++        params.setdefault("entry_window_seconds", 30)
++        comparable["entry_rule_parameters"] = params
++        if selected is not None:
++            comparable["research_profile"] = research
++        for data in (expected, comparable):
++            data.pop("entry_rule_description", None)
++        if comparable != expected:
++            raise ValueError("The captured catalog, research assumptions or rule differ from this preset.")
++        symbols = {m.symbol for m in snapshot.members}
++        approved = report["approved"]
++        if (not isinstance(approved, list) or report["approved_count"] != len(approved) or
++                report["universe_total"] != len(symbols) or report["completed"] != len(symbols)):
++            raise ValueError("Incomplete Factory results.")
++        seen = set()
++        for row in approved:
++            symbol, hold = row["symbol"], row["hold_bars"]
++            if (symbol not in symbols or hold not in profile["holdings_bars"] or
++                    row["campaign_id"] != ident or row["rule_version"] != RULE_ID or row["source"] != SOURCE or
++                    row["zone_source"] != required_source(symbol) or row["outcome"] != "PASS" or
++                    row["ledger_complete"] is not True or row["fixed_quote_usdt"] != research["fixedQuoteUsdt"] or
++                    row["fee_bps"] != FEE_BPS or row["slippage_bps"] != SLIPPAGE_BPS):
++                raise ValueError("An approved strategy differs from the recorded AlgoMaker preset.")
++            native = sweep_strategy(symbol, hold, research["fixedQuoteUsdt"])
++            if (native.name != row["strategy_id"] or native.name in seen or
++                    native.model_dump(mode="json") != row["strategy_def"]):
++                raise ValueError("The recorded native strategy and risk model could not be reproduced.")
++            seen.add(native.name)
++        archive = folder / "factory.json"
++        if archive.exists():
++            saved = load(archive)
++            saved_policy = saved["profile"].pop("execution_policy", None)
++            original = {**report, "profile": {k: v for k, v in profile.items() if k != "execution_policy"}}
++            if saved != original or (saved_policy is not None and saved_policy != policy):
++                raise ValueError("The archived report differs from the observed Factory report.")
++        else:
++            saved_policy = None
++        profile["execution_policy"] = policy
++        if saved_policy is None:
++            save(archive, report)
++        if previous is None:
++            save(state / "factory.json", report)
++        return ident
+
+
+ def start_campaign(state, workers):
+diff --git a/factory/ledger.py b/factory/ledger.py
+--- a/factory/ledger.py
++++ b/factory/ledger.py
+@@ -3,12 +3,11 @@
+ from fractions import Fraction
+ from quantinsight.structure_flow.bybit_factory import screen_oos as quantinsight_screen
+ from market import STEP
+-from research_profile import DEFAULT_PROFILE
++from research_profile import DEFAULT_PROFILE, FEE_BPS, SLIPPAGE_BPS
+
+ D = Decimal
+-FEE = D("0.00055")
+-SLIPPAGE = D("0.0002")
+-NOTIONAL = D("250")
++FEE = D(str(FEE_BPS)) / 10_000
++SLIPPAGE = D(str(SLIPPAGE_BPS)) / 10_000
+
+
+ def _finite_decimal(amount):
+@@ -48,6 +47,7 @@
+ def simulate(raw, markets, native, spec, hold, beginning, end, *, input_issues=(), profile=DEFAULT_PROFILE):
+     prices, marks, rates, interval = markets
+     capital = D(str(profile["initialCapitalUsdt"]))
++    notional = D(str(profile.get("fixedQuoteUsdt", DEFAULT_PROFILE["fixedQuoteUsdt"])))
+     cash = capital
+     equity, trades, issues = [capital], [], set(input_issues)
+     position = None
+@@ -83,7 +83,7 @@
+                 if px <= 0:
+                     issues.add("nonpositive_fill")
+                     break
+-                qty = (NOTIONAL / px / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
++                qty = (notional / px / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
+                 if qty >= spec.minimum_quantity and qty * px >= spec.minimum_notional and cash >= qty * px * (1 + FEE):
+                     charge = qty * px * FEE
+                     cash -= charge
+diff --git a/factory/test_research_profile.py b/factory/test_research_profile.py
+--- a/factory/test_research_profile.py
++++ b/factory/test_research_profile.py
+@@ -8,9 +8,9 @@
+ from types import SimpleNamespace
+ from unittest.mock import Mock, patch
+
+-from campaign import DAY, campaign_profile, run_symbol, capture_catalog, start_campaign, when
++from campaign import DAY, campaign_profile, run_symbol, capture_catalog, publish_completed_policy, start_campaign, sweep_strategy, when
+ from ledger import campaign_screen, simulate
+-from market import STEP, save
++from market import STEP, load, save
+ from research_profile import DEFAULT_PROFILE, capabilities, normalize_profile
+
+ SNAPSHOT = SimpleNamespace(snapshot_id="e" * 64, available_at_ms=1795867200000)
+@@ -34,7 +34,7 @@
+                 normalize_profile(dict(PROFILE, **extra))
+
+     def test_sixty_day_oos_capture_and_legacy_digest(self):
+-        legacy = {k: v for k, v in PROFILE.items() if k not in ("oosDays", "entryWindowSeconds")}
++        legacy = {k: v for k, v in PROFILE.items() if k not in ("fixedQuoteUsdt", "oosDays", "entryWindowSeconds")}
+         wire = json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
+         old_digest = "-p" + hashlib.sha256(wire).hexdigest()[:24]
+         self.assertTrue(campaign_profile(SNAPSHOT, PROFILE)["campaign_id"].endswith(old_digest))
+@@ -73,6 +73,62 @@
+             if result == "PASS":
+                 self.assertEqual(verdict["max_drawdown_fraction"], [1, 10])
+
++    def test_native_order_size_reaches_scientific_ledger_and_execution_policy(self):
++        custom = dict(PROFILE, fixedQuoteUsdt=62.5)
++        report = campaign_profile(SNAPSHOT, custom)
++        policy = report["execution_policy"]
++        self.assertEqual((policy["source"], policy["sizing"], policy["campaignId"]),
++                         ("algomaker", "fixed_quote", report["campaign_id"]))
++        self.assertEqual((policy["limits"]["orderCapUsdt"], policy["limits"]["budgetUsdt"],
++                          policy["limits"]["maxPositions"], policy["balanceCap"]),
++                         ("62.5", "62.5", 1, "availableAtAuthorization"))
++        self.assertEqual(sweep_strategy("BTCUSDT", 8, report["fixed_quote_usdt"]).risk.fixed_quote, 62.5)
++        self.assertNotEqual(report["campaign_id"], campaign_profile(SNAPSHOT, PROFILE)["campaign_id"])
++        self.assertEqual(policy["limits"], campaign_profile(SNAPSHOT, dict(custom, initialCapitalUsdt=3982))["execution_policy"]["limits"])
++        old_profile = {k:v for k,v in PROFILE.items() if k != "fixedQuoteUsdt"}
++        self.assertEqual(campaign_profile(SNAPSHOT, old_profile)["campaign_id"], campaign_profile(SNAPSHOT, PROFILE)["campaign_id"])
++        for bad in (False, 0, -1, float("nan"), 0.0000001):
++            with self.subTest(bad=bad), self.assertRaises(ValueError):
++                normalize_profile(dict(PROFILE, fixedQuoteUsdt=bad))
++        spec = SimpleNamespace(tick_size=Decimal(".01"), quantity_step=Decimal(".001"),
++                               minimum_quantity=Decimal(".001"), minimum_notional=Decimal(5))
++        prices = {i*STEP:(Decimal(100), Decimal(100)) for i in range(12)}
++        trades = simulate({}, (prices, prices, {}, 100*STEP), {0:1}, spec, 8, 0, 12*STEP, profile=custom)["trade_ledger"]
++        self.assertEqual(len(trades), 1)
++        self.assertEqual(abs(Decimal(trades[0]["signed_quantity"])), Decimal(".624"))
++
++    def test_policy_backfill_reconstructs_every_native_risk_and_preserves_results(self):
++        from strategy_rules import RULE_ID, SOURCE, required_source
++        snapshot = SimpleNamespace(**vars(SNAPSHOT), members=[SimpleNamespace(symbol="BTCUSDT")])
++        p = campaign_profile(snapshot)
++        policy = p.pop("execution_policy")
++        p.pop("entry_window_seconds")
++        p["entry_rule_parameters"].pop("entry_window_seconds")
++        cid = p["campaign_id"]
++        native = sweep_strategy("BTCUSDT", 8, 250)
++        row = dict(symbol="BTCUSDT", hold_bars=8, campaign_id=cid, rule_version=RULE_ID, source=SOURCE,
++                   zone_source=required_source("BTCUSDT"), outcome="PASS", ledger_complete=True, fixed_quote_usdt=250,
++                   fee_bps=5.5, slippage_bps=2, strategy_id=native.name, strategy_def=native.model_dump(mode="json"))
++        report = dict(status="completed", campaign_id=cid, profile=p, completed=1, universe_total=1,
++                      approved_count=1, approved=[row])
++        with TemporaryDirectory() as temp, patch("quantinsight.market_data.bybit_universe.BybitUniverseSnapshot.from_dict", return_value=snapshot):
++            state = Path(temp)
++            save(state/"catalog.json.gz", {"catalog":"pinned"})
++            changed = dict(row, strategy_def={**row["strategy_def"], "risk": {**row["strategy_def"]["risk"], "fixed_quote":500}})
++            save(state/"factory.json", dict(report, approved=[changed]))
++            with self.assertRaisesRegex(ValueError, "risk model"):
++                publish_completed_policy(state)
++            self.assertNotIn("execution_policy", load(state/"factory.json")["profile"])
++            save(state/"factory.json", report)
++            publish_completed_policy(state)
++            frozen = (state/"factory.json").stat().st_mtime_ns
++            current = load(state/"factory.json")
++            self.assertEqual(current, load(state/"campaigns"/cid/"factory.json"))
++            self.assertEqual(current["profile"].pop("execution_policy"), policy)
++            self.assertEqual(current, report)
++            publish_completed_policy(state)
++            self.assertEqual((state/"factory.json").stat().st_mtime_ns, frozen)
++
+     def test_legacy_catalog_on_the_selected_date_and_mismatched_launch(self):
+         with TemporaryDirectory() as temp:
+             state = Path(temp)
+diff --git a/monitor/paper.py b/monitor/paper.py
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -59,7 +59,7 @@
+                 type(numerator) is int and type(denominator) is int and denominator > 0 and
+                 0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
+                 row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and row["hold_bars"] in (8,16) and
+-                0 < D(str(row["fixed_quote_usdt"])) <= CAPITAL and D(str(row["fee_bps"])) >= 0 and
++                D(str(row["fixed_quote_usdt"])) == D(str(research.get("fixedQuoteUsdt", DEFAULT_PROFILE["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+     except (KeyError, ArithmeticError, TypeError, ValueError):
+         return False
+@@ -423,7 +423,7 @@
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"research_protocol":1, "research_window_protocol":1, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {"research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+diff --git a/monitor/test_research_profile.py b/monitor/test_research_profile.py
+--- a/monitor/test_research_profile.py
++++ b/monitor/test_research_profile.py
+@@ -64,6 +64,13 @@
+                             paper.cycle(db, feed, root, gate)
+                         second_quote.assert_not_called()
+
++    def test_order_size_comes_from_research_for_every_wallet(self):
++        profile = dict(DEFAULT_PROFILE, fixedQuoteUsdt=1500)
++        ident = campaign_id(CATALOG, profile)
++        row = dict(spec(), campaign_id=ident, fixed_quote_usdt=1500)
++        self.assertTrue(paper.approval(row, ident, profile))
++        self.assertFalse(paper.approval(dict(row, fixed_quote_usdt=250), ident, profile))
++
+     def test_exact_approval_incremental_enrollment_and_same_day_switch(self):
+         profile = dict(DEFAULT_PROFILE, initialCapitalUsdt=2500, minProfitFactorExclusive=1.5, maxDrawdownPctInclusive=10)
+         ident = campaign_id(CATALOG, profile)
+diff --git a/ops/control.py b/ops/control.py
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -233,7 +233,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, research_window_protocol=1, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, research_window_protocol=1, execution_policy_protocol=1, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -332,7 +332,8 @@
+                 info = read_json(root / heartbeat)
+                 extended = (command.get("paperEntries", True) is False or
+                             any(command["profile"][k] != DEFAULT_PROFILE[k] for k in ("oosDays", "entryWindowSeconds")))
+-                if info.get("research_protocol") != 1 or (extended and info.get("research_window_protocol") != 1):
++                if (info.get("research_protocol") != 1 or info.get("execution_policy_protocol") != 1 or
++                        (extended and info.get("research_window_protocol") != 1)):
+                     return 409, f"The running {name} has not published research profile support. Check its heartbeat or restart the updated service."
+         elif verb == "period":
+             if obj["periodEnd"] != datetime.now(timezone.utc).date().isoformat():
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -163,6 +163,8 @@
+             for change in ({"paperEntries": False}, {"profile": dict(self.profile, oosDays=60)}):
+                 self.assertEqual(self.request("research", self.selection(**change))[0], 409)
+             atomic_json(monitor / "status.json", {"research_protocol":1, "research_window_protocol":1})
++            self.assertEqual(self.request("research", self.selection(paperEntries=False))[0], 409)
++            atomic_json(monitor / "status.json", {"research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1})
+             self.assertEqual(self.request("research", self.selection(paperEntries=False))[0], 202)
+
+     def test_refuses_unupgraded_paper_before_changing_policy(self):
+@@ -173,6 +175,8 @@
+             self.assertEqual(self.request("research", self.selection())[0], 409)
+             self.assertEqual(ControlGate(self.root).policy()["revision"], 0)
+             atomic_json(monitor / "status.json", {"research_protocol": 1})
++            self.assertEqual(self.request("research", self.selection())[0], 409)
++            atomic_json(monitor / "status.json", {"research_protocol": 1, "execution_policy_protocol": 1})
+             self.assertEqual(self.request("research", self.selection())[0], 202)
+
+     def test_original_receipt_finds_its_campaign_after_a_profile_switch(self):
+diff --git a/ops/start-worker.sh b/ops/start-worker.sh
+--- a/ops/start-worker.sh
++++ b/ops/start-worker.sh
+@@ -2,7 +2,8 @@
+ set -euo pipefail
+ project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ role=${1:?}
+-state=${2:?}
++state=${2:-}
++if [[ "$role" != prepare-research && -z "$state" ]]; then exit 2; fi
+ projects=${ZUSTMME_PROJECTS_DIR:-"$HOME/Projects"}
+ engine=${ALGOMAKER_PYTHON:-"$HOME/.local/share/algomaker/motor/0.0.219/tools/mm-engine/bin/python"}
+ qi=${QUANTINSIGHT_ROOT:-"$projects/quantum/quantinsight"}
+@@ -10,6 +11,8 @@
+ export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$project:$qi/src:$deps" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ "$engine" -B -c "from importlib.metadata import version; import quantinsight.structure_flow.bybit_factory; assert version('mm-engine')=='0.0.219'"
+ case "$role" in
++    prepare-research) exec "$engine" -B "$project/factory/prepare_research.py" ;;
++    publish-policy) exec "$engine" -B "$project/factory/campaign.py" --state-dir "$state" --publish-execution-policy ;;
+     factory) exec "$engine" -B "$project/factory/campaign.py" --state-dir "$state" --workers "${3:-3}" ;;
+     monitor) exec "$engine" -B "$project/monitor/paper.py" --state-dir "$state" ;;
+     *) exit 2 ;;

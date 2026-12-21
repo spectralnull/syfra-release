@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Validação Sweep V6-A · Syfra</title>
+<style>
+:root{color-scheme:dark;--ink:#e6edf6;--muted:#b0c2d5;--teal:#53ddba;--edge:#273647}
+*{box-sizing:border-box}
+body{background:#0b1017;color:var(--ink);font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:0}
+main{width:min(1240px,94%);margin:34px auto 80px}
+header{display:flex;align-items:center;justify-content:space-between;color:var(--teal);font-size:13px;letter-spacing:.11em;font-weight:bold}
+header span{color:#f5bc67;letter-spacing:.03em}
+h1,h2,h3{letter-spacing:-.02em;line-height:1.24}h1{font-size:clamp(30px,4.5vw,48px);margin:18px 0 10px}
+h2{font-size:24px;margin-top:32px}h3{font-size:20px;color:var(--teal);margin:32px 0 14px;border-top:1px solid var(--edge);padding-top:26px}
+p{color:var(--muted);max-width:100ch;margin:12px 0}
+nav{display:flex;gap:8px;position:sticky;z-index:5;top:0;background:#0b1017;padding:14px 0;overflow:auto;border-bottom:1px solid var(--edge)}
+button{background:#14202c;border:1px solid #31475a;color:#dbeaf7;padding:10px 15px;font:inherit;font-weight:600;white-space:nowrap;border-radius:6px;cursor:pointer}
+button:hover{border-color:var(--teal)}button[aria-pressed=true]{background:#183834;color:var(--teal);border-color:var(--teal)}
+.scroll{overflow:auto;border:1px solid var(--edge);border-radius:8px;margin:14px 0 20px}table{font-size:14px;white-space:nowrap;text-align:right;width:100%;border-collapse:collapse}
+td,th{padding:10px 12px;border-bottom:1px solid var(--edge)}th{background:#1a2736;color:#d6e3ef}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0;background:#131f2c}
+td:first-child{font-weight:600}tr:last-child td{border-bottom:none}tr:hover td{background:#1c303d}
+svg{width:100%;background:#101924;padding:15px;border:1px solid var(--edge);border-radius:8px}svg text{font:12px system-ui;fill:var(--muted)}
+@media(max-width:650px){main{width:94%;margin-top:18px}nav{gap:4px}button{padding:8px;font-size:13px}header{font-size:10px}td,th{padding:7px}}
+</style>
+</head>
+<body>
+<main>
+<header>SYFRA &nbsp; / &nbsp; FACTORY <span>PAPER &nbsp; · &nbsp; ESTUDO RETROSPECTIVO</span></header>
+<h1>Sweep V6-A</h1>
+<p>Bybit Linear USDT &nbsp; · &nbsp; LAST 15 min &nbsp; · &nbsp; Formação de 90 dias e avaliação de 30 dias &nbsp; · &nbsp; UTC</p>
+<nav aria-label="Período de avaliação">
+<button aria-pressed="true">Consolidado</button><button aria-pressed="false">Rodada 1</button><button aria-pressed="false">Rodada 2</button><button aria-pressed="false">Rodada 3</button>
+</nav>
+<!--PANELS-->
+</main>
+<script>
+const buttons=[...document.querySelectorAll('button')];
+buttons.forEach((btn,index)=>btn.addEventListener('click',()=>{
+  document.querySelectorAll('article').forEach((item,i)=>item.hidden=i!==index);
+  buttons.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));
+  scrollTo(0,0);
+}));
+</script>
+</body>
+</html>

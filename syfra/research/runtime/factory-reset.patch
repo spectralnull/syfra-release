@@ -1,0 +1,256 @@
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -353,7 +353,8 @@
+         except (OSError, KeyError, ValueError, TypeError) as e:
+             errors.append(str(e)[:250])
+     def selected(policy):
+-        return (campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
++        return ((policy["lastCommand"] or {}).get("action") != "reset"
++                and campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
+                 and same_profile(policy.get("researchProfile"), research))
+
+     policy = gate.policy() if gate else DEFAULT
+@@ -474,11 +475,12 @@
+         enrolled = st["enrolled"].get(key)
+         observation["enrollment_bar"] = enrolled is not None and observation["bar_end"] <= enrolled
+     policy = gate.policy() if gate else policy
+-    admission = ("signals_only" if not policy.get("paperEntries", True) else
++    admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" else
++                 "signals_only" if not policy.get("paperEntries", True) else
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {"position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+--- a/monitor/test_live_signals.py
++++ b/monitor/test_live_signals.py
+@@ -20,6 +20,26 @@
+
+
+ class LivePublicationTest(unittest.TestCase):
++    def test_reset_stops_publication_even_for_the_default_profile(self):
++        with TemporaryDirectory() as work:
++            root = Path(work)
++            gate = ControlGate(root)
++            (root / "factory.json").write_text(json.dumps(dict(campaign_id=CAMPAIGN, approved=[spec()],
++                profile=dict(catalog_id=CATALOG, rule_version=RULE_ID))))
++            feed = ReceiptFeed()
++            with sqlite3.connect(root / "paper.sqlite3") as wallet:
++                feed.now = END + 500
++                with patch.object(paper, "milliseconds", return_value=feed.now):
++                    paper.cycle(wallet, feed, root, gate=gate)
++                gate.store(dict(action="reset", requestId="be976cf3-27dd-43de-9459-cb7321ff4079",
++                                expectedRevision=0), lambda p: None, lambda: None, lambda p: p)
++                feed.now += STEP
++                with patch.object(paper, "milliseconds", return_value=feed.now):
++                    status = paper.cycle(wallet, feed, root, gate=gate)
++                self.assertEqual((status["admission_state"], status["approved_count"], status["fills"]),
++                                 ("blocked", 0, []))
++                self.assertEqual(wallet.execute("SELECT count(*) FROM entry_decisions").fetchone()[0], 0)
++
+     def test_paper_paused_and_restarted_publishes_one_event_including_both_variants(self):
+         with TemporaryDirectory() as work:
+             root = Path(work)
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -165,7 +165,10 @@
+     rev = policy["revision"]
+     target = policy["periodEnd"]
+     correct_period = snapshot_matches(policy, factory)
+-    if errors.get("factory"):
++    reset = (policy["lastCommand"] or {}).get("action") == "reset"
++    if reset:
++        f = component("resetting" if factory_live else "idle", errors.get("factory") if factory_live else None, rev)
++    elif errors.get("factory"):
+         if intent == "pause" and not factory_live:
+             f = component("paused", errors["factory"], rev)
+         else:
+@@ -198,16 +201,21 @@
+         p = component("stale", "Last published paper heartbeat: " + heartbeat, paper_rev)
+     else:
+         p = component("starting" if intent else "offline")
+-    if executor_live and young(heartbeat) and rev == paper_rev:
++    if reset:
++        admission = component("blocked", revision=rev)
++    elif executor_live and young(heartbeat) and rev == paper_rev:
+         admission = component(paper.get("admission_state", "unknown"), revision=rev)
+     elif intent == "pause":
+         admission = component("pausing", revision=paper_rev)
+     else:
+         admission = component("warming" if intent else "unknown", revision=paper_rev)
+     campaign_id = factory.get("campaign_id") if correct_period or not policy.get("researchProfile") else None
++    if reset or (policy.get("lastResetRevision") and not correct_period):
++        campaign_id = None
+     return dict(available=not unavailable, revision=rev, intent=intent, campaignId=campaign_id,
++                lastResetRevision=policy.get("lastResetRevision", 0),
+                 researchProfile=policy.get("researchProfile"), paperEntries=policy.get("paperEntries", True),
+-                lastCommand=policy["lastCommand"], periodEnd=target or period_of(factory) or None,
++                lastCommand=policy["lastCommand"], periodEnd=None if reset else target or period_of(factory) or None,
+                 factory=f, executor=p, admission=admission, error=unavailable or errors.get("supervisor"))
+
+
+@@ -219,6 +227,13 @@
+                 if role == "monitor":
+                     needed = not active_lock(root / "monitor/monitor.lock")
+                 else:
++                    if (policy["lastCommand"] or {}).get("action") == "reset":
++                        # A long-running symbol must not hold up a new selection. The
++                        # supervisor holds control.lock across this scoped stop request.
++                        unit = unit_name(root, "factory")
++                        if active_lock(root / "factory.lock") and unit_active(unit):
++                            run(["systemctl", "--user", "stop", "--no-block", unit + ".service"])
++                        continue
+                     data = read_json(root / "factory.json")
+                     needed = (policy["intent"] == "start" and not active_lock(root / "factory.lock") and
+                               not factory_ended(policy, data))
+@@ -233,7 +248,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -294,7 +309,7 @@
+             return 400, {"error": str(exc)}
+     elif verb == "period":
+         command["action"] = "period"
+-    elif obj["action"] not in ("start", "pause"):
++    elif obj["action"] not in ("start", "pause", "reset"):
+         return 400, {"error": "Unknown action."}
+     unavailable = manager()
+
+@@ -304,6 +319,11 @@
+                 same_profile(command["profile"], old.get("researchProfile")))
+
+     def validate(old):
++        if (old["lastCommand"] or {}).get("action") == "reset":
++            if verb == "command" and command["action"] != "reset":
++                return 409, "Select a new research campaign after resetting the Factory."
++            if verb in ("research", "period") and active_lock(root / "factory.lock"):
++                return 409, "Factory reset in progress. Wait for the previous worker to stop."
+         if verb == "research":
+             factory = read_json(root / "factory.json")
+             period = command["periodEnd"]
+@@ -330,6 +350,8 @@
+                 if not active_lock(root / lockfile):
+                     continue
+                 info = read_json(root / heartbeat)
++                if "runId" in command["profile"] and info.get("campaign_run_protocol") != 1:
++                    return 409, f"The running {name} must load support for independent research runs."
+                 live_version = command["profile"].get("livePolicyVersion")
+                 if live_version is not None and info.get("live_policy_version") != live_version:
+                     return 409, f"The running {name} needs an update for this live policy version."
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -83,6 +83,10 @@
+             if action in ("period", "research"):
+                 receipt["periodEnd"] = command["periodEnd"]
+             policy = dict(old, revision=rev, intent=intent, lastCommand=receipt)
++            if action == "reset":
++                policy.update(intent="pause", periodEnd=None, paperEntries=False,
++                              resumeAfterMs=at, lastResetRevision=rev)
++                policy.pop("researchProfile", None)
+             if intent == "start" and (old["intent"] != "start" or action == "period" or
+                                       (action == "research" and (not same_research(old) or
+                                        (not old.get("paperEntries", True) and command.get("paperEntries", True))))):
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -17,6 +17,18 @@
+
+
+ class ResearchControllerTests(unittest.TestCase):
++    def test_new_run_uses_separate_checkpoints_and_restore_reuses_the_original_run(self):
++        previous = dict(self.profile, runId=str(uuid4()))
++        fresh = dict(self.profile, runId=str(uuid4()))
++        original = self.status("completed", previous)
++        atomic_json(self.root / "factory.json", original)
++        self.assertEqual(self.request("research", self.selection(profile=fresh))[1]["factory"]["state"], "starting")
++        self.assertNotEqual(original["campaign_id"], campaign_id(CATALOG, fresh))
++        self.request("command", {"action": "reset", "expectedRevision": 1, "requestId": str(uuid4())})
++        restored = self.request("research", self.selection(2, profile=previous))
++        self.assertEqual((restored[0], restored[1]["factory"]["state"], restored[1]["campaignId"]),
++                         (202, "completed", original["campaign_id"]))
++
+     def setUp(self):
+         temp = TemporaryDirectory()
+         self.addCleanup(temp.cleanup)
+@@ -72,6 +84,43 @@
+         atomic_json(self.root / "factory.json", self.status("paused", self.profile))
+         self.assertEqual(self.request("research", self.selection(3))[0], 202)
+         self.assertEqual(gate.policy()["intent"], "start")
++
++    def test_reset_releases_selection_preserves_receipts_and_stops_only_factory(self):
++        gate = ControlGate(self.root)
++        first = self.selection(paperEntries=False)
++        self.assertEqual(self.request("research", first)[0], 202)
++        snapshot = self.status("running", self.profile)
++        atomic_json(self.root / "factory.json", snapshot)
++        stop = {"requestId": str(uuid4()), "action": "reset", "expectedRevision": 1}
++        second = self.selection(2, profile={**self.profile, "oosDays": 60})
++        with (self.root / "factory.lock").open("a") as worker:
++            fcntl.flock(worker, fcntl.LOCK_EX)
++            code, result = self.request("command", stop)
++            self.assertEqual(code, 202)
++            self.assertEqual(result["factory"]["state"], "resetting")
++            self.assertEqual(result["admission"]["state"], "blocked")
++            self.assertFalse(allows_entries(gate.policy(), 2**53, self.today, self.profile))
++            self.assertIsNone(result["periodEnd"])
++            self.assertIsNone(result["campaignId"])
++            self.assertIsNone(result["researchProfile"])
++            self.assertEqual(self.request("research", second)[0], 409)
++            with patch("ops.control.unit_active", return_value=True), patch("ops.control.run") as manager:
++                reconcile(self.root, gate.policy(), lambda root, role: self.units.add(role))
++                from ops.control import unit_name
++                manager.assert_called_once_with(["systemctl", "--user", "stop", "--no-block",
++                                                 unit_name(self.root, "factory") + ".service"])
++        self.assertEqual(self.request("status", None)[1]["factory"]["state"], "idle")
++        for action in ("start", "pause"):
++            cmd = {"requestId": str(uuid4()), "action": action, "expectedRevision": 2}
++            self.assertEqual(self.request("command", cmd)[0], 409)
++        self.assertEqual(self.request("research", self.selection(1))[0], 409)
++        self.assertEqual(self.request("receipt", {"requestId": first["requestId"]})[1]["campaignId"], snapshot["campaign_id"])
++        self.assertEqual(json.loads((self.root / "factory.json").read_text()), snapshot)
++        self.assertEqual(self.request("research", second)[0], 202)
++        self.assertEqual(self.request("command", stop), (code, result))
++        self.assertEqual(gate.policy()["researchProfile"]["oosDays"], 60)
++        self.assertEqual(gate.policy()["lastResetRevision"], 2)
++        self.assertEqual(gate.policy()["revision"], 3)
+
+     def test_legacy_completion_same_day_new_profile_and_partial_workers(self):
+         legacy = {"status": "completed", "campaign_id": campaign_id(CATALOG, DEFAULT_PROFILE),
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -3,6 +3,7 @@
+ import json
+ import re
+ from decimal import Decimal
++from uuid import UUID
+
+ PRESET = "zustmme.bybit.pivot_sweep.v5"
+ FEE_BPS = 5.5
+@@ -102,6 +103,11 @@
+     if isinstance(raw, dict):
+         raw = {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw}
+     options = research_options(raw) if isinstance(raw, dict) else {}
++    if isinstance(raw, dict) and "runId" in raw:
++        run_id = raw.pop("runId")
++        if not isinstance(run_id, str) or str(UUID(run_id)) != run_id:
++            raise ValueError("Invalid research run ID.")
++        options["runId"] = run_id
+     live_policy = {}
+     if isinstance(raw, dict) and "livePolicyVersion" in raw:
+         version = raw.pop("livePolicyVersion")
+@@ -160,7 +166,7 @@
+ def capabilities():
+     defaults = {**DEFAULT_PROFILE, "livePolicyVersion": LIVE_POLICY_VERSION}
+     return {
+-        "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1,
++        "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1, "campaignRunVersion": 1,
+         "defaults": defaults,
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": list(defaults),

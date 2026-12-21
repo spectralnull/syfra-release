@@ -1,0 +1,176 @@
+.pp-panel {
+  --st-line: var(--line);
+  --st-sub: var(--sub);
+  padding: 0;
+  font-size: 11px;
+  min-width: 0;
+}
+.pp-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 9px 13px;
+  color: var(--st-sub);
+  font-size: 10px;
+  border-bottom: 1px solid var(--st-line);
+}
+.pp-status span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pp-status i {
+  width: 5px;
+  height: 5px;
+  background: var(--cyan);
+}
+.pp-status [data-stale='true'] {
+  color: var(--orange);
+}
+.pp-status [data-stale='true'] i {
+  background: var(--orange);
+}
+.pp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 5px 9px 0;
+  gap: 3px;
+  border-bottom: 1px solid var(--st-line);
+}
+.pp-tabs button {
+  padding: 6px 9px;
+  border-bottom: 2px solid transparent;
+  color: var(--st-sub);
+}
+.pp-tabs button:hover {
+  color: var(--text);
+}
+.pp-tabs button[aria-pressed='true'] {
+  color: var(--orange);
+  border-color: var(--orange);
+}
+.pp-content {
+  padding: 12px;
+  min-width: 0;
+}
+.pp-trade-history {
+  padding: 8px 12px;
+  border-top: 1px solid var(--st-line);
+}
+.pp-trade-history > summary {
+  cursor: pointer;
+  color: var(--st-sub);
+}
+.pp-fields dt {
+  color: var(--st-sub);
+  font-size: 10px;
+}
+.pp-entry summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  color: var(--cyan);
+}
+.pp-entry {
+  border-bottom: 1px solid var(--st-line);
+  padding: 5px 0;
+}
+.pp-entry summary {
+  display: grid;
+  grid-template-columns: minmax(55px, 0.9fr) minmax(50px, 2fr) auto;
+  gap: 7px;
+  align-items: baseline;
+  padding: 4px;
+}
+.pp-entry summary strong {
+  color: var(--text);
+  font-weight: 500;
+}
+.pp-entry summary strong::before {
+  content: '▸';
+  margin-right: 5px;
+  color: var(--cyan);
+}
+.pp-entry[open] > summary strong::before {
+  content: '▾';
+}
+.pp-entry summary span {
+  color: var(--st-sub);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.pp-entry summary b {
+  font-weight: 400;
+  font-size: 10px;
+}
+.pp-fields {
+  margin: 6px 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.pp-fields > div {
+  display: grid;
+  grid-template-columns: minmax(65px, 0.37fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 7px;
+}
+.pp-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: 10px;
+}
+.pp-sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(215px, 100%), 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.pp-side {
+  padding: 7px 0;
+  border-top: 1px solid var(--st-line);
+}
+.pp-side h5 {
+  margin: 0 0 6px;
+  color: var(--st-sub);
+  font-size: 10px;
+}
+.pp-side h5 strong {
+  color: var(--cyan);
+  font-weight: 500;
+  margin-left: 6px;
+}
+.pp-empty {
+  margin: 0;
+  color: var(--st-sub);
+}
+.pp-error {
+  color: var(--orange);
+  overflow-wrap: anywhere;
+}
+.pp-recovery {
+  padding: 10px 12px;
+  border-block: 1px solid var(--line);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pp-recovery summary {
+  cursor: pointer;
+  color: var(--orange);
+}
+.pp-recovery form, .pp-recovery label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pp-recovery input {
+  max-width: 100%;
+  padding: 5px 8px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line);
+}

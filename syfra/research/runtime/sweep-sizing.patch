@@ -1,0 +1,821 @@
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -246,15 +246,39 @@
+     return fields
+
+
++def available_equity(profile):
++    return profile.get("backtestSizing") == "available_equity"
++
++
++def native_risk(fixed_quote, hold=None):
++    from mm_engine.strategy.ast import RiskConfig
++    if fixed_quote is None:
++        return RiskConfig(sizing="all_in", exit_after_bars=hold)
++    return RiskConfig(sizing="fixed_quote", fixed_quote=fixed_quote, exit_after_bars=hold)
++
++
++def sizing_evidence(profile):
++    if available_equity(profile):
++        return {"backtest_sizing": "available_equity"}
++    return {"fixed_quote_usdt": profile["fixedQuoteUsdt"]}
++
++
+ def normalize_profile(raw):
+     is_mss = isinstance(raw, dict) and raw.get("preset") == MSS_PRESET
++    equity = isinstance(raw, dict) and not is_mss and available_equity(raw)
++    if equity and "fixedQuoteUsdt" in raw:
++        raise ValueError("available_equity cannot be combined with fixedQuoteUsdt.")
+     if isinstance(raw, dict):
+         raw = ({"oosDays": 30, **MSS_DEFAULTS, **raw} if is_mss else
+-               {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw})
++               {"oosDays": 30, "entryWindowSeconds": 30, **raw})
++        if not is_mss and not equity:
++            raw.setdefault("fixedQuoteUsdt", 250)
+     sma = sma_options(raw) if isinstance(raw, dict) else {}
+     mss = mss_options(raw) if is_mss else {}
+     options = {**sma, **v6_options(raw), **research_options(raw)} if isinstance(raw, dict) else {}
+     options.update(mss)
++    if equity:
++        options["backtestSizing"] = raw.pop("backtestSizing")
+     if isinstance(raw, dict) and "runId" in raw:
+         run_id = raw.pop("runId")
+         if not isinstance(run_id, str) or str(UUID(run_id)) != run_id:
+@@ -266,7 +290,7 @@
+         if type(version) is not int or version != LIVE_POLICY_VERSION:
+             raise ValueError("Unsupported live policy version.")
+         live_policy["livePolicyVersion"] = version
+-    required = DEFAULT_PROFILE.keys() - ({"fixedQuoteUsdt"} if is_mss else set())
++    required = DEFAULT_PROFILE.keys() - ({"fixedQuoteUsdt"} if is_mss or equity else set())
+     if not isinstance(raw, dict) or raw.keys() != required:
+         raise ValueError("Research profile fields must match the capability manifest.")
+     fixed = dict(FIXED)
+@@ -382,11 +406,15 @@
+             "universe": "Bybit Linear USDT catalog or explicit symbols, intersected with BingX for execution.",
+             "execution": "Paper can opt into simulated orders on its bound wallet. Live execution uses the bound BingX account.",
+         }},
++        "positionSizingVersion": 1,
++        "positionSizing": {"backtestSizing": "available_equity", "nativeSizing": "all_in",
++                           "liveTerms": {"useVenueLeverage": True, "positionSizing": "margin_per_slot",
++                                         "leverageSource": {"bingx": "contract_side", "bybit": "one_way_contract"}}},
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": [key for key in defaults if key != "fixedQuoteUsdt"],
+-            "allOf": [{"if": {"properties": {"preset": {"const": MSS_PRESET}}},
++            "allOf": [{"if": {"required": ["backtestSizing"]},
+                        "then": {"not": {"required": ["fixedQuoteUsdt"]}},
+-                       "else": {"required": ["fixedQuoteUsdt"]}}],
++                       "else": {"required": ["fixedQuoteUsdt"], "not": {"properties": {"preset": {"const": MSS_PRESET}}}}}],
+             "properties": {
+                 **{k: {"type": "string", "const": v} for k, v in FIXED.items()},
+                 "preset": {"type": "string", "enum": [PRESET, V6_PRESET, SMA_PRESET, MSS_PRESET]},
+@@ -428,9 +456,12 @@
+         "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "maxLeverage": DEFAULT_MAX_LEVERAGE,
+                       "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
+         "exits": "Na ausência de exitMode, as variantes saem após 8 ou 16 barras. sweep_wick_3r usa a mínima LAST do candle de sinal para stop da compra ou máxima para venda, alvo fixo de 3R a partir da entrada executada e cancelamento da proteção restante. No replay, gaps usam a abertura e conflito intrabar usa stop primeiro.",
+-        "sizing": ("No backtest, RiskConfig.fixed_quote usa fixedQuoteUsdt por entrada. Em live, com maxPositions maior que 1, "
+-                   "o Syfra divide o orçamento autorizado em parcelas iguais entre as posições. Cada ordem também respeita "
+-                   "o nominal fixedQuoteUsdt. O orçamento autorizado é limitado pelo saldo disponível na autorização."),
++        "sizing": ("backtestSizing=available_equity usa o patrimônio atualizado de cada teste a 1×, "
++                   "com reserva para a taxa e lote arredondado para baixo. Omita fixedQuoteUsdt nesse modo. "
++                   "No Monitor live, useVenueLeverage usa o contrato e lado da conta, limitado pelo teto autorizado. "
++                   "Com nominal fixo, RiskConfig.fixed_quote usa fixedQuoteUsdt por entrada. Em live, com maxPositions maior que 1, "
++                   "o Syfra divide a margem dedicada ao Monitor entre as vagas no modo margin_per_slot. "
++                   "O orçamento autorizado é limitado pelo saldo disponível na autorização."),
+         "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
+         "screen": "PF líquido estrito, DD estrito com lt ou inclusivo com lte. Bybit LAST e MARK, comissões e slippage em ambas as pontas e funding realizado nos settlements.",
+         "technicalSearch": "Componha expressões de entrada do AlgoMaker com o sweep obrigatório por lado. As grades EMA e RSI e nativeEntries usam treino anterior ao OOS. compareSweep calcula uma referência somente sweep por saída. Na ausência de technicalSearch a campanha usa somente o sweep.",
+--- a/factory/candidates.py
++++ b/factory/candidates.py
+@@ -2,9 +2,7 @@
+ from decimal import Decimal
+
+
+-def sweep_risk(fixed_quote, hold=None):
+-    from mm_engine.strategy.ast import RiskConfig
+-    return RiskConfig(sizing="fixed_quote", fixed_quote=fixed_quote, exit_after_bars=hold)
++from research_profile import native_risk as sweep_risk
+
+
+ def sweep_strategy(symbol, hold, fixed_quote, risk_multiple=3, *, sweep_minutes=15):
+@@ -34,7 +32,7 @@
+         name=f"{symbol}:wick_sweep_{key}_t{hold}", long_only=False,
+         indicators=[IndicatorDecl(id=key, code=indicator, params={"period": period})],
+         entry_long=cmp_gt(left, right), entry_short=cmp_gt(right, left),
+-        risk=RiskConfig(sizing="fixed_quote", fixed_quote=nominal, exit_after_bars=hold),
++        risk=sweep_risk(nominal, hold),
+     ))
+
+
+@@ -51,12 +49,11 @@
+     if rule not in technical_rules(plan):
+         raise ValueError("Native rule is outside the selected search.")
+     if "nativeEntry" in rule:
+-        from mm_engine.strategy.ast import RiskConfig
+         from native_entries import build_native_entry
+         label = rule["nativeEntry"]
+         spec = next(entry for entry in plan["nativeEntries"] if entry["label"] == label)
+         name = f"{symbol}:wick_sweep_native_{label}_t{hold}"
+-        risk = RiskConfig(sizing="fixed_quote", fixed_quote=nominal, exit_after_bars=hold)
++        risk = sweep_risk(nominal, hold)
+         return build_native_entry(spec, name, risk)
+     return technical_strategy(symbol, hold, nominal, **rule)
+
+--- a/factory/bracket_ledger.py
++++ b/factory/bracket_ledger.py
+@@ -13,7 +13,7 @@
+     if signal_extrema is None:
+         signal_extrema = extrema
+     cash = D(str(profile["initialCapitalUsdt"]))
+-    notional = D(str(profile["fixedQuoteUsdt"]))
++    fixed = None if profile.get("backtestSizing") == "available_equity" else D(str(profile["fixedQuoteUsdt"]))
+     equity, trades, funding, issues = [cash], [], [], set(input_issues)
+     position, last_mark = None, None
+     for ts in range(beginning, end, STEP):
+@@ -45,6 +45,7 @@
+             if entry <= 0:
+                 issues.add("nonpositive_fill")
+                 break
++            notional = cash / (1 + FEE) if fixed is None else fixed
+             qty = (notional / entry / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
+             if (qty >= spec.minimum_quantity and qty * entry >= spec.minimum_notional
+                     and cash >= qty * entry * (1 + FEE)):
+--- a/factory/paper_replay.py
++++ b/factory/paper_replay.py
+@@ -38,7 +38,11 @@
+ def quantity(cash, price, policy, profile, spec):
+     leverage = D(str(policy.get("leverage", 1)))
+     cost = 1 / leverage + FEE
+-    if policy.get("positionSizing") == "margin_per_slot":
++    if profile.get("backtestSizing") == "available_equity":
++        # One independent OOS test. Wallet leverage and shared slots belong to the Monitor.
++        cost = 1 + FEE
++        nominal = cash / cost
++    elif policy.get("positionSizing") == "margin_per_slot":
+         budget = cash / profile.get("maxPositions", 1)
+         nominal = budget / cost
+     else:
+--- a/factory/v6_research.py
++++ b/factory/v6_research.py
+@@ -4,7 +4,7 @@
+ from hashlib import sha256
+
+ from market import DAY, STEP, capture, load, save
+-from research_profile import V6_PRESET, V6_EXITS, PRESET, campaign_id, FEE_BPS, SLIPPAGE_BPS
++from research_profile import V6_PRESET, V6_EXITS, PRESET, sizing_evidence, available_equity, campaign_id, FEE_BPS, SLIPPAGE_BPS
+ from strategy_rules import SOURCE, required_source
+ import sweep_v6 as v6
+
+@@ -15,7 +15,9 @@
+     from strategy_rules import rule_config
+
+     # Preserve the existing v5 warm-up, source, OOS boundary, fees and sizing.
+-    base = {k: research[k] for k in DEFAULT_PROFILE}
++    base = {k: research[k] for k in DEFAULT_PROFILE if k in research}
++    if available_equity(research):
++        base["backtestSizing"] = research["backtestSizing"]
+     base["preset"] = PRESET
+     if "drawdownComparison" in research:
+         base["drawdownComparison"] = research["drawdownComparison"]
+@@ -154,7 +156,7 @@
+             symbol, rows, spec.tick_size, start, cut, research["entryWindowSeconds"], observe=research["observeV6B"]
+         )
+     events = signal_data["events"]
+-    nominal = research["fixedQuoteUsdt"]
++    nominal = research.get("fixedQuoteUsdt")
+     signs = directions(
+         symbol, [t for t in times if t >= start], prices, events, signal_data["unavailable"], nominal, holds[0]
+     )
+@@ -166,7 +168,8 @@
+             )
+         if hold is None:
+             return simulate_bracket(markets, extrema, native, spec, start, end, profile=research)
+-        return simulate(data, markets, native, spec, hold, start, end, profile=research)
++        return simulate(data, markets, native, spec, hold, start, end, profile=research,
++                        use_available_equity=available_equity(research))
+
+     strategies, ledgers, pairs = [], {}, {}
+     for hold in holds:
+@@ -188,7 +191,7 @@
+             campaign_id=profile["campaign_id"],
+             symbol=symbol,
+             hold_bars=hold,
+-            fixed_quote_usdt=nominal,
++            **sizing_evidence(research),
+             fee_bps=FEE_BPS,
+             slippage_bps=SLIPPAGE_BPS,
+             tick_size=str(spec.tick_size),
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -18,7 +18,7 @@
+ from factory.candidates import sweep_risk, sweep_strategy
+ from sweep_bracket import EXIT_MODE
+ from ops.control_state import ControlGate, atomic_json
+-from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, MSS_PRESET, PRESET, V6_PRESET, SMA_PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import sizing_evidence, available_equity, DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, MSS_PRESET, PRESET, V6_PRESET, SMA_PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile, sweep_minutes
+
+
+ def utc():
+@@ -47,12 +47,13 @@
+     # fixed_quote bounds the campaign total and each order. At live authorization
+     # Syfra caps this total by available balance and divides it equally among slots.
+     risk = sweep_risk(fixed_quote)
+-    amount = format(Decimal(str(risk.fixed_quote)).normalize(), "f")
++    amount = format(Decimal(str(risk.fixed_quote)).normalize(), "f") if fixed_quote is not None else None
+     return {
+-        "version": 1, "source": "algomaker", "campaignId": ident, "preset": PRESET, "sizing": risk.sizing,
++        "version": 1, "source": "algomaker", "campaignId": ident, "preset": PRESET, "sizing": risk.sizing if amount is not None else "margin_per_slot",
+         "universe": "bybit_linear_usdt_perpetuals", "balanceCap": "availableAtAuthorization",
+         "limits": {
+-            "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": max_positions, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
++            **({"budgetUsdt": amount, "orderCapUsdt": amount} if amount is not None else {}),
++            "maxPositions": max_positions, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
+             **({"exitMode": exit_mode} if exit_mode is not None else {}),
+             **({"requireLeverage10x": True} if exact_leverage else {}),
+             "maxSlippageBps": str(SLIPPAGE_BPS), "maxSpreadBps": str(SLIPPAGE_BPS * 2),
+@@ -88,7 +89,7 @@
+         profile = describe(snapshot, effective)
+         if v6_bingx(effective):
+             mode = effective.get("exitMode")
+-            policy = execution_policy(profile["campaign_id"], effective["fixedQuoteUsdt"],
++            policy = execution_policy(profile["campaign_id"], effective.get("fixedQuoteUsdt"),
+                                       exact_leverage=effective.get("requireLeverage10x", False),
+                                       max_positions=effective.get("maxPositions", 1), exit_mode=mode)
+             profile["execution_policy"] = dict(policy, preset=V6_PRESET)
+@@ -107,12 +108,12 @@
+     days, window = effective["oosDays"], effective["entryWindowSeconds"]
+     ident = campaign_id(snapshot.snapshot_id, effective)
+     exit_mode = effective.get("exitMode")
+-    return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective["fixedQuoteUsdt"],
++    return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective.get("fixedQuoteUsdt"),
+                 exact_leverage=effective.get("requireLeverage10x", False), max_positions=effective.get("maxPositions", 1),
+                 exit_mode=exit_mode),
+                 **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+-                initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
++                initial_equity=effective["initialCapitalUsdt"], **sizing_evidence(effective),
+                 fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                 **({"exit_mode": exit_mode} if exit_mode else {}),
+                 **({"paper_execution":effective["paperExecution"],
+@@ -264,18 +265,18 @@
+             return simulate_bracket((prices, marks, rates, interval), extrema, directions, spec, start, finish,
+                                     profile=research, signal_extrema=signal_extrema, input_issues=input_issues)
+         return simulate(data, (prices, marks, rates, interval), directions, spec, hold, start, finish,
+-                        profile=research, input_issues=input_issues)
++                        profile=research, input_issues=input_issues, use_available_equity=available_equity(research))
+
+     search_details, baseline_ledgers = {}, {}
+     if plan:
+         from candidates import mine
+         trials, search_details, baseline_ledgers = mine(
+-            symbol, frame, beginning, end, profile["holdings_bars"], profile["fixed_quote_usdt"], plan, simulate_period
++            symbol, frame, beginning, end, profile["holdings_bars"], profile.get("fixed_quote_usdt"), plan, simulate_period
+         )
+     else:
+         trials = []
+         for hold in ([None] if bracket else profile["holdings_bars"]):
+-            strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"], research.get("riskRewardMultiple", 3), sweep_minutes=minutes)
++            strategy = sweep_strategy(symbol, hold, profile.get("fixed_quote_usdt"), research.get("riskRewardMultiple", 3), sweep_minutes=minutes)
+             signals = evaluate_strategy(strategy, frame)
+             directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
+                           zip(times, signals["entry_long"], signals["entry_short"])}
+@@ -292,7 +293,7 @@
+             ledger[key]["position_at_last_mark"] = verdict.pop("position_at_last_mark")
+             ledger[key]["equity_through_ms"] = verdict["equity_through_ms"]
+         row = dict(id=key, strategy_id=key, campaign_id=profile["campaign_id"], symbol=symbol,
+-                   hold_bars=hold, fixed_quote_usdt=profile["fixed_quote_usdt"], fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
++                   hold_bars=hold, **sizing_evidence(research), fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                    tick_size=str(spec.tick_size), quantity_step=str(spec.quantity_step),
+                    minimum_quantity=str(spec.minimum_quantity), minimum_notional_usdt=str(spec.minimum_notional),
+                    source=SOURCE, zone_source=source, rule_version=RULE_ID,
+@@ -335,7 +336,7 @@
+         profile = report["profile"]
+         selected = profile.get("research_profile")
+         research = normalize_profile(DEFAULT_PROFILE if selected is None else selected)
+-        if research["preset"] in (MSS_PRESET, V6_PRESET):
++        if research["preset"] in (MSS_PRESET, V6_PRESET) or available_equity(research):
+             raise ValueError("This preset publishes its own policy at campaign creation only.")
+         if research["preset"] != PRESET:
+             raise ValueError("This campaign is Paper only and has no live execution policy.")
+--- a/factory/prepare_research.py
++++ b/factory/prepare_research.py
+@@ -7,11 +7,29 @@
+ from campaign import sweep_strategy
+ from mm_engine.strategy.ast import StrategyDef
+ from quantinsight.structure_flow.common import canonical_hash
+-from research_profile import capabilities, normalize_profile, sweep_minutes
++from research_profile import available_equity, capabilities, normalize_profile, sweep_minutes
+ from strategy_rules import column, rule_hash
+ from sweep_bracket import EXIT_MODE
+
+
++# Only the opt-in branch changes sizing. Match exact audited source hashes
++# for fixed-quote receipts, never for an available-equity model.
++FIXED_KERNELS = {
++    "6e0b2bded5238884fb32995a6fa7773b7dadf84fefae402d7aa8abd1399ed80c": "ee01c2f6fda2f0814e63cf9a84faec5f989b58dac379d37d11069c9a3c64b0d2",
++    "a191dd822c972e1fc8e7f037a8087f9f8c8138d5e5e1d3dc967cf5e48295fa28": "dec31fb498902583bfc1ba94b6f9f2eeedfce87c999257d39d9239c9411b59df",
++    "3711b948de0ba363c0f397b0079e5b2d43bf4b9aa2d6b448629c40441e33142b": "17ff0e05dc653790ab58f3c4e54f7e5787d15a17d869244cddfbe2489b6881d9",
++    "4e4d907863e2abec39774863aead714cf5f9ce1a6a99c229049cfb459d2619dd": "6adfd804af9bdd6dae91dbb98a23af91735b8297598c33f217c56d69f3a310b3"
++}
++
++
++def fixed_definition(models):
++    if isinstance(models, list):
++        return models
++    kernel = models["kernel"]
++    return {**models, "kernel": FIXED_KERNELS.get(kernel, kernel),
++            "definitions": fixed_definition(models["definitions"])}
++
++
+ def prepare(profile):
+     normalized = normalize_profile(profile)
+     from research_profile import MSS_PRESET, SMA_PRESET, V6_PRESET, V6_EXITS
+@@ -22,7 +40,7 @@
+         import ledger, bracket_ledger, paper_replay
+         from factory import v6_research, v6_signals, v6_report
+         models = [StrategyDef.model_validate(sweep_v6.strategy(
+-            "TEMPLATE", hold, normalized["fixedQuoteUsdt"]).model_dump(mode="json")).model_dump(mode="json")
++            "TEMPLATE", hold, normalized.get("fixedQuoteUsdt")).model_dump(mode="json")).model_dump(mode="json")
+             for hold in V6_EXITS[normalized["sweepExits"]]]
+         sources = [sweep_v6, v6_signals, v6_research, v6_report, ledger, bracket_ledger, paper_replay]
+         if normalized["observeV6B"]:
+@@ -30,16 +48,27 @@
+             sources.append(sweep_memory)
+         kernel = hashlib.sha256("\n".join(map(inspect.getsource, sources)).encode()).hexdigest()
+         params = {k: normalized.get(k) for k in ("sweepExits", "observeV6B", "minClosedTrades", "paperExecution")}
+-        return {"profile": normalized, "model": {"engine": "AlgoMaker", "version": version("mm-engine"),
++        if available_equity(normalized):
++            if any(model["risk"]["sizing"] != "all_in" for model in models):
++                raise ValueError("Dimensionamento V6 divergente.")
++            params["backtestSizing"] = normalized["backtestSizing"]
++        result = {"profile": normalized, "model": {"engine": "AlgoMaker", "version": version("mm-engine"),
+                 "signals": "QuantInsight", "ruleHash": sweep_v6.rule_hash(),
+                 "modelsHash": canonical_hash((models, params, kernel))}}
++        if not available_equity(normalized) and kernel in FIXED_KERNELS:
++            result["compatibleModels"] = [{**result["model"], "modelsHash": canonical_hash((models, params, FIXED_KERNELS[kernel]))}]
++        return result
+     if normalized["preset"] == MSS_PRESET:
+         from factory.mss_research import prepare_model
+         return {"profile": normalized, "model": prepare_model(normalized)}
+     if normalized["preset"] == SMA_PRESET:
+         from factory.sma_research import prepare_model
+-        return {"profile": normalized, "model": prepare_model(normalized)}
+-    nominal = normalized["fixedQuoteUsdt"]
++        compatible = []
++        result = {"profile": normalized, "model": prepare_model(normalized, compatible=compatible)}
++        if compatible:
++            result["compatibleModels"] = compatible
++        return result
++    nominal = normalized.get("fixedQuoteUsdt")
+     minutes = sweep_minutes(normalized)
+     models = []
+     plan = normalized.get("technicalSearch")
+@@ -57,8 +86,8 @@
+             model = StrategyDef.model_validate(strategy.model_dump(mode="json"))
+             if (model.entry_long is None or model.entry_short is None
+                     or not {column("long", minutes), column("short", minutes)} <= {indicator.id for indicator in model.indicators}
+-                    or model.risk.sizing != "fixed_quote" or model.risk.exit_after_bars != hold
+-                    or Decimal(str(model.risk.fixed_quote)) != Decimal(str(nominal))):
++                    or model.risk.sizing != ("all_in" if available_equity(normalized) else "fixed_quote") or model.risk.exit_after_bars != hold
++                    or (nominal is not None and Decimal(str(model.risk.fixed_quote)) != Decimal(str(nominal)))):
+                 raise ValueError("O modelo nativo diverge do preset ou do nominal solicitado.")
+             models.append(model.model_dump(mode="json"))
+     if plan:
+@@ -91,10 +120,12 @@
+     model = {"engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
+              "ruleHash": rule_hash(minutes), "modelsHash": canonical_hash(models)}
+     result = {"profile": normalized, "model": model}
+-    if minutes == 15 and isinstance(models, dict) and reviewed_15m_dependencies():
+-        previous = prior_15m_definition(models)
+-        if previous is not None:
+-            result["compatibleModels"] = [{**model, "modelsHash": canonical_hash(previous)}]
++    if isinstance(models, dict) and not available_equity(normalized) and reviewed_15m_dependencies():
++        fixed = fixed_definition(models)
++        previous = prior_15m_definition(fixed) if minutes == 15 else None
++        compatible = [item for item in (previous, fixed) if item is not None and item != models]
++        if compatible:
++            result["compatibleModels"] = [{**model, "modelsHash": canonical_hash(item)} for item in compatible]
+     return result
+
+
+@@ -142,7 +173,7 @@
+
+ def reviewed_15m_dependencies():
+     try:
+-        return replay_dependency_digest() == "8648400d0fa0a1eb7ba4ce01ab319dc7f8ef50c5191ed2a846bcb7613959abcb"
++        return replay_dependency_digest() == "8feb3e141cca539ecb0a502c33725d9429320713f076a23b9aecd4abaaa3815c"
+     except (OSError, TypeError):
+         # A source-less installation can still compile its current model.
+         return False
+--- a/factory/test_two_hour_sweep.py
++++ b/factory/test_two_hour_sweep.py
+@@ -54,10 +54,16 @@
+         ]
+         for options, archived in cases:
+             current = prepare({**DEFAULT_PROFILE, **options})
++            expected = [archived]
++            if "exitMode" in options:
++                expected.append("e0c5562f39c25fe847ed87df6754c52d1c596933eb547906d5ae9365842c181f"
++                                if "paperExecution" in options else
++                                "8c7af9445d732c6d5e5b6af46efcef78a92f134966e04c747331393fc12258e0")
+             self.assertEqual(current["compatibleModels"],
+-                             [{**current["model"], "modelsHash": archived}])
++                             [{**current["model"], "modelsHash": value} for value in expected])
+             self.assertNotEqual(current["model"]["modelsHash"], archived)
+-        self.assertNotIn("compatibleModels", prepare(PAPER))
++        self.assertEqual([m["modelsHash"] for m in prepare(PAPER)["compatibleModels"]],
++                         ["4e9cbdbbfea7366a4f1514e09b68802eb10c66191af7cbae23c0486651b845e4"])
+         self.assertIsNone(prior_15m_definition({"kernel": "changed"}))
+
+     def test_legacy_receipt_refused_after_an_imported_accounting_helper_changes(self):
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -22,7 +22,7 @@
+ from strategy_rules import RULE_ID, RULE_CONFIG, SOURCE, required_source, rule_hash
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits, mss_paper_execution
+-from research_profile import v6_bingx, V6_PRESET, V6_EXITS, DEFAULT_PROFILE, MSS_PRESET, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import available_equity, v6_bingx, V6_PRESET, V6_EXITS, DEFAULT_PROFILE, MSS_PRESET, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -58,7 +58,7 @@
+ @lru_cache(maxsize=4096)
+ def expected_strategy_model(symbol, hold, nominal, rule_json, plan_json, multiple=3, minutes=15):
+     from factory.candidates import build_candidate, sweep_strategy
+-    if hold is None or minutes == 120:
++    if hold is None or minutes == 120 or rule_json == "null":
+         strategy = sweep_strategy(symbol, hold, nominal, multiple, sweep_minutes=minutes)
+     else:
+         strategy = build_candidate(symbol, hold, nominal, json.loads(rule_json), json.loads(plan_json))
+@@ -91,7 +91,7 @@
+                 or (hold is not None and row.get("exit_mode") is not None)
+                 or type(row["trades"]) is not int or row["trades"] < research.get("minClosedTrades", 0)):
+             return False
+-        name, definition = expected_v6_model(row["symbol"], hold, research["fixedQuoteUsdt"])
++        name, definition = expected_v6_model(row["symbol"], hold, research.get("fixedQuoteUsdt"))
+         return row["strategy_id"] == name and row["strategy_def"] == definition
+     multiple = research.get("riskRewardMultiple", 3)
+     if research.get("exitMode") == signal_outbox.SWEEP_BRACKET:
+@@ -106,12 +106,12 @@
+         if not search:
+             if rule is not None:
+                 return False
+-            if minutes == 15:
++            if minutes == 15 and not available_equity(research):
+                 # Older timed approvals predate replay of the sweep-only AST here.
+                 return True
+         elif not isinstance(rule, dict):
+             return False
+-    name, model = expected_strategy_model(row["symbol"], row["hold_bars"], research["fixedQuoteUsdt"],
++    name, model = expected_strategy_model(row["symbol"], row["hold_bars"], research.get("fixedQuoteUsdt"),
+                                            json.dumps(rule, sort_keys=True), json.dumps(search, sort_keys=True), multiple, minutes)
+     return row["strategy_id"] == name and row["strategy_def"] == model
+
+@@ -131,13 +131,19 @@
+         else:
+             matches = (row["rule_version"] == research["preset"] and row["source"] == SOURCE and
+                        row["zone_source"] == required_source(row["symbol"]) and strategy_approval(row,research))
++        if not mss:
++            if available_equity(research):
++                if row.get("backtest_sizing") != "available_equity" or "fixed_quote_usdt" in row:
++                    return False
++            elif "backtest_sizing" in row or D(str(row["fixed_quote_usdt"])) != D(str(research["fixedQuoteUsdt"])):
++                return False
+         return (row["ledger_complete"] is True and matches and
+                 row["outcome"] == "PASS" and losses > 0 and gains > pf * losses and
+                 type(numerator) is int and type(denominator) is int and denominator > 0 and
+                 0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
+                 (research.get("drawdownComparison") != "lt" or numerator < dd_fraction * denominator) and
+                 row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and
+-                (mss or D(str(row["fixed_quote_usdt"])) == D(str(research["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
++                D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+     except (KeyError, ArithmeticError, TypeError, ValueError):
+         return False
+@@ -210,11 +216,18 @@
+     price = (D(q["last"]) * (1 + D(str(spec["slippage_bps"])) / 10000)
+              if canonical else fill_price(q["last"], side == "long", spec))
+     fee_rate = D(str(spec["fee_bps"])) / 10000
+-    target = min(D(str(spec["fixed_quote_usdt"])), free / (1 + fee_rate))
++    if spec.get("backtest_sizing") == "available_equity":
++        # Legacy market-only wallet, without paperExecution. Bound the live
++        # simulation to the wallet's free funds and its own slot allocation.
++        capital = min(D(st["cash"]), marked_equity(st))
++        ceiling = capital / (spec.get("max_positions") or 1) / (1 + fee_rate)
++    else:
++        ceiling = D(str(spec["fixed_quote_usdt"]))
++    target = min(ceiling, free / (1 + fee_rate))
+     qty = rounded(target / price, D(str(spec["quantity_step"])), False)
+     gross = qty * price
+     if min(price,qty) <= 0 or qty < D(str(spec["minimum_quantity"])) or gross < D(str(spec["minimum_notional_usdt"])):
+-        return decline("insufficient_funds" if target < D(str(spec["fixed_quote_usdt"])) else "quantity_below_minimum")
++        return decline("insufficient_funds" if target < ceiling else "quantity_below_minimum")
+     position = open_position(db, st, spec, sig, q, qty, price)
+     if canonical:
+         sma_paper.open_fill(db,position,receipt,q["at"])
+@@ -667,7 +680,7 @@
+     portfolio = portfolio_view(db, st, errors)
+     status = ("degraded" if errors or portfolio["equity_usdt"] is None else
+               "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
+-    return {**portfolio, "rule_version":research["preset"], "sweep_v6_bingx_protocol":1, "sweep_v6_protocol":1, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "market_structure_shift_paper_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {**portfolio, "rule_version":research["preset"], "position_sizing_protocol":1, "sweep_v6_bingx_protocol":1, "sweep_v6_protocol":1, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "market_structure_shift_paper_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "mssPaperExecution":mss and mss_paper_execution(policy, wallet_id),
+             "admission_after_ms":max(policy["resumeAfterMs"], policy.get("monitorResumeAfterMs", 0)), "status":status,
+             "sweep_minutes": minutes, "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
+--- a/monitor/paper_orders.py
++++ b/monitor/paper_orders.py
+@@ -171,7 +171,7 @@
+     budget = capacity(st, spec, equity)
+     sizing_price = max(price, bid) if mode == "ioc" else price
+     qty = budget / reserve(spec, D(1), sizing_price)
+-    if policy.get("positionSizing", "fixed_notional") == "fixed_notional":
++    if policy.get("positionSizing", "fixed_notional") == "fixed_notional" and spec.get("backtest_sizing") != "available_equity":
+         qty = min(qty, D(str(spec["fixed_quote_usdt"])) / sizing_price)
+     step = D(str(spec["quantity_step"]))
+     qty = (qty / step).to_integral_value(rounding=ROUND_DOWN) * step
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -17,7 +17,7 @@
+ from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, mss_paper_execution, read_json, valid_monitor_execution
+ from monitor.wallets import NAME as WALLET_NAME, selection as wallet_selection, selection_lock as wallet_selection_lock
+ from ops.cpu_list import physical_cpus, select_cpus
+-from research_profile import v6_bingx, V6_PRESET, MSS_PRESET, SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
++from research_profile import available_equity, v6_bingx, V6_PRESET, MSS_PRESET, SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -280,7 +280,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(sweep_v6_bingx_protocol=1, sweep_v6_protocol=1, monitor_control_protocol=1, market_structure_shift_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(position_sizing_protocol=1, sweep_v6_bingx_protocol=1, sweep_v6_protocol=1, monitor_control_protocol=1, market_structure_shift_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -458,6 +458,8 @@
+                 if (mss and wallet and name == "paper Monitor"
+                         and info.get("market_structure_shift_paper_protocol") != 1):
+                     return 409, "The running Monitor must load Market Structure Shift Paper execution."
++                if not mss and available_equity(command["profile"]) and info.get("position_sizing_protocol") != 1:
++                    return 409, f"The running {name} must load available_equity sizing."
+                 if live_v6 and info.get("sweep_v6_bingx_protocol") != 1:
+                     return 409, f"The running {name} must load Sweep V6-A for BingX."
+                 if v6 and info.get("sweep_v6_protocol") != 1:
+--- a/sma_crossover.py
++++ b/sma_crossover.py
+@@ -42,7 +42,8 @@
+
+
+ def native_strategy(symbol, nominal):
+-    from mm_engine.strategy.ast import IndicatorDecl, RiskConfig, StrategyDef, all_of, cmp_gt, const, ref
++    from research_profile import native_risk
++    from mm_engine.strategy.ast import IndicatorDecl, StrategyDef, all_of, cmp_gt, const, ref
+     from quantinsight.structure_flow.algomaker import _column_reader, _register_specs
+
+     _register_specs([(COLUMN.upper(), _column_reader(COLUMN, rule_hash()), [])],
+@@ -51,7 +52,7 @@
+         name=f"{symbol}:{STRATEGY_ID}@{VERSION}", long_only=True,
+         indicators=[IndicatorDecl(id=COLUMN, code=COLUMN.upper())],
+         entry_long=all_of(cmp_gt(ref(COLUMN, "valid"), const(.5)), cmp_gt(ref(COLUMN), const(.5))),
+-        risk=RiskConfig(sizing="fixed_quote", fixed_quote=nominal),
++        risk=native_risk(nominal),
+     )
+
+
+--- a/factory/sma_replay.py
++++ b/factory/sma_replay.py
+@@ -11,7 +11,8 @@
+     """Advance the same persisted bracket as the Monitor. All timestamps are UTC ms."""
+     fee = D(str(profile["feeBps"])) / 10_000
+     slip = D(str(profile["slippageBps"])) / 10_000
+-    nominal = D(str(profile["fixedQuoteUsdt"]))
++    from research_profile import available_equity
++    nominal = None if available_equity(profile) else D(str(profile["fixedQuoteUsdt"]))
+     cash = D(str(profile["initialCapitalUsdt"]))
+     equity, trades, settlements, fills = [cash], [], [], []
+     issues = set()
+@@ -70,7 +71,7 @@
+                 can_enter = hit["time_basis"] != "bar_close"
+         if can_enter and cash > 0 and receipt["outcome"] == "PASS":
+             price = close * (1 + slip)
+-            affordable = min(nominal, cash / (1 + fee))
++            affordable = cash / (1 + fee) if nominal is None else min(nominal, cash / (1 + fee))
+             qty = (affordable / price / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
+             if qty >= spec.minimum_quantity and qty * price >= spec.minimum_notional:
+                 commission = qty * price * fee
+--- a/factory/sma_research.py
++++ b/factory/sma_research.py
+@@ -11,13 +11,13 @@
+ import sma_crossover as sma
+ from factory.sma_replay import simulate
+ from market import DAY, capture, capture_sweep_candles, load, save
+-from research_profile import SMA_PRESET, campaign_id
++from research_profile import SMA_PRESET, campaign_id, available_equity, sizing_evidence
+
+ SOURCE = "quantinsight.registry/" + SMA_PRESET
+
+
+-def prepare_model(profile):
+-    native = sma.native_strategy("TEMPLATE", profile["fixedQuoteUsdt"])
++def prepare_model(profile, *, compatible=None):
++    native = sma.native_strategy("TEMPLATE", profile.get("fixedQuoteUsdt"))
+     ast = StrategyDef.model_validate(native.model_dump(mode="json"))
+     if (ast.entry_long is None or ast.entry_short is not None or not ast.long_only or
+             ast.risk.exit_after_bars is not None or profile["strategyParameters"] != sma.parameters()):
+@@ -29,8 +29,13 @@
+     kernel = hashlib.sha256("\n".join(inspect.getsource(s) for s in sources).encode()).hexdigest()
+     identity = {"ast": ast.model_dump(mode="json"), "kernel": kernel, "exitPolicy": sma.EXIT_POLICY,
+                 "feeBps": profile["feeBps"], "slippageBps": profile["slippageBps"]}
+-    return {"engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
++    model = {"engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
+             "ruleHash": sma.rule_hash(), "modelsHash": canonical_hash(identity)}
++    if (compatible is not None and not available_equity(profile)
++            and kernel == "082ee63df70d8649b573c5d2295770e3262e5849059d747d4666941a7c2c27b2"):
++        previous = dict(identity, kernel="8164e6a76480339e15c0046bf43458ad4645cee94cbefbc96ff3ce5096c831fe")
++        compatible.append(dict(model, modelsHash=canonical_hash(previous)))
++    return model
+
+
+ def describe(snapshot, research):
+@@ -45,7 +50,7 @@
+                 entry_rule_parameters=dict(short_side="disabled", timeframe="2h", parameters=sma.parameters()),
+                 entry_rule_description="Closed 2h SMA50 crosses above SMA100 with RSI14 above its 200-bar SMA.",
+                 paper_only=True, entry_window_seconds=research["entryWindowSeconds"],
+-                initial_equity=research["initialCapitalUsdt"], fixed_quote_usdt=research["fixedQuoteUsdt"],
++                initial_equity=research["initialCapitalUsdt"], **sizing_evidence(research),
+                 fee_bps=research["feeBps"], slippage_bps=research["slippageBps"],
+                 equity_basis="2h LAST close, after fees and settled Bybit funding",
+                 funding_basis="contract settlement rates and mark at settlement",
+@@ -105,13 +110,13 @@
+     except sma.CandleError as e:
+         return unavailable(e.reason)
+     research = profile["research_profile"]
+-    receipts = sma.evaluate(symbol, frame, beginning, nominal=research["fixedQuoteUsdt"])
++    receipts = sma.evaluate(symbol, frame, beginning, nominal=research.get("fixedQuoteUsdt"))
+     coverage["evaluated_bars"] = sum(r["outcome"] != "UNAVAILABLE" for r in receipts.values())
+     # BACKTEST is an independent oracle for identical inputs/fees, starting flat at OOS.
+     # Its quantity uses a fraction of equity; the Paper ledger enforces contract lots.
+     execution = dict(initial_cash=research["initialCapitalUsdt"], fee_rate=research["feeBps"]/10000,
+                      slippage_bps=research["slippageBps"], force_close_last=False,
+-                     allocation_fraction=min(1, research["fixedQuoteUsdt"]*(1+research["feeBps"]/10000)/research["initialCapitalUsdt"]))
++                     allocation_fraction=1 if available_equity(research) else min(1, research["fixedQuoteUsdt"]*(1+research["feeBps"]/10000)/research["initialCapitalUsdt"]))
+     reference = sma.backtest(symbol, frame, beginning, execution)
+     data = capture(data_root, symbol, beginning, end)
+     try:
+@@ -127,12 +132,12 @@
+     if interval <= 0:
+         return unavailable("unknown_funding_interval")
+     verdict, ledger = simulate(frame, receipts, spec, beginning, end, research, marks, rates, interval)
+-    model = sma.native_strategy(symbol, research["fixedQuoteUsdt"])
++    model = sma.native_strategy(symbol, research.get("fixedQuoteUsdt"))
+     candidate = dict(id=model.name, strategy_id=model.name, campaign_id=profile["campaign_id"], symbol=symbol,
+                      preset=SMA_PRESET, rule_version=SMA_PRESET, source=SOURCE, timeframe="2h", hold_bars=None,
+                      exit_mode=sma.EXIT_POLICY, strategy_parameters=sma.parameters(),
+                      warmup_bars=sma.warmup_bars(), history_start_ms=anchor, sweep_minutes=120,
+-                     rule_hash=sma.rule_hash(), fixed_quote_usdt=research["fixedQuoteUsdt"],
++                     rule_hash=sma.rule_hash(), **sizing_evidence(research),
+                      fee_bps=research["feeBps"], slippage_bps=research["slippageBps"],
+                      tick_size=str(spec.tick_size), quantity_step=str(spec.quantity_step),
+                      minimum_quantity=str(spec.minimum_quantity), minimum_notional_usdt=str(spec.minimum_notional),
+--- a/factory/test_sma_research.py
++++ b/factory/test_sma_research.py
+@@ -133,6 +133,22 @@
+             self.assertTrue(all(r["short"]["outcome"]=="DISABLED" for r in evidence["decisions"]))
+             self.assertEqual(prepare(PROFILE)["model"]["ruleHash"],sma.rule_hash())
+
++    def test_compound_sma_replay_preserves_entry_selection(self):
++        snap, profile, _, endpoint = mixed_fixture()
++        requested = dict(profile["research_profile"], backtestSizing="available_equity")
++        requested.pop("fixedQuoteUsdt")
++        profile = campaign.campaign_profile(snap, requested)
++        with TemporaryDirectory() as folder, patch("market.page", side_effect=endpoint):
++            state = Path(folder)
++            archive = state / "campaigns" / profile["campaign_id"]
++            save(archive / "catalog.json.gz", snap.to_dict())
++            result = campaign.run_symbol(state, "BTCUSDT", profile, archive)
++            self.assertEqual(result["status"], "evaluated", result)
++            candidate, = result["strategies"]
++            self.assertNotIn("fixed_quote_usdt", candidate)
++            self.assertEqual(candidate["backtest_sizing"], "available_equity")
++            self.assertEqual(candidate["trades"], 2)
++
+     def test_selected_unlisted_contract_and_insufficient_warmup_are_unavailable(self):
+         snap,profile,raw,endpoint=mixed_fixture()
+         with TemporaryDirectory() as folder,patch("market.page",side_effect=endpoint):
+--- a/monitor/sma_paper.py
++++ b/monitor/sma_paper.py
+@@ -17,7 +17,7 @@
+ def matches_approval(row, profile):
+     if not re.fullmatch(SYMBOL_PATTERN, row["symbol"]) or "paper_execution" in row:
+         return False
+-    name, definition = approved_definition(row["symbol"], profile["fixedQuoteUsdt"])
++    name, definition = approved_definition(row["symbol"], profile.get("fixedQuoteUsdt"))
+     return (row["rule_version"] == row["preset"] == SMA_PRESET and
+             row["source"] == "quantinsight.registry/" + SMA_PRESET and
+             row["timeframe"] == "2h" and row["sweep_minutes"] == 120 and row["rule_hash"] == sma.rule_hash() and
+--- a/monitor/sma_market.py
++++ b/monitor/sma_market.py
+@@ -143,7 +143,7 @@
+                 rows = self.rows(symbol,cut,end,now)
+                 frame = sma.candle_frame(chain(seed,(row for row,_ in rows)), now_ms=now,
+                                          expected_start_ms=anchor, expected_end_ms=end)
+-                long = sma.evaluate(symbol,frame,end-sma.STEP_MS,nominal=spec["fixed_quote_usdt"])[end-sma.STEP_MS]
++                long = sma.evaluate(symbol,frame,end-sma.STEP_MS,nominal=spec.get("fixed_quote_usdt"))[end-sma.STEP_MS]
+                 long["available_at"] = clock()
+                 if long["available_at"] > deadline:
+                     long = unavailable("decision_deadline_missed")
+--- /dev/null
++++ b/factory/test_sweep_sizing.py
+@@ -0,0 +1,91 @@
++"""Deterministic Bybit candles. No venue access, simulated fills only."""
++import unittest
++from decimal import Decimal as D
++from types import SimpleNamespace
++
++from bracket_ledger import simulate_bracket
++from ledger import FEE, STEP, simulate
++from paper_replay import simulate_paper
++from prepare_research import prepare
++from research_profile import DEFAULT_PROFILE, V6_PRESET, normalize_profile, available_equity
++
++SPEC = SimpleNamespace(tick_size=D(".01"), quantity_step=D(".001"),
++                       minimum_quantity=D(".001"), minimum_notional=D(5))
++BASE = dict(DEFAULT_PROFILE, initialCapitalUsdt=100, backtestSizing="available_equity")
++del BASE["fixedQuoteUsdt"]
++
++
++class SweepSizing(unittest.TestCase):
++    def test_replay_after_two_losses_and_reinvestment(self):
++        for hold in (8, 16):
++            start = STEP * 100
++            signals = {start + i * (hold + 2) * STEP: 1 for i in range(5)}
++            end = max(signals) + (hold + 2) * STEP
++            prices = dict.fromkeys(range(start, end, STEP), (D(100), D(100)))
++            for stamp, price in zip(signals, (90, 90, 125, 125, 105)):
++                prices[stamp + (hold + 1) * STEP] = (D(price), D(price))
++            rates = {start + 2 * STEP: D(".001")}
++            markets = prices, prices, rates, 1000 * STEP
++            bounds = {ts: (px + 1, px - 1) for ts, (px, _) in prices.items()}
++            fixed = simulate(None, markets, signals, SPEC, hold, start, end,
++                             profile=dict(DEFAULT_PROFILE, fixedQuoteUsdt=95, initialCapitalUsdt=100))
++            self.assertEqual(fixed["trades"], 1)
++            replay = simulate(None, markets, signals, SPEC, hold, start, end,
++                              profile=BASE, use_available_equity=available_equity(BASE))
++            self.check_cash(replay)
++            def paper(slots, leverage):
++                options = dict(entryMode="market", exitMode="market", positionSizing="margin_per_slot",
++                               leverage=leverage)
++                return simulate_paper(markets, bounds, signals, SPEC, start, end, hold=hold,
++                                      profile=dict(BASE, maxPositions=slots, paperExecution=options))
++            result = paper(5, 10)
++            self.check_cash(result)
++            self.assertEqual(result, paper(1, 1))
++
++    def check_cash(self, replay):
++        self.assertTrue(replay["ledger_complete"], replay["data_issues"])
++        self.assertEqual(replay["trades"], 5)
++        self.assertEqual(replay["equity"][0], "100")
++        cash, sizes = D(100), []
++        for trade in replay["trade_ledger"]:
++            qty = abs(D(trade["signed_quantity"]))
++            cost = D(trade["entry"]) * (1 + FEE)
++            self.assertLessEqual(qty * cost, cash)
++            self.assertGreater((qty + SPEC.quantity_step) * cost, cash)
++            sizes.append(qty)
++            cash += D(trade["net_usdt"])
++        self.assertTrue(sizes[0] > sizes[1] > sizes[2] < sizes[3] < sizes[4], sizes)
++        self.assertEqual(D(replay["final_equity"]), cash)
++
++    def test_bracket_recalculates_each_fill_and_respects_exchange_minimum(self):
++        signals = {STEP * i: 1 for i in range(0, 15, 3)}
++        prices = dict.fromkeys(range(0, 15 * STEP, STEP), (D(100), D(100)))
++        bounds = dict.fromkeys(prices, (D(101), D(95)))
++        for ts in list(signals)[2:]:
++            bounds[ts + STEP] = (D(120), D(99))
++        def run(capital):
++            return simulate_bracket((prices, prices, {}, STEP * 1000), bounds, signals, SPEC, 0,
++                                    15 * STEP, profile=dict(BASE, initialCapitalUsdt=capital))
++        self.check_cash(run(100))
++        self.assertEqual(run(5)["trades"], 0)
++
++    def test_registered_paper_strategy_inherits_sizing(self):
++        from research_profile import SMA_DEFAULTS
++        import sma_crossover
++        profile = dict(BASE, **SMA_DEFAULTS)
++        compiled = prepare(profile)
++        self.assertNotIn("fixedQuoteUsdt", compiled["profile"])
++        self.assertNotIn("compatibleModels", compiled)
++        self.assertEqual(sma_crossover.native_strategy("XRPUSDT", None).risk.sizing, "all_in")
++        baseline = prepare(dict(DEFAULT_PROFILE, **SMA_DEFAULTS))
++        self.assertNotEqual(compiled["model"], baseline["model"])
++        self.assertTrue(baseline["compatibleModels"])
++
++    def test_no_ambiguous_nominal_or_fallback(self):
++        for preset in (BASE["preset"], V6_PRESET):
++            with self.assertRaises(ValueError):
++                normalize_profile(dict(BASE, preset=preset, fixedQuoteUsdt=100))
++            with self.assertRaises(ValueError):
++                normalize_profile(dict(BASE, preset=preset, backtestSizing="invalid"))
++        self.assertNotEqual(prepare(BASE)["model"], prepare(DEFAULT_PROFILE)["model"])
++        self.assertEqual(normalize_profile(DEFAULT_PROFILE), DEFAULT_PROFILE)

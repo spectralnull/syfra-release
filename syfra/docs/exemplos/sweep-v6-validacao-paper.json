@@ -1,0 +1,24 @@
+{
+  "profile": {
+    "intent": "start_research_and_paper",
+    "preset": "zustmme.bybit.pivot_sweep.v6",
+    "venue": "bybit_linear",
+    "symbolUniverse": "listed_crypto_usdt_perpetuals",
+    "fixedQuoteUsdt": 20,
+    "initialCapitalUsdt": 100,
+    "minProfitFactorExclusive": 1.2,
+    "maxDrawdownPctInclusive": 5,
+    "oosDays": 90,
+    "entryWindowSeconds": 120,
+    "factoryCpuCores": 4,
+    "livePolicyVersion": 2,
+    "sweepExits": "all",
+    "observeV6B": true,
+    "maxPositions": 5,
+    "drawdownComparison": "lt",
+    "paperExecution": {
+      "entryMode": "market",
+      "exitMode": "market"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "schema": 1, "kind": "synthetic",
+  "base": {"ranking": {"compiled": {"tie": "id"}, "data": "depth.v1", "policy": "ioc.v1", "destination": "simulated"}},
+  "candidate": {"ranking": {"compiled": {"tie": "shortest"}, "data": "depth.v1", "policy": "ioc.v1", "destination": "simulated"}},
+  "protocol": {
+    "hypothesis": "shorter-hold", "reference": "id", "metric": "mean-paired-net", "unit": "USDT/opportunity",
+    "fee": "0.001", "slots": 1, "cut": 90000000, "block": 2, "minimumBlocks": 5, "minimumEffect": 0.5,
+    "maxLoss": 12, "attempts": 1, "seed": 71, "missing": "inconclusive", "stop": 12
+  }
+}

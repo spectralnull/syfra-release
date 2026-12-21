@@ -1,0 +1,19 @@
+/pesquisa Prepare a prévia de uma única campanha de perpétuos lineares liquidados em USDT.
+Cripto e perpétuos de ações. Fonte Bybit. Destino Paper Bybit. Todos os elegíveis da fonte.
+Use exclusivamente Liquidity Sweep V6-A, com candles LAST fechados de 15 minutos.
+Compare T8 e T16 temporais com o mesmo sinal. Sem TP adicional.
+Avalie 180 dias fora da amostra. Use 2 núcleos de CPU no Factory.
+Cada backtest independente começa com 2000 USDT, a 1×, com reinvestimento de 100% do patrimônio disponível.
+Exija Profit Factor líquido > 1,20, drawdown máximo < 10% e no mínimo 20 operações encerradas.
+
+Use uma única carteira Paper de 2000 USDT para as duas classes.
+No Monitor Paper, use alavancagem de 10× e até 10 posições simultâneas.
+Divida a margem em 10 parcelas iguais, uma por vaga, com 200 USDT iniciais por vaga.
+Aplique o limite de uma posição por contrato. Entrada e saída a mercado.
+Spread máximo de entrada de 15 bps. Janela de entrada de 120 segundos.
+
+Provas WhatIf independentes sobre o resultado líquido do backtest original.
+Remova a melhor operação, com removeCount=1, mode=eliminatory, minProfitFactor=1.10 e comparison=gt.
+Remova as duas melhores operações, com removeCount=2 e mode=informative, sem limite.
+Remova as três melhores operações, com removeCount=3 e mode=informative, sem limite.
+Aguarde a confirmação da prévia em Paper. Não envie ordens reais.

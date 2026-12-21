@@ -1,0 +1,215 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index b3f2f65..23d7df0 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -56,17 +56,16 @@ def sweep_strategy(symbol, hold, fixed_quote):
+                                     risk=sweep_risk(fixed_quote, hold)))
+
+
+-def execution_policy(ident, fixed_quote, *, exact_leverage=False):
+-    # Use the exact native sizing model sent to the evaluator. The strategy
+-    # allocates one cash-backed slot; the integration also caps the executable
+-    # spread, cross-venue basis and book age before this sizing reaches a venue.
++def execution_policy(ident, fixed_quote, *, exact_leverage=False, max_positions=1):
++    # fixed_quote bounds the campaign total and each order. At live authorization
++    # Syfra caps this total by available balance and divides it equally among slots.
+     risk = sweep_risk(fixed_quote)
+     amount = format(Decimal(str(risk.fixed_quote)).normalize(), "f")
+     return {
+         "version": 1, "source": "algomaker", "campaignId": ident, "preset": PRESET, "sizing": risk.sizing,
+         "universe": "bybit_linear_usdt_perpetuals", "balanceCap": "availableAtAuthorization",
+         "limits": {
+-            "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": 1, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
++            "budgetUsdt": amount, "orderCapUsdt": amount, "maxPositions": max_positions, "maxLeverage": str(DEFAULT_MAX_LEVERAGE),
+             **({"requireLeverage10x": True} if exact_leverage else {}),
+             "maxSlippageBps": str(SLIPPAGE_BPS), "maxSpreadBps": str(SLIPPAGE_BPS * 2),
+             "maxBasisBps": str(SLIPPAGE_BPS), "maxQuoteAgeMs": 1000,
+@@ -95,7 +94,7 @@ def campaign_profile(snapshot, requested=None):
+     days, window = effective["oosDays"], effective["entryWindowSeconds"]
+     ident = campaign_id(snapshot.snapshot_id, effective)
+     return dict(campaign_id=ident, execution_policy=execution_policy(ident, effective["fixedQuoteUsdt"],
+-                exact_leverage=effective.get("requireLeverage10x", False)),
++                exact_leverage=effective.get("requireLeverage10x", False), max_positions=effective.get("maxPositions", 1)),
+                 **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+                 initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
+diff --git a/factory/test_research_profile.py b/factory/test_research_profile.py
+index d19145d..e02a81f 100644
+--- a/factory/test_research_profile.py
++++ b/factory/test_research_profile.py
+@@ -74,6 +74,20 @@ class ResearchProfileTest(unittest.TestCase):
+             if result == "PASS":
+                 self.assertEqual(verdict["max_drawdown_fraction"], [1, 10])
+
++    def test_requested_live_slots_bind_to_campaign_without_multiplying_exposure(self):
++        original = campaign_profile(SNAPSHOT, PROFILE)
++        report = campaign_profile(SNAPSHOT, dict(PROFILE, maxPositions=3))
++        limits = report["execution_policy"]["limits"]
++        self.assertEqual(report["research_profile"]["maxPositions"], 3)
++        self.assertEqual(limits, dict(original["execution_policy"]["limits"], maxPositions=3))
++        self.assertNotEqual(report["campaign_id"], original["campaign_id"])
++        self.assertNotIn("maxPositions", original["research_profile"])
++        self.assertEqual(original["execution_policy"]["limits"]["maxPositions"], 1)
++        self.assertEqual(capabilities()["profileSchema"]["properties"]["maxPositions"]["maximum"], 256)
++        for invalid in (True, 0, -2, 257, "3", 1.5):
++            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
++                normalize_profile(dict(PROFILE, maxPositions=invalid))
++
+     def test_native_order_size_reaches_scientific_ledger_and_execution_policy(self):
+         custom = dict(PROFILE, fixedQuoteUsdt=62.5)
+         report = campaign_profile(SNAPSHOT, custom)
+diff --git a/monitor/paper.py b/monitor/paper.py
+index 28d6ba9..1a90a84 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -407,6 +407,8 @@ def cycle(db, feed, root, gate=None):
+                     reason = "enrollment_bar"
+                 elif spec["symbol"] in st["positions"]:
+                     reason = "position_already_open"
++                elif "maxPositions" in research and len(st["positions"]) >= research["maxPositions"]:
++                    reason = "position_limit_reached"
+                 elif st["funding"]:
+                     reason = "funding_pending"
+                 elif any(milliseconds() - p["mark_at_ms"] >= 90_000 for p in st["positions"].values()):
+@@ -476,7 +478,7 @@ def cycle(db, feed, root, gate=None):
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"technical_search_protocol":1, "research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {"position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "research_window_protocol":1, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+diff --git a/monitor/test_research_profile.py b/monitor/test_research_profile.py
+index e15e47f..216f9fa 100644
+--- a/monitor/test_research_profile.py
++++ b/monitor/test_research_profile.py
+@@ -66,6 +66,37 @@ class VariableProfileMonitor(unittest.TestCase):
+                             paper.cycle(db, feed, root, gate)
+                         second_quote.assert_not_called()
+
++    def test_paper_slot_limit_preserves_live_receipts_and_legacy_admission(self):
++        class ReferenceFeed(Feed):
++            def signals(self, strategy):
++                return dict(super().signals(strategy), bybit_reference_price="100")
++
++        for settings, expected in (({}, 4), ({"maxPositions": 3}, 3)):
++            with self.subTest(settings=settings), TemporaryDirectory() as temp, sqlite3.connect(":memory:") as db:
++                root, feed = Path(temp), ReferenceFeed()
++                profile = dict(DEFAULT_PROFILE, **settings)
++                ident = campaign_id(CATALOG, profile)
++                class Gate:
++                    lock = staticmethod(nullcontext)
++                    def policy(self):
++                        return dict(DEFAULT, intent="start", researchProfile=profile)
++                approved = [dict(spec(symbol), campaign_id=ident) for symbol in
++                            ("BTCUSDT", "ETHUSDT", "XRPUSDT", "SOLUSDT")]
++                (root / "factory.json").write_text(json.dumps({
++                    "campaign_id": ident, "approved": approved,
++                    "profile": {"rule_version": paper.RULE_ID, "catalog_id": CATALOG, "research_profile": profile}}))
++                with patch.object(paper, "milliseconds", return_value=feed.now):
++                    paper.cycle(db, feed, root, Gate())
++                feed.now += STEP
++                quote = dict(event=feed.now, at=feed.now, last="100", mark="100", next_funding=END+20*STEP)
++                with patch.object(paper, "milliseconds", return_value=feed.now), patch.object(paper, "quote", return_value=quote):
++                    final = paper.cycle(db, feed, root, Gate())
++                self.assertFalse(final["errors"])
++                self.assertEqual(len(final["positions"]), expected)
++                self.assertEqual(sum(row.get("paper_entry_reason") == "position_limit_reached"
++                                     for row in final["observations"]), 4 - expected)
++                self.assertEqual(db.execute("SELECT count(*) FROM live_signals.live_signal_events").fetchone()[0], 4)
++
+     def test_strict_drawdown_and_combined_definition_must_match(self):
+         from factory.candidates import build_candidate
+         plan = {"emaPeriods": [9], "rsiPeriods": [], "trainingDays": 30, "compareSweep": True}
+diff --git a/ops/control.py b/ops/control.py
+index c9019c5..e640458 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -233,7 +233,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, technical_search_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=1, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -333,6 +333,8 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 live_version = command["profile"].get("livePolicyVersion")
+                 if live_version is not None and info.get("live_policy_version") != live_version:
+                     return 409, f"The running {name} needs an update for this live policy version."
++                if "maxPositions" in command["profile"] and info.get("position_slots_protocol") != 1:
++                    return 409, f"The running {name} needs to load configurable live position slots."
+                 needs_plan = (any(k in command["profile"] for k in ("technicalSearch", "drawdownComparison", "requireLeverage10x"))
+                               or command["profile"]["entryWindowSeconds"] > 30)
+                 if needs_plan and info.get("technical_search_protocol") != 1:
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+index 9bb501a..03133a1 100644
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -179,6 +179,20 @@ class ResearchControllerTests(unittest.TestCase):
+             atomic_json(monitor / "status.json", {"research_protocol": 1, "execution_policy_protocol": 1})
+             self.assertEqual(self.request("research", self.selection())[0], 202)
+
++    def test_position_slots_require_a_compatible_running_monitor(self):
++        monitor = self.root / "monitor"
++        monitor.mkdir()
++        command = self.selection(profile=dict(self.profile, maxPositions=3))
++        protocols = {"research_protocol": 1, "execution_policy_protocol": 1}
++        with (monitor / "monitor.lock").open("a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            atomic_json(monitor / "status.json", protocols)
++            self.assertEqual(self.request("research", command)[0], 409)
++            self.assertEqual(ControlGate(self.root).policy()["revision"], 0)
++            atomic_json(monitor / "status.json", {**protocols, "position_slots_protocol": 1})
++            code, accepted = self.request("research", command)
++        self.assertEqual((code, accepted["researchProfile"]["maxPositions"]), (202, 3))
++
+     def test_original_receipt_finds_its_campaign_after_a_profile_switch(self):
+         command = self.selection()
+         accepted = self.request("research", command)[1]
+diff --git a/research_profile.py b/research_profile.py
+index 524cf11..89c72c9 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -9,6 +9,7 @@ FEE_BPS = 5.5
+ SLIPPAGE_BPS = 2
+ LIVE_POLICY_VERSION = 2
+ DEFAULT_MAX_LEVERAGE = 10
++MAX_POSITION_LIMIT = 256
+ FIXED = {
+     "intent": "start_research_and_paper",
+     "preset": PRESET,
+@@ -51,6 +52,11 @@ TECHNICAL_SCHEMA = {
+
+ def research_options(raw):
+     options = {}
++    if "maxPositions" in raw:
++        positions = raw.pop("maxPositions")
++        if type(positions) is not int or not 1 <= positions <= MAX_POSITION_LIMIT:
++            raise ValueError(f"maxPositions requires an integer from 1 to {MAX_POSITION_LIMIT}.")
++        options["maxPositions"] = positions
+     if "drawdownComparison" in raw:
+         op = raw.pop("drawdownComparison")
+         if op not in ("lt", "lte"):
+@@ -165,6 +171,8 @@ def capabilities():
+                    for k, (lo, hi) in LIMITS.items()},
+                 "oosDays": {"type": "integer", "minimum": 1, "maximum": 365},
+                 "entryWindowSeconds": {"type": "integer", "minimum": 1, "maximum": 40},
++                "maxPositions": {"type": "integer", "minimum": 1, "maximum": MAX_POSITION_LIMIT,
++                                 "description": "Máximo de posições simultâneas na carteira paper ou conta live selecionada. Em live, o padrão é 1."},
+                 "drawdownComparison": {"type": "string", "enum": ["lt", "lte"]},
+                 "technicalSearch": TECHNICAL_SCHEMA,
+                 "requireLeverage10x": {"type": "boolean"},
+@@ -178,7 +186,9 @@ def capabilities():
+         "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "mercados sem dados disponíveis no worker"],
+         "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "maxLeverage": DEFAULT_MAX_LEVERAGE,
+                       "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
+-        "sizing": "O preset do AlgoMaker usa RiskConfig.fixed_quote (fixedQuoteUsdt em USDT por entrada). O Factory publica a política da campanha para revisão e autorização no terminal.",
++        "sizing": ("No backtest, RiskConfig.fixed_quote usa fixedQuoteUsdt por entrada. Em live, com maxPositions maior que 1, "
++                   "o Syfra divide o orçamento autorizado em parcelas iguais entre as posições. Cada ordem também respeita "
++                   "o nominal fixedQuoteUsdt. O orçamento autorizado é limitado pelo saldo disponível na autorização."),
+         "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
+         "screen": "PF líquido estrito, DD estrito com lt ou inclusivo com lte. Bybit LAST e MARK, comissões e slippage em ambas as pontas e funding realizado nos settlements.",
+         "technicalSearch": "Componha expressões de entrada do AlgoMaker com o sweep obrigatório por lado. As grades EMA e RSI e nativeEntries usam treino anterior ao OOS. compareSweep calcula uma referência somente sweep por saída. Na ausência de technicalSearch a campanha usa somente o sweep.",

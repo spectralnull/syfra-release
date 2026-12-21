@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Syfra continuous validation v1",
+  "oneOf": [
+    {"$ref": "#/$defs/change"},
+    {"$ref": "#/$defs/registry"},
+    {"$ref": "#/$defs/plan"},
+    {"$ref": "#/$defs/report"}
+  ],
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"},
+    "names": {"type": "array", "items": {"$ref": "#/$defs/name"}},
+    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "axis": {"enum": ["technical", "quantitative", "economic", "operational"]},
+    "kind": {"enum": ["development", "synthetic", "snapshot"]},
+    "revision": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "minProperties": 1,
+        "properties": {
+          "version": {}, "contract": {"type": "string"}, "effects": {"$ref": "#/$defs/names"},
+          "compiled": {"type": "object"}, "request": {"type": "string"}, "interpreted": {},
+          "model": {}, "policy": {}, "data": {}, "destination": {}, "scope": {"type": "object"},
+          "evaluated": {}, "published": {}, "review": {"type": "object"}
+        }
+      }
+    },
+    "change": {
+      "type": "object", "required": ["schema", "kind", "base", "candidate"], "additionalProperties": false,
+      "properties": {
+        "schema": {"const": 1}, "kind": {"$ref": "#/$defs/kind"},
+        "base": {"$ref": "#/$defs/revision"}, "candidate": {"$ref": "#/$defs/revision"},
+        "declared": {"type": "object", "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/names"}},
+        "protocol": {"type": "object"}, "observations": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "component": {
+      "type": "object", "required": ["paths", "provides", "capabilities", "effects"],
+      "additionalProperties": false,
+      "properties": {
+        "paths": {"type": "array", "items": {"type": "string"}},
+        "provides": {"$ref": "#/$defs/name"},
+        "consumes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/name"}},
+        "capabilities": {"$ref": "#/$defs/names"}, "effects": {"$ref": "#/$defs/names"}
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["id", "version", "capabilities", "effects", "requires", "seconds", "outputs", "axis", "ttl", "direct", "sources"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"}, "version": {"type": "integer", "minimum": 1},
+        "capabilities": {"$ref": "#/$defs/names"}, "effects": {"$ref": "#/$defs/names"},
+        "requires": {"type": "array", "items": {"type": "string"}},
+        "seconds": {"type": "integer", "minimum": 1},
+        "outputs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "axis": {"$ref": "#/$defs/axis"}, "ttl": {"type": "integer", "minimum": 0},
+        "after": {"$ref": "#/$defs/names"}, "artifacts": {"$ref": "#/$defs/names"},
+        "direct": {"type": "boolean"}, "sources": {"$ref": "#/$defs/names"}
+      }
+    },
+    "registry": {
+      "type": "object", "required": ["schema", "components"],
+      "properties": {
+        "schema": {"const": 1},
+        "components": {"type": "object", "propertyNames": {"$ref": "#/$defs/name"}, "additionalProperties": {"$ref": "#/$defs/component"}},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check"}}
+      }
+    },
+    "plan": {
+      "type": "object",
+      "required": ["schema", "kind", "base", "candidate", "reference", "differences", "impact", "files", "sources", "installed", "issues", "tasks"],
+      "properties": {
+        "schema": {"const": 1}, "kind": {"$ref": "#/$defs/kind"}, "base": {"type": "object"}, "candidate": {"type": "object"},
+        "reference": {"type": ["string", "null"]}, "differences": {"type": "object"}, "impact": {"type": "object"},
+        "files": {"type": "object"}, "sources": {"type": "object"}, "installed": {"type": "object"},
+        "issues": {"type": "array", "items": {"type": "string"}},
+        "tasks": {"type": "array", "items": {
+          "type": "object", "required": ["check", "version", "axis", "subjects", "action", "reason"],
+          "properties": {
+            "check": {"$ref": "#/$defs/name"}, "version": {"type": "integer"}, "axis": {"$ref": "#/$defs/axis"},
+            "subjects": {"type": "object"}, "action": {"enum": ["run", "skip", "reuse", "pending"]},
+            "reason": {"type": "string"}, "key": {"$ref": "#/$defs/hash"}
+          }
+        }}
+      }
+    },
+    "report": {
+      "type": "object", "required": ["schema", "at", "timestamp", "plan", "results", "verdict", "resultHash"],
+      "properties": {
+        "schema": {"const": 1}, "at": {"type": "integer"}, "timestamp": {"type": "string"},
+        "plan": {"$ref": "#/$defs/plan"}, "resultHash": {"$ref": "#/$defs/hash"},
+        "results": {"type": "array", "items": {
+          "type": "object", "required": ["check", "version", "axis", "subjects", "status"],
+          "properties": {
+            "check": {"$ref": "#/$defs/name"}, "version": {"type": "integer"}, "axis": {"$ref": "#/$defs/axis"},
+            "subjects": {"type": "object"}, "status": {"enum": ["pass", "fail", "pending"]},
+            "key": {"$ref": "#/$defs/hash"}, "data": {"type": "object"}, "reason": {"type": "string"}
+          }
+        }},
+        "verdict": {
+          "type": "object", "required": ["technical", "quantitative", "economic", "operational", "authorization"],
+          "properties": {"authorization": {"const": "none"}}
+        }
+      }
+    }
+  }
+}

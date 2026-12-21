@@ -1,0 +1,19 @@
+{
+  "targets": {
+    "dedicado": {
+      "mode": "standalone",
+      "host": "windows.example.invalid",
+      "user": "operador",
+      "key": "~/.ssh/syfra_deploy",
+      "clientFingerprint": "SUBSTITUA_PELA_IMPRESSAO_DA_CHAVE_DE_ENVIO",
+      "hostFingerprint": "SUBSTITUA_PELA_IMPRESSAO_CONFIRMADA_PELO_RDP"
+    },
+    "compartilhado": {
+      "mode": "shared",
+      "host": "shared.example.invalid",
+      "user": "instalador",
+      "key": "~/.ssh/syfra_deploy",
+      "pools": ["AppA", "AppB"]
+    }
+  }
+}

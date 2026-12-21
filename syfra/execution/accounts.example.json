@@ -1,0 +1,18 @@
+[
+  {
+    "id": "bybit-test",
+    "alias": "Bybit testnet",
+    "venue": "bybit",
+    "environment": "testnet",
+    "api_key_ref": "SYFRA_BYBIT_KEY",
+    "secret_key_ref": "SYFRA_BYBIT_SECRET"
+  },
+  {
+    "id": "bingx-vst",
+    "alias": "BingX VST",
+    "venue": "bingx",
+    "environment": "vst",
+    "api_key_ref": "SYFRA_BINGX_KEY",
+    "secret_key_ref": "SYFRA_BINGX_SECRET"
+  }
+]

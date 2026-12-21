@@ -1,0 +1,981 @@
+{
+  "authorization": "none",
+  "clock": "2026-12-15T17:59:50.181437+00:00",
+  "end": 1797206400000,
+  "engines": {
+    "algomaker": "0.0.219",
+    "sources": {
+      "alg_campaign.py": "fb9baa429aaa50b7180dfa460a0113a6db920aa1f448d4375c5c86b750446263",
+      "alg_consolidation.py": "eba375fd420aed3102c7690440501d266ab407c80ea04a9637d382ace5ba182d",
+      "alg_contract.py": "250d3006d5a0b7cf99b2aef40514f02ea62147c3a5e02048336ba065e79eaf5f",
+      "alg_factory.py": "9cea01c1f632a6e7d6d872f3da8ab9fef098e2d6be0167b1fc1874b7607cfe39",
+      "alg_market.py": "1b3818cf730f41d64379b7514df67d6f0680034174961287fb4907816242bce6",
+      "alg_monitor.py": "7eaf834863854579ff9961bf9376e14da5ba9edf78a4e8373a9da92982c5fb53",
+      "alg_portfolio.py": "a663bfb5dd28ad15e2729da2f25a81aa6f076e13e40f55c36ab7bdd1188b55b7",
+      "alg_prompt.py": "a4fe9ece0e91f563397f0c5d3d09638d69ebd567c5a1ceed24954fc200dc50e6",
+      "alg_replay.py": "d690500d005c4d44724714758de7465ad0eac40d2400bdf0cc841e8fc1cc2212",
+      "alg_runtime.py": "036549357ac159307cecf5f7b83a22ae8cf9717569ceebf7bfb4dceecfe378d2",
+      "databank_factory.py": "eec883e7ace7febf3c930b6bdaa6d3c7be1cf17ccaf1336de59e567a070a79b9",
+      "databank_native.py": "b90ef9c70ef0d4ae54742f674e1838a2c8651a67fa02d7e0d37b493d4f8175c7",
+      "engine_v2.cpython-311-x86_64-linux-gnu.so": "10bedf03aee4417bad809adbe50fa1bd25c463b67a3e65e00e31ee703afa55f9",
+      "market.py": "a23dfdb000eb6f5f729936daa6959143fcded3b53371451326324e5f0958697b",
+      "strategy_health.py": "fb38492a03b15716b0e14702f4cce1762a966800b26c9495d4cc789012ec48b5",
+      "whatif.py": "dc129276fcc06b62634938e3452dfc9bec03e53ae537e7accd3100030ab3fc05"
+    }
+  },
+  "history": "retrospective",
+  "market": {
+    "catalog": "86ceee1557e0e3e450cdadc984dd9a5fe3577344c482512ae72c75e9470200b4",
+    "end": 1797206400000,
+    "files": {
+      "VIRTUALUSDT": "df8b0c4dfc527448b0d5d774bf2ccb658d10896458f0e337bc66674bc6d8f335"
+    }
+  },
+  "members": [
+    {
+      "bars": 2160,
+      "coldBars": 752,
+      "convergence": 800,
+      "definitionHash": "dfba5894bbedec8f8a0db0ff02a59b8978ac87e28eacd7059c395811bd7f578c",
+      "elapsedMs": 223.83,
+      "end": 1797206400000,
+      "firstDifference": null,
+      "firstFinite": 29,
+      "interval": "2h",
+      "key": "0000-9111700622f57ed9",
+      "liquidated": false,
+      "name": "Setup_3587",
+      "parity": true,
+      "prefixes": [
+        {
+          "bars": 720,
+          "match": true,
+          "signals": "3e4219e904ced10079c40cacfdaa57dedd197e2bf31a16d1d2759a7afdd2159b",
+          "through": 1786831200000
+        },
+        {
+          "bars": 1440,
+          "match": true,
+          "signals": "27285f53167491a0fe18f0aeea7f9a1f65f540e863d51605c11e596c89675178",
+          "through": 1792015200000
+        },
+        {
+          "bars": 2159,
+          "match": true,
+          "signals": "f2bf9302b08cd4c4c05f5b3178e1cb2dba994e9271f53b02dff7d803ca4d9b6f",
+          "through": 1797192000000
+        }
+      ],
+      "reference": {
+        "costs": {
+          "costs_fonte": "explícito",
+          "maker_fee": 0.0002,
+          "slippage_bps": 1.56,
+          "slippage_fonte": "book_medido (bybit, pior lado, lote US$ 250)",
+          "slippage_medido_bps": 1.56,
+          "swap_long": -0.03,
+          "swap_short": 0.0,
+          "swap_triple_day": -1,
+          "swap_type": "percent",
+          "swap_use": true,
+          "taker_fee": 0.00055
+        },
+        "drawdown": -0.1611,
+        "final": 10073.6234,
+        "pf": 2.0492,
+        "sampledEquity": 1500,
+        "trades": 60
+      },
+      "required": 800,
+      "signals": "3f9a7445277e7053284c86866b1e163aac3be3d8d6bfec33a48d22e80417de50",
+      "start": 1781654400000,
+      "symbol": "VIRTUALUSDT",
+      "warmup": 48
+    }
+  ],
+  "policy": {
+    "authorization": "none",
+    "capital": 7000.0,
+    "days": 180,
+    "exclude": [],
+    "health": "observe",
+    "leverage": 1,
+    "maxAgeMs": 900000,
+    "mode": "replay",
+    "optimization": false,
+    "reference": 7000.0,
+    "sizing": "original",
+    "venue": "paper",
+    "workers": 4
+  },
+  "report": {
+    "approval": [
+      "Aquecimento incompleto antes do corte. Prolongue a captura ou altere a janela."
+    ],
+    "bingx": {
+      "authorized": 0,
+      "listed": 1,
+      "members": {
+        "0000-9111700622f57ed9": {
+          "authorized": false,
+          "pair": "VIRTUAL-USDT",
+          "reason": "Conta, margem e proteções não homologadas."
+        }
+      },
+      "status": "ready",
+      "updatedAt": 1797356129191
+    },
+    "instrumentsHash": "fb43c40bcf06662c7fbdcb3c4acac98972891886ee93223035955690f74a36b7",
+    "live": "Sem homologação de instrumentos, proteções e autorização independente.",
+    "native": {
+      "absolute": 1,
+      "adjusted": 1,
+      "count": 1,
+      "engine": "AlgoMaker.portfolio.run",
+      "margin": {
+        "mediana": 0.37,
+        "p95": 1.66,
+        "pct_tempo_acima": 0.0,
+        "pico": 1.84,
+        "viavel": true
+      },
+      "metrics": {
+        "avg_bars_in_trade": 26.57,
+        "avg_trade_pct": 1.9561,
+        "cagr_pct": 2.1468,
+        "calmar": null,
+        "expectancy": 1.227056,
+        "final_equity": 7073.6234,
+        "max_drawdown_pct": -0.2297,
+        "profit_factor": 2.0492,
+        "sharpe": 3.3078,
+        "sortino": 5.8688,
+        "total_commission": 4.31,
+        "total_return_pct": 1.0518,
+        "total_slippage": 1.2225,
+        "total_trades": 60,
+        "win_rate_pct": 53.3333
+      },
+      "publishedTrades": 60,
+      "stats": {
+        "actual_drawdown_pct": 0.03,
+        "ahpr": 2.15,
+        "annual_pct_over_maxdd": 0.0,
+        "annual_return_pct": 2.15,
+        "avg_bars_in_trade": 26.57,
+        "avg_bars_loss": 11.89,
+        "avg_bars_win": 39.41,
+        "avg_consec_losses": 2.15,
+        "avg_consec_wins": 2.29,
+        "avg_daily_profit": 0.41,
+        "avg_loss": 2.51,
+        "avg_mae": -2.21,
+        "avg_mfe": 3.71,
+        "avg_monthly_profit": 12.46,
+        "avg_win": 4.49,
+        "cagr_pct": 2.15,
+        "dep_top5_pct": 53.8,
+        "deviation": 4.41,
+        "equity_angle": 0.53,
+        "equity_slope": 0.0301,
+        "excursao": {
+          "barras_totais": 1654,
+          "fracao_submerso_mediana": 0.6283,
+          "leitura": "perfil sem assimetria marcante",
+          "mae_barras": [
+            1297,
+            173,
+            110,
+            51,
+            23
+          ],
+          "mae_pct": [
+            78.42,
+            10.46,
+            6.65,
+            3.08,
+            1.39
+          ],
+          "mae_rotulos": [
+            "-0a0.25",
+            "-0.25a0.5",
+            "-0.5a0.75",
+            "-0.75a1",
+            "-1+"
+          ],
+          "mfe_barras": [
+            630,
+            290,
+            220,
+            99,
+            115,
+            300
+          ],
+          "mfe_pct": [
+            38.09,
+            17.53,
+            13.3,
+            5.99,
+            6.95,
+            18.14
+          ],
+          "mfe_rotulos": [
+            "+0a0.5",
+            "+0.5a1",
+            "+1a1.5",
+            "+1.5a2",
+            "+2a3",
+            "+3+"
+          ],
+          "posicao_do_melhor_mediana": 0.392,
+          "posicao_do_pior_mediana": 0.515,
+          "trades": 60,
+          "unidade": "R"
+        },
+        "expectancy_money": 1.23,
+        "exposure_pct": 73.8,
+        "final_equity": 7073.62,
+        "gross_loss": 70.17,
+        "gross_profit": 143.8,
+        "largest_loss": -2.89,
+        "largest_mae": -5.59,
+        "largest_mfe": 14.9,
+        "largest_win": 13.95,
+        "max_consec_losses": 4,
+        "max_consec_wins": 7,
+        "max_dd_money": 16.19,
+        "max_dd_pct": 0.23,
+        "monthly_table": [
+          {
+            "months": [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              11.07,
+              8.51,
+              -8.08,
+              32.46,
+              0.59,
+              16.47,
+              12.6
+            ],
+            "year": 2026,
+            "ytd": 73.62
+          }
+        ],
+        "n_canceled": 0,
+        "n_long": 16,
+        "n_losses": 28,
+        "n_short": 44,
+        "n_top5": 3,
+        "n_wins": 32,
+        "net_profit": 73.62,
+        "net_sem_top5": 34.05,
+        "payout_ratio": 1.79,
+        "r_expectancy": 0.49,
+        "r_expectancy_score": 379.3,
+        "ret_dd_money": 0.0,
+        "sobrevive_sem_top5": true,
+        "sqn_score": 21.53,
+        "stability": 0.914,
+        "stagnation_days": 55.0,
+        "stagnation_pct": 30.62,
+        "str_quality_number": 2.15,
+        "total_return_pct": 1.05,
+        "trades_per_day": 0.33,
+        "trades_per_month": 10.15,
+        "ulcer_index": 0.09,
+        "ulcer_performance_index": 0.0,
+        "win_loss_ratio": 1.14,
+        "z_probability": 18.92,
+        "z_score": -0.88
+      },
+      "tradeHash": "1361ee3e165131aa6740aa60a46665b58baae792eb2478176997087e032912d0",
+      "window": {
+        "end": 1797206399999,
+        "start": 1781654400000
+      }
+    },
+    "paper": {
+      "admitted": 38,
+      "byMember": {
+        "0000-9111700622f57ed9": 38
+      },
+      "capital": 7000.0,
+      "cash": "7047.4344729229435632392550",
+      "closed": 37,
+      "coldByMember": {
+        "0000-9111700622f57ed9": 22
+      },
+      "coldExcluded": 22,
+      "contracts": {
+        "VIRTUALUSDT/short": {
+          "average": "0.3476457588",
+          "fee": "0.020841363240060",
+          "funding": "0.007545635853",
+          "margin": "37.8933877092",
+          "members": [
+            "0000-9111700622f57ed9"
+          ],
+          "notional": "37.8933877092",
+          "openPnl": "9.5315877092",
+          "qty": "109"
+        }
+      },
+      "cursor": 1797206400000,
+      "ddPct": "0.2454288455387184261878627780",
+      "equity": "7056.9660606321435632392550",
+      "fees": "2.7718624718072903207450",
+      "first": {
+        "0000-9111700622f57ed9": {
+          "lot": "1",
+          "margin": "69.47665995",
+          "minQty": "1",
+          "minValue": "5",
+          "nominal": "69.47665995",
+          "price": "0.63740055",
+          "qty": "109",
+          "reason": null,
+          "requested": "109.4080660533",
+          "rounding": "0.4080660533"
+        }
+      },
+      "funding": "-0.345543172977",
+      "gross": "28.3618",
+      "health": {
+        "0000-9111700622f57ed9": {
+          "count": 37,
+          "dd": "2.6556010281562252897935",
+          "expectancy": "1.282779997892881709169054054",
+          "fees": "2.7510211085672303207450",
+          "funding": "-0.353088808830",
+          "identity": "3b666496090fdcd60c818d184b5538fbccb81c7bde2e20db2905e018417f2f83",
+          "known": 37,
+          "maxDD": "14.049099823218030512235",
+          "mode": "observe",
+          "net": "47.4628599220366232392550",
+          "peak": "50.1184609501928485290485",
+          "pf": "2.056782120961726027041474247",
+          "reasons": {},
+          "streak": 0,
+          "win": "51.35135135135135135135135135"
+        }
+      },
+      "members": 1,
+      "mode": "running",
+      "net": {
+        "VIRTUALUSDT": "-28.3618"
+      },
+      "openPnl": "9.5315877092000000000000",
+      "opportunityHash": "eba88eb9eb13be10ad8c878925fed390056c1265f7dec5eb948a4d0a3e585c37",
+      "peakMargin": "91.995510891245480",
+      "positions": {
+        "0000-9111700622f57ed9": {
+          "entry": "0.3476457588",
+          "event": "0000-9111700622f57ed9/1796313600000/short",
+          "fee": "0.020841363240060",
+          "funding": "0.007545635853",
+          "margin": "37.8933877092",
+          "mark": "0.2602",
+          "qty": "109",
+          "reserve": "0.020841363240060",
+          "side": "short",
+          "signed": "-109",
+          "symbol": "VIRTUALUSDT"
+        }
+      },
+      "recent": [
+        {
+          "at": 1791093600000,
+          "event": "0000-9111700622f57ed9/1791014400000/long",
+          "execution": "taker",
+          "fee": "0.047455010863259994005",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.7915764947999999,
+          "reason": "signal"
+        },
+        {
+          "at": 1791115200000,
+          "event": "0000-9111700622f57ed9/1791115200000/short",
+          "execution": "taker",
+          "fee": "0.047077384782120",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.7852774776,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1791129600000,
+          "event": "0000-9111700622f57ed9/1791115200000/short",
+          "execution": "taker",
+          "fee": "0.048607763114108691955",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.8108050561152409,
+          "reason": "sl"
+        },
+        {
+          "at": 1791216000000,
+          "event": "0000-9111700622f57ed9/1791216000000/short",
+          "execution": "taker",
+          "fee": "0.050218274726840",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.8376693032,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1791252000000,
+          "event": "0000-9111700622f57ed9/1791216000000/short",
+          "execution": "taker",
+          "fee": "0.051749143037660074270",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.8632050548400346,
+          "reason": "sl"
+        },
+        {
+          "at": 1791266400000,
+          "event": "0000-9111700622f57ed9/1791266400000/long",
+          "execution": "taker",
+          "fee": "0.050569717645480",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.8435315704,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1791309600000,
+          "event": "0000-9111700622f57ed9/1791266400000/long",
+          "execution": "taker",
+          "fee": "0.049039269622136176460",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.8180028293934308,
+          "reason": "sl"
+        },
+        {
+          "at": 1791410400000,
+          "event": "0000-9111700622f57ed9/1791410400000/long",
+          "execution": "taker",
+          "fee": "0.04589888410910",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.765619418,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1791453600000,
+          "event": "0000-9111700622f57ed9/1791410400000/long",
+          "execution": "taker",
+          "fee": "0.045800648983979994005",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.7639808003999999,
+          "reason": "signal"
+        },
+        {
+          "at": 1791460800000,
+          "event": "0000-9111700622f57ed9/1791460800000/short",
+          "execution": "taker",
+          "fee": "0.044865574878300005995",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.7483832340000001,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1791842400000,
+          "event": "0000-9111700622f57ed9/1791460800000/short",
+          "execution": "taker",
+          "fee": "0.041887603446920005995",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.6987089816000001,
+          "reason": "signal"
+        },
+        {
+          "at": 1791892800000,
+          "event": "0000-9111700622f57ed9/1791892800000/long",
+          "execution": "taker",
+          "fee": "0.041240042443160",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6879072968,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1791943200000,
+          "event": "0000-9111700622f57ed9/1791892800000/long",
+          "execution": "taker",
+          "fee": "0.042270144828560005995",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.7050899888000001,
+          "reason": "signal"
+        },
+        {
+          "at": 1791964800000,
+          "event": "0000-9111700622f57ed9/1791964800000/short",
+          "execution": "taker",
+          "fee": "0.041880530617860",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6985910028,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1792036800000,
+          "event": "0000-9111700622f57ed9/1791964800000/short",
+          "execution": "taker",
+          "fee": "0.03873374152120",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.646100776,
+          "reason": "signal"
+        },
+        {
+          "at": 1792231200000,
+          "event": "0000-9111700622f57ed9/1792231200000/long",
+          "execution": "taker",
+          "fee": "0.040004879787840",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6673040832,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1792274400000,
+          "event": "0000-9111700622f57ed9/1792231200000/long",
+          "execution": "taker",
+          "fee": "0.03847607987920196830",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.641802833681434,
+          "reason": "sl"
+        },
+        {
+          "at": 1792274400000,
+          "event": "0000-9111700622f57ed9/1792274400000/short",
+          "execution": "taker",
+          "fee": "0.038763616932260",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6465991148,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1792512000000,
+          "event": "0000-9111700622f57ed9/1792274400000/short",
+          "execution": "taker",
+          "fee": "0.040292698316464113795",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.6721050594906441,
+          "reason": "sl"
+        },
+        {
+          "at": 1792720800000,
+          "event": "0000-9111700622f57ed9/1792720800000/short",
+          "execution": "taker",
+          "fee": "0.039231153985099994005",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6543978979999999,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1792836000000,
+          "event": "0000-9111700622f57ed9/1792720800000/short",
+          "execution": "taker",
+          "fee": "0.037618497570279994005",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.6274978743999999,
+          "reason": "signal"
+        },
+        {
+          "at": 1792879200000,
+          "event": "0000-9111700622f57ed9/1792879200000/long",
+          "execution": "taker",
+          "fee": "0.037276729262740",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6217969852,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1792944000000,
+          "event": "0000-9111700622f57ed9/1792879200000/long",
+          "execution": "taker",
+          "fee": "0.037396970162420",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.6238026716,
+          "reason": "signal"
+        },
+        {
+          "at": 1792994400000,
+          "event": "0000-9111700622f57ed9/1792994400000/short",
+          "execution": "taker",
+          "fee": "0.037121243182540",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6192033892,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1793260800000,
+          "event": "0000-9111700622f57ed9/1792994400000/short",
+          "execution": "taker",
+          "fee": "0.036065550348300005995",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.6015938340000001,
+          "reason": "signal"
+        },
+        {
+          "at": 1793275200000,
+          "event": "0000-9111700622f57ed9/1793275200000/short",
+          "execution": "taker",
+          "fee": "0.036617741741020",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.6108046996,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1793894400000,
+          "event": "0000-9111700622f57ed9/1793275200000/short",
+          "execution": "taker",
+          "fee": "0.033241464859680",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.5544864864,
+          "reason": "signal"
+        },
+        {
+          "at": 1793952000000,
+          "event": "0000-9111700622f57ed9/1793952000000/short",
+          "execution": "taker",
+          "fee": "0.03425608021770",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.571410846,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1794182400000,
+          "event": "0000-9111700622f57ed9/1793952000000/short",
+          "execution": "taker",
+          "fee": "0.032150204649640",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.5362836472,
+          "reason": "signal"
+        },
+        {
+          "at": 1794218400000,
+          "event": "0000-9111700622f57ed9/1794218400000/long",
+          "execution": "taker",
+          "fee": "0.032060265621340",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.5347834132,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1794304800000,
+          "event": "0000-9111700622f57ed9/1794218400000/long",
+          "execution": "taker",
+          "fee": "0.032505813301940",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.5422154012,
+          "reason": "signal"
+        },
+        {
+          "at": 1794556800000,
+          "event": "0000-9111700622f57ed9/1794556800000/short",
+          "execution": "taker",
+          "fee": "0.030905398005680",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.5155195664,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1795161600000,
+          "event": "0000-9111700622f57ed9/1794556800000/short",
+          "execution": "taker",
+          "fee": "0.0244034563453999982015",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.40706349199999997,
+          "reason": "signal"
+        },
+        {
+          "at": 1795168800000,
+          "event": "0000-9111700622f57ed9/1795168800000/long",
+          "execution": "taker",
+          "fee": "0.0242535579649000035970",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.40456310200000006,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1795190400000,
+          "event": "0000-9111700622f57ed9/1795168800000/long",
+          "execution": "taker",
+          "fee": "0.0227272152624663493380",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.37910284007450124,
+          "reason": "sl"
+        },
+        {
+          "at": 1795233600000,
+          "event": "0000-9111700622f57ed9/1795233600000/long",
+          "execution": "taker",
+          "fee": "0.021501423698920",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.3586559416,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1795327200000,
+          "event": "0000-9111700622f57ed9/1795233600000/long",
+          "execution": "taker",
+          "fee": "0.022130087167759994005",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.3691424047999999,
+          "reason": "signal"
+        },
+        {
+          "at": 1795384800000,
+          "event": "0000-9111700622f57ed9/1795384800000/short",
+          "execution": "taker",
+          "fee": "0.022741481775320",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.3793408136,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1795449600000,
+          "event": "0000-9111700622f57ed9/1795384800000/short",
+          "execution": "taker",
+          "fee": "0.0242680637064396281575",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.40480506599565685,
+          "reason": "sl"
+        },
+        {
+          "at": 1795507200000,
+          "event": "0000-9111700622f57ed9/1795507200000/long",
+          "execution": "taker",
+          "fee": "0.0219870944517400029975",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.36675720520000005,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1795615200000,
+          "event": "0000-9111700622f57ed9/1795507200000/long",
+          "execution": "taker",
+          "fee": "0.02046110531761439990",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.341302840994402,
+          "reason": "sl"
+        },
+        {
+          "at": 1795615200000,
+          "event": "0000-9111700622f57ed9/1795615200000/long",
+          "execution": "taker",
+          "fee": "0.0202602651083799982015",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.33795271239999997,
+          "qty": 109.0,
+          "side": "long"
+        },
+        {
+          "at": 1795636800000,
+          "event": "0000-9111700622f57ed9/1795615200000/long",
+          "execution": "taker",
+          "fee": "0.021207001191640",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.3537448072,
+          "reason": "signal"
+        },
+        {
+          "at": 1795701600000,
+          "event": "0000-9111700622f57ed9/1795701600000/short",
+          "execution": "taker",
+          "fee": "0.021530680689760",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.3591439648,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1795752000000,
+          "event": "0000-9111700622f57ed9/1795701600000/short",
+          "execution": "taker",
+          "fee": "0.0224727652045600041965",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.37485846880000007,
+          "reason": "signal"
+        },
+        {
+          "at": 1795802400000,
+          "event": "0000-9111700622f57ed9/1795802400000/short",
+          "execution": "taker",
+          "fee": "0.0223878319532999982015",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.37344173399999997,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1795867200000,
+          "event": "0000-9111700622f57ed9/1795802400000/short",
+          "execution": "taker",
+          "fee": "0.021477439958040",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.3582558792,
+          "reason": "signal"
+        },
+        {
+          "at": 1795910400000,
+          "event": "0000-9111700622f57ed9/1795910400000/short",
+          "execution": "taker",
+          "fee": "0.0213928171998199976020",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.35684432359999996,
+          "qty": 109.0,
+          "side": "short"
+        },
+        {
+          "at": 1796299200000,
+          "event": "0000-9111700622f57ed9/1795910400000/short",
+          "execution": "taker",
+          "fee": "0.0196606715863800035970",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "close",
+          "price": 0.32795115240000006,
+          "reason": "signal"
+        },
+        {
+          "at": 1796313600000,
+          "event": "0000-9111700622f57ed9/1796313600000/short",
+          "execution": "taker",
+          "fee": "0.020841363240060",
+          "filled": "109",
+          "key": "0000-9111700622f57ed9",
+          "kind": "open",
+          "price": 0.3476457588,
+          "qty": 109.0,
+          "side": "short"
+        }
+      ],
+      "rejected": {},
+      "scope": "6715dc48f1a2d205e07b70d52bbead23ae22b2b4d36516a5513ede665eac3773",
+      "sizing": "original"
+    },
+    "replay": {
+      "count": 60,
+      "matched": 1,
+      "net": 73.62338973331494
+    }
+  },
+  "revision": "7553d16a74da5b13f1edfa63a57665878a89cd3bc44128272dd2919092fe4c4a",
+  "schema": 1,
+  "scope": "isolated",
+  "source": "0379fe25130ea1d55bef8c1d0bc0c0fe2bfdcee7dabb8db7624dec8318bd31b3",
+  "start": 1781654400000
+}

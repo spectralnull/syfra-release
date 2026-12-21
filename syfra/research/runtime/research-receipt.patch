@@ -1,0 +1,95 @@
+diff --git a/ops/control.py b/ops/control.py
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -1,6 +1,7 @@
+ """Loopback Syfra controller adapter and persistent systemd worker supervisor."""
+ import argparse
+ from datetime import date, datetime, timezone
++import gzip
+ import hashlib
+ import json
+ import os
+@@ -116,6 +117,33 @@
+             (data.get("status") == "completed" or
+              (data.get("status") == "completed_with_errors" and
+               data.get("applied_revision") == policy["revision"])))
++
++
++def observed_campaign(root, accepted):
++    # The controller can accept before the Factory has pinned a catalog. Recover the
++    # resulting identity from the same dated catalog even after another campaign starts.
++    try:
++        selected = accepted["researchProfile"]
++        period = accepted["periodEnd"]
++        if date.fromisoformat(period).isoformat() != period:
++            return None
++        current = read_json(root / "factory.json")
++        if snapshot_matches(accepted, current):
++            return current["campaign_id"]
++        dated = root / "catalogs" / (period + ".json.gz")
++        pinned = dated if dated.is_file() else root / "catalog.json.gz"
++        with gzip.open(pinned, "rt") as stream:
++            catalog = json.load(stream)
++        captured = datetime.fromtimestamp(catalog["available_at_ms"] / 1000, timezone.utc).date()
++        if captured.isoformat() != period:
++            return None
++        ident = campaign_id(catalog["snapshot_id"], selected)
++        # A dated capture alone does not prove that this profile has started.
++        if (root / "campaigns" / ident / "catalog.json.gz").is_file():
++            return ident
++    except (OSError, EOFError, ValueError, TypeError, KeyError, OverflowError):
++        pass
++    return None
+
+
+ def projection(root, policy, unavailable=None):
+@@ -239,7 +267,10 @@
+     if verb == "receipt":
+         if set(obj) != {"requestId"}:
+             return 400, {"error": "Expected a requestId."}
+-        return gate.research_receipt(obj["requestId"])
++        code, body = gate.research_receipt(obj["requestId"])
++        if code == 200 and body.get("campaignId") is None:
++            body["campaignId"] = observed_campaign(root, body)
++        return code, body
+     fields = {"requestId", "expectedRevision", "periodEnd" if verb == "period" else "action"}
+     if verb == "research":
+         fields = {"requestId", "expectedRevision", "periodEnd", "profile"}
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -1,6 +1,8 @@
+ import concurrent.futures
+ from datetime import datetime, timezone
+ import fcntl
++import gzip
++import json
+ from pathlib import Path
+ from tempfile import TemporaryDirectory
+ import unittest
+@@ -140,3 +142,25 @@
+             self.assertEqual(ControlGate(self.root).policy()["revision"], 0)
+             atomic_json(monitor / "status.json", {"research_protocol": 1})
+             self.assertEqual(self.request("research", self.selection())[0], 202)
++
++    def test_original_receipt_finds_its_campaign_after_a_profile_switch(self):
++        command = self.selection()
++        accepted = self.request("research", command)[1]
++        self.assertIsNone(accepted["campaignId"])
++        lookup = {"requestId": command["requestId"]}
++        atomic_json(self.root / "factory.json", self.status("running", self.profile))
++        expected = campaign_id(CATALOG, self.profile)
++        self.assertEqual(self.request("receipt", lookup)[1]["campaignId"], expected)
++        atomic_json(self.root / "factory.json", self.status("completed", DEFAULT_PROFILE))
++        self.assertIsNone(self.request("receipt", lookup)[1]["campaignId"])
++        target = self.root / "catalogs" / (self.today + ".json.gz")
++        target.parent.mkdir()
++        with gzip.open(target, "wt") as stream:
++            json.dump({"available_at_ms": int(datetime.now(timezone.utc).timestamp() * 1000),
++                       "snapshot_id": CATALOG}, stream)
++        self.assertIsNone(self.request("receipt", lookup)[1]["campaignId"])
++        dest = self.root / "campaigns" / expected / "catalog.json.gz"
++        dest.parent.mkdir(parents=True)
++        dest.write_bytes(target.read_bytes())
++        recovered = self.request("receipt", lookup)[1]
++        self.assertEqual((recovered["revision"], recovered["campaignId"]), (accepted["revision"], expected))

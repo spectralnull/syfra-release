@@ -1,0 +1,1100 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index 4ca60a6..25a14e4 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from factory.candidates import sweep_risk, sweep_strategy
+ from sweep_bracket import EXIT_MODE
+ from ops.control_state import ControlGate, atomic_json
+-from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, PRESET, SMA_PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, MSS_PRESET, PRESET, SMA_PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile, sweep_minutes
+
+
+ def utc():
+@@ -68,6 +68,8 @@ def published_execution_policy(proposed, report):
+     recorded = report["profile"].get("execution_policy")
+     if recorded == proposed:
+         return proposed
++    if proposed.get("preset") == MSS_PRESET:
++        raise ValueError("The published MSS execution policy changed.")
+     legacy = {**proposed, "limits": {**proposed["limits"], "maxLeverage": "1"}}
+     if "livePolicyVersion" not in (report["profile"].get("research_profile") or {}) and (recorded is None or recorded == legacy):
+         return legacy
+@@ -79,6 +81,9 @@ def campaign_profile(snapshot, requested=None):
+
+     end = snapshot.available_at_ms // DAY * DAY
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
++    if effective["preset"] == MSS_PRESET:
++        from factory.mss_research import describe
++        return describe(snapshot, effective)
+     from research_profile import SMA_PRESET
+     if effective["preset"] == SMA_PRESET:
+         from factory.sma_research import describe
+@@ -149,6 +154,9 @@ def directional_frame(tape, bars, rows, start_ms, entry_window_seconds=None):
+
+
+ def run_symbol(state, symbol, profile, data_root):
++    if profile.get("rule_version") == MSS_PRESET:
++        from factory.mss_research import evaluate_symbol
++        return evaluate_symbol(state, symbol, profile, data_root)
+     from research_profile import SMA_PRESET
+     if profile.get("rule_version") == SMA_PRESET:
+         from factory.sma_research import evaluate_symbol
+@@ -310,6 +318,8 @@ def publish_completed_policy(state):
+         profile = report["profile"]
+         selected = profile.get("research_profile")
+         research = normalize_profile(DEFAULT_PROFILE if selected is None else selected)
++        if research["preset"] == MSS_PRESET:
++            raise ValueError("MSS publishes its execution policy when the campaign runs.")
+         if research["preset"] != PRESET:
+             raise ValueError("This campaign is Paper only and has no live execution policy.")
+         ident = campaign_id(profile["catalog_id"], research)
+@@ -452,7 +462,7 @@ def research(state, workers, gate, period_end, error_file):
+     campaign_dir = state / "campaigns" / profile["campaign_id"]
+     if not (campaign_dir / "catalog.json.gz").exists():
+         save(campaign_dir / "catalog.json.gz", wire)
+-    data_root = (state if profile.get("sweep_minutes") == 15 and not period_end and "training_days" not in profile and profile["oos_days"] == 30 and (state / "public_data").is_dir()
++    data_root = (state if profile.get("rule_version") != MSS_PRESET and profile.get("sweep_minutes") == 15 and not period_end and "training_days" not in profile and profile["oos_days"] == 30 and (state / "public_data").is_dir()
+                  else campaign_dir)
+     cache = campaign_dir / "results"
+     cache.mkdir(parents=True, exist_ok=True)
+diff --git a/factory/mss_research.py b/factory/mss_research.py
+new file mode 100644
+index 0000000..85b8218
+--- /dev/null
++++ b/factory/mss_research.py
+@@ -0,0 +1,115 @@
++"""Independent 15m Bybit LAST MSS Factory with the predeclared timer variants."""
++import hashlib
++import inspect
++from importlib.metadata import version
++
++from quantinsight.market_data.bybit_universe import BybitUniverseSnapshot
++from quantinsight.structure_flow.bybit_history import recorded_bybit_klines
++from quantinsight.structure_flow.common import canonical_hash
++
++import mss_signal as mss
++from ledger import simulate
++from market import DAY, capture, load, save
++from research_profile import FEE_BPS, MSS_PARAMETERS, MSS_PRESET, SLIPPAGE_BPS, campaign_id
++
++
++def prepare_model(research):
++    models = [mss.native_strategy("TEMPLATE", hold).model_dump(mode="json") for hold in mss.HOLDS]
++    kernel = hashlib.sha256(inspect.getsource(simulate).encode()).hexdigest()
++    identity = dict(models=models, kernel=kernel, sizing=research["backtestSizing"], feeBps=FEE_BPS,
++                    slippageBps=SLIPPAGE_BPS)
++    return {"engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
++            "ruleHash": mss.rule_hash(), "modelsHash": canonical_hash(identity)}
++
++
++def describe(snapshot, research):
++    from campaign import when
++
++    end = snapshot.available_at_ms // DAY * DAY
++    start = end - research["oosDays"] * DAY
++    ident = campaign_id(snapshot.snapshot_id, research)
++    execution = {"version": 1, "source": "algomaker", "campaignId": ident, "preset": MSS_PRESET,
++                 "sizing": "margin_per_slot", "universe": "bybit_linear_usdt_perpetuals",
++                 "balanceCap": "availableAtAuthorization",
++                 "limits": {"maxPositions": research["maxPositions"], "maxSlippageBps": str(SLIPPAGE_BPS),
++                            "maxSpreadBps": "15", "maxBasisBps": str(SLIPPAGE_BPS), "maxQuoteAgeMs": 1000}}
++    return dict(campaign_id=ident, execution_policy=execution, research_profile=research,
++                catalog_id=snapshot.snapshot_id, catalog_at=when(snapshot.available_at_ms), venue="Bybit Linear",
++                quote="USDT", timeframe="15m", sweep_minutes=15, source=mss.SOURCE, rule_version=MSS_PRESET,
++                strategy_parameters=dict(MSS_PARAMETERS), entry_rule_parameters=dict(MSS_PARAMETERS),
++                entry_rule_description="Closed, valid 15m QI_MSS reversal pulses in both directions.",
++                entry_window_seconds=research["entryWindowSeconds"], initial_equity=research["initialCapitalUsdt"],
++                backtest_sizing=research["backtestSizing"], fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
++                profit_factor_strictly_above=research["minProfitFactorExclusive"],
++                max_drawdown_pct=research["maxDrawdownPctInclusive"],
++                drawdown_comparison=research.get("drawdownComparison", "lte"),
++                warmup_bars=mss.WARMUP_BARS, history_start_ms=start - mss.WARMUP_BARS * mss.STEP_MS, history_end_ms=end,
++                oos_days=research["oosDays"], oos_start=when(start), oos_end_exclusive=when(end),
++                holdings_bars=list(mss.HOLDS), symbols=research.get("symbols"), cohort="snapshot_cohort",
++                perspective="reconciled", variants_predeclared=True)
++
++
++def evaluate_symbol(state, symbol, profile, data_root):
++    from campaign import table
++
++    folder = state / "campaigns" / profile["campaign_id"]
++    wire = load(folder / "catalog.json.gz")
++    snapshot = BybitUniverseSnapshot.from_dict(wire)
++    end = snapshot.available_at_ms // DAY * DAY
++    start = end - profile["oos_days"] * DAY
++    anchor = profile["history_start_ms"]
++    if symbol not in {member.symbol for member in snapshot.members}:
++        return dict(symbol=symbol, status="unavailable", reason="contract_missing_in_pinned_catalog", strategies=[])
++    contract = snapshot.contract_at(symbol, decision_at_ms=snapshot.available_at_ms, max_age_ms=DAY)
++    if contract.launch_time_ms > anchor:
++        return dict(symbol=symbol, status="unavailable", reason="insufficient_mss_listing_history", strategies=[])
++    raw = capture(data_root, symbol, anchor, end)
++    try:
++        pages = raw["last"]
++        if any(page["response"]["result"]["symbol"] != symbol for page in pages):
++            raise ValueError("mss_last_contract_mismatch")
++        bars = [bar for page in pages for bar in recorded_bybit_klines(page, sweep_minutes=15)]
++        if any(not bar.closed for bar in bars):
++            raise ValueError("mss_candle_still_open")
++        rows = sorted((bar.raw_payload for bar in bars), key=lambda row: int(row[0]))
++        frame = mss.candle_frame(rows, anchor, end, max(page["received_at_ms"] for page in pages))
++        prices, marks, rates = table(pages), table(raw["mark"]), table(raw["funding"], funding=True)
++        interval = next(int(row["fundingInterval"]) * 60_000 for page in wire["pages"]
++                        for row in page["response"]["result"]["list"] if row["symbol"] == symbol)
++        if interval <= 0:
++            raise ValueError("mss_funding_interval_unavailable")
++    except (ArithmeticError, KeyError, IndexError, StopIteration, TypeError, ValueError) as error:
++        return dict(symbol=symbol, status="unavailable", reason=str(error), strategies=[])
++
++    research = profile["research_profile"]
++    strategies = [mss.native_strategy(symbol, hold) for hold in mss.HOLDS]
++    values = mss.evaluate(strategies[0], frame)
++    directions = {int(stamp): int(direction) for stamp, direction in zip(frame["timestamp"], values["direction"])
++                  if stamp >= start and direction}
++    with (data_root / "public_data" / (symbol + ".json.gz")).open("rb") as stream:
++        history_hash = hashlib.file_digest(stream, "sha256").hexdigest()
++    coverage = {"warmup_bars": (start - anchor) // mss.STEP_MS, "oos_bars": (end - start) // mss.STEP_MS,
++                "valid_oos_bars": int((frame["timestamp"].ge(start) & values["valid"].eq(1)).sum()),
++                "bullish_mss": sum(direction == 1 for direction in directions.values()),
++                "bearish_mss": sum(direction == -1 for direction in directions.values())}
++    candidates, ledgers = [], {}
++    rule_hash = mss.rule_hash()
++    for strategy, hold in zip(strategies, mss.HOLDS):
++        verdict = simulate(raw, (prices, marks, rates, interval), directions, contract, hold, start, end,
++                           profile=research, use_available_equity=True)
++        ledgers[strategy.name] = {key: verdict.pop(key) for key in ("equity", "trade_ledger", "funding_ledger")}
++        row = dict(id=strategy.name, strategy_id=strategy.name, campaign_id=profile["campaign_id"], symbol=symbol,
++                   hold_bars=hold, timeframe="15m", sweep_minutes=15, preset=MSS_PRESET, rule_version=MSS_PRESET,
++                   source=mss.SOURCE, zone_source=None, strategy_parameters=dict(MSS_PARAMETERS), rule_hash=rule_hash,
++                   backtest_sizing=research["backtestSizing"], fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
++                   tick_size=str(contract.tick_size), quantity_step=str(contract.quantity_step),
++                   minimum_quantity=str(contract.minimum_quantity), minimum_notional_usdt=str(contract.minimum_notional),
++                   listing_version=[contract.symbol_id, contract.launch_time_ms], history_start_ms=anchor,
++                   history_end_ms=end, history_sha256=history_hash, **verdict)
++        if verdict["outcome"] == "PASS":
++            row["strategy_def"] = strategy.model_dump(mode="json")
++        candidates.append(row)
++    save(folder / "evidence" / (symbol + ".json.gz"),
++         dict(campaign_id=profile["campaign_id"], rule_version=MSS_PRESET, history_sha256=history_hash,
++              history_coverage=coverage, decisions=sorted(directions.items()), accounting=ledgers))
++    return dict(symbol=symbol, status="evaluated", bars=len(rows), coverage=coverage, strategies=candidates)
+diff --git a/factory/prepare_research.py b/factory/prepare_research.py
+index da326f7..a7befa7 100644
+--- a/factory/prepare_research.py
++++ b/factory/prepare_research.py
+@@ -14,7 +14,10 @@ from sweep_bracket import EXIT_MODE
+
+ def prepare(profile):
+     normalized = normalize_profile(profile)
+-    from research_profile import SMA_PRESET
++    from research_profile import MSS_PRESET, SMA_PRESET
++    if normalized["preset"] == MSS_PRESET:
++        from factory.mss_research import prepare_model
++        return {"profile": normalized, "model": prepare_model(normalized)}
+     if normalized["preset"] == SMA_PRESET:
+         from factory.sma_research import prepare_model
+         return {"profile": normalized, "model": prepare_model(normalized)}
+diff --git a/factory/test_mss_research.py b/factory/test_mss_research.py
+new file mode 100644
+index 0000000..5326f8f
+--- /dev/null
++++ b/factory/test_mss_research.py
+@@ -0,0 +1,69 @@
++from decimal import Decimal
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest import TestCase
++from unittest.mock import patch
++from urllib.parse import urlencode
++
++import campaign
++import mss_signal as mss
++from market import DAY, load, save
++from prepare_research import prepare
++from research_profile import DEFAULT_PROFILE, MSS_DEFAULTS, MSS_PRESET, SELECTED_UNIVERSE, capabilities
++from test_mss_signal import FIRST, rows
++from test_sma_research import catalog
++
++
++class MssResearchTest(TestCase):
++    def test_pinned_bybit_history_evaluates_compounding_for_each_timed_strategy(self):
++        history = rows(7 * DAY // mss.STEP_MS)
++        cut = FIRST + len(history) * mss.STEP_MS
++        symbol = "BTCUSDT"
++        snapshot = catalog(symbol, cut)
++        request = {**DEFAULT_PROFILE, **MSS_DEFAULTS, "oosDays": 3, "minProfitFactorExclusive": 0.000001,
++                   "maxDrawdownPctInclusive": 98, "drawdownComparison": "lt", "symbolUniverse": SELECTED_UNIVERSE,
++                   "symbols": [symbol]}
++        request.pop("fixedQuoteUsdt")
++        prepared = prepare(request)
++        profile = campaign.campaign_profile(snapshot, prepared["profile"])
++        self.assertEqual(profile["execution_policy"]["sizing"], "margin_per_slot")
++        self.assertEqual(profile["execution_policy"]["limits"]["maxPositions"], 5)
++        self.assertNotIn("fixed_quote_usdt", profile)
++        self.assertNotIn("fixedQuoteUsdt", profile["research_profile"])
++        self.assertEqual(profile["initial_equity"], 100)
++        self.assertEqual(profile["max_drawdown_pct"], 98)
++        self.assertEqual(profile["oos_days"], 3)
++        self.assertEqual(profile["drawdown_comparison"], "lt")
++        self.assertEqual(prepared["model"]["ruleHash"], mss.rule_hash())
++        self.assertEqual(capabilities()["registeredStrategies"][MSS_PRESET]["destinations"], ["paper", "bingx"])
++
++        def endpoint(route, **params):
++            if route == "funding/history":
++                hour8 = 8 * 3_600_000
++                items = [{"symbol": symbol, "fundingRate": "0", "fundingRateTimestamp": str(stamp)}
++                         for stamp in range(params["startTime"], params["endTime"] + 1, hour8)]
++            else:
++                items = [row for row in reversed(history) if params["start"] <= int(row[0]) <= params["end"]]
++            return {"kind": "recorded_bybit_rest_response", "received_at_ms": cut + 1000,
++                    "url": "https://api.bybit.com/v5/market/" + route + "?" + urlencode(dict(category="linear", **params)),
++                    "response": {"retCode": 0, "time": cut + 1000,
++                                 "result": {"category": "linear", "symbol": symbol, "list": items}}}
++
++        with TemporaryDirectory() as folder, patch("market.page", side_effect=endpoint):
++            state = Path(folder)
++            archive = state / "campaigns" / profile["campaign_id"]
++            save(archive / "catalog.json.gz", snapshot.to_dict())
++            result = campaign.run_symbol(state, symbol, profile, archive)
++            self.assertEqual(result["status"], "evaluated", result)
++            self.assertEqual([row["hold_bars"] for row in result["strategies"]], [8, 16])
++            self.assertGreater(result["coverage"]["bullish_mss"], 0)
++            self.assertGreater(result["coverage"]["bearish_mss"], 0)
++            evidence = load(archive / "evidence" / (symbol + ".json.gz"))
++            for row in result["strategies"]:
++                with self.subTest(hold=row["hold_bars"]):
++                    self.assertTrue(row["ledger_complete"], row)
++                    self.assertGreater(row["trades"], 2)
++                    ledger = evidence["accounting"][row["strategy_id"]]
++                    self.assertEqual(Decimal(ledger["equity"][0]), Decimal(100))
++                    self.assertEqual(row["history_sha256"], evidence["history_sha256"])
++                    self.assertNotIn("fixed_quote_usdt", row)
+diff --git a/monitor/market.py b/monitor/market.py
+index fd7efb0..2a82c0c 100644
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -180,6 +180,7 @@ class Feed:
+         self.db = db
+         self.catalog = None
+         self._sma = None
++        self._mss = None
+         self._open_interval(sweep_minutes)
+
+     def _open_interval(self, minutes):
+@@ -248,7 +249,7 @@ class Feed:
+
+     @property
+     def collecting(self):
+-        return bool(self.requests or (self._sma and self._sma.jobs))
++        return bool(self.requests or (self._sma and self._sma.jobs) or (self._mss and self._mss.jobs))
+
+     @property
+     def sma_history(self):
+@@ -257,11 +258,21 @@ class Feed:
+             self._sma = SmaHistory(self.db)
+         return self._sma
+
++    @property
++    def mss_history(self):
++        if self._mss is None:
++            from mss_market import MssHistory
++            self._mss = MssHistory(self.db)
++        return self._mss
++
+     def close(self):
+         self._close_interval()
+         if self._sma is not None:
+             self._sma.close()
+             self._sma = None
++        if self._mss is not None:
++            self._mss.close()
++            self._mss = None
+
+     def _close_interval(self):
+         self.candles.close()
+@@ -350,7 +361,9 @@ class Feed:
+         return frame
+
+     def signals(self, spec):
+-        from research_profile import SMA_PRESET
++        from research_profile import MSS_PRESET, SMA_PRESET
++        if spec.get("preset") == MSS_PRESET:
++            return self.mss_history.signal(spec, milliseconds(), milliseconds, self.update_catalog)
+         if spec.get("preset") == SMA_PRESET:
+             return self.sma_history.signal(spec, milliseconds(), milliseconds)
+         import pandas as pd
+diff --git a/monitor/mss_market.py b/monitor/mss_market.py
+new file mode 100644
+index 0000000..55e2674
+--- /dev/null
++++ b/monitor/mss_market.py
+@@ -0,0 +1,116 @@
++"""Authorize MSS signals from the approved Factory seed plus observed closed candles."""
++import gzip
++import hashlib
++import json
++from decimal import Decimal
++from functools import lru_cache
++from itertools import chain
++from math import isfinite
++
++import mss_signal as mss
++from market import DAY, CapturePending
++from research_profile import FEE_BPS, MSS_PARAMETERS, MSS_PRESET, SLIPPAGE_BPS
++from sma_market import ClosedHistory
++
++
++@lru_cache(maxsize=8)
++def factory_seed(path, expected_hash, symbol, anchor, cut):
++    with path.open("rb") as handle:
++        if hashlib.file_digest(handle, "sha256").hexdigest() != expected_hash:
++            raise ValueError("factory_mss_history_digest_mismatch")
++        handle.seek(0)
++        with gzip.open(handle, "rt", encoding="utf-8") as stream:
++            raw = json.load(stream)
++    if (raw["symbol"], raw["from_ms"], raw["to_ms"]) != (symbol, anchor, cut):
++        raise ValueError("factory_mss_history_identity_mismatch")
++    rows, received = [], 0
++    for page in raw["last"]:
++        result = page["response"]["result"]
++        if result["symbol"] != symbol or result["category"] != "linear":
++            raise ValueError("factory_mss_history_identity_mismatch")
++        rows.extend(result["list"])
++        received = max(received, page["received_at_ms"])
++    return sorted(rows, key=lambda row: int(row[0])), received
++
++
++def matches_approval(row, research):
++    hold = row["hold_bars"]
++    if hold not in mss.HOLDS:
++        return False
++    strategy = mss.native_strategy(row["symbol"], hold)
++    return (row["rule_version"] == row["preset"] == MSS_PRESET and row["source"] == mss.SOURCE
++            and row["zone_source"] is None and row.get("exit_mode") is None and row["timeframe"] == "15m"
++            and row["sweep_minutes"] == 15 and row["backtest_sizing"] == research["backtestSizing"]
++            and row["strategy_parameters"] == MSS_PARAMETERS and row["rule_hash"] == mss.rule_hash()
++            and row["strategy_id"] == strategy.name and row["strategy_def"] == strategy.model_dump(mode="json")
++            and row["fee_bps"] == FEE_BPS and row["slippage_bps"] == SLIPPAGE_BPS)
++
++
++def verify_listing(spec, catalog, now):
++    member = catalog.contract_at(spec["symbol"], decision_at_ms=now, max_age_ms=DAY)
++    listing = [member.symbol_id, member.launch_time_ms]
++    if listing != spec["listing_version"] or any(Decimal(spec[key]) != getattr(member, name) for key, name in (
++        ("tick_size", "tick_size"), ("quantity_step", "quantity_step"), ("minimum_quantity", "minimum_quantity"),
++        ("minimum_notional_usdt", "minimum_notional"),
++    )):
++        raise ValueError("mss_active_listing_changed")
++    return listing
++
++
++class MssHistory(ClosedHistory):
++    minutes = 15
++    step_ms = mss.STEP_MS
++    table = "observed_mss_bars_15m"
++    validate_frame = staticmethod(mss.candle_frame)
++
++    def signal(self, spec, now, clock, catalog):
++        symbol, anchor, cut = spec["symbol"], spec["history_start_ms"], spec["history_end_ms"]
++        end = now // mss.STEP_MS * mss.STEP_MS
++        deadline = end + spec["entry_window_seconds"] * 1000
++        close, listing, direction, valid, features = None, None, 0, False, {}
++        reason = "decision_deadline_missed"
++        if end > cut and now <= deadline:
++            if not self.ensure(symbol, cut, end):
++                if clock() <= deadline:
++                    raise CapturePending(symbol)
++                reason = "mss_history_unavailable_by_deadline"
++            else:
++                try:
++                    active_catalog = catalog()
++                    observed = clock()
++                    listing = verify_listing(spec, active_catalog, observed)
++                    path = self.archive_root / spec["campaign_id"] / "public_data" / f"{symbol}.json.gz"
++                    seed, received = factory_seed(path, spec["history_sha256"], symbol, anchor, cut)
++                    if received > observed:
++                        raise ValueError("factory_mss_history_not_yet_available")
++                    rows = self.rows(symbol, cut, end, observed)
++                    frame = mss.candle_frame(chain(seed, (row for row, _ in rows)), anchor, end, observed)
++                    strategy = mss.native_strategy(symbol, spec["hold_bars"])
++                    last = mss.evaluate(strategy, frame).iloc[-1]
++                    if clock() <= deadline:
++                        valid, direction = last["valid"] == 1, int(last["direction"])
++                        close = str(rows[-1][0][4])
++                        reason = "no_mss_pulse" if valid else "mss_indicator_invalid"
++                        features = {"bar_received_ms": rows[-1][1], "valid": bool(valid),
++                                    "bullish_mss": bool(valid and last["bullish_mss"] == 1),
++                                    "bearish_mss": bool(valid and last["bearish_mss"] == 1)}
++                        if isfinite(last["mss_level"]):
++                            features["mss_level"] = float(last["mss_level"])
++                except (ArithmeticError, EOFError, IndexError, KeyError, OSError, TypeError, ValueError) as error:
++                    reason = str(error) or "mss_history_unavailable"
++        elif end <= cut:
++            reason = "mss_bar_in_factory_period"
++        at = clock()
++        if at > deadline:
++            valid, direction = False, 0
++        receipts = {}
++        side = "long" if direction == 1 else "short" if direction == -1 else None
++        for leg, event in (("long", "bullish_mss"), ("short", "bearish_mss")):
++            outcome = "PASS" if leg == side else "FAIL" if valid else "UNAVAILABLE"
++            why = event if outcome == "PASS" else reason
++            identity = hashlib.sha256(json.dumps([spec["campaign_id"], symbol, end, leg, outcome, why]).encode()).hexdigest()
++            receipts[leg] = dict(id=identity, outcome=outcome, reasons=[why], available_at=at,
++                                 valid_until=deadline + 1, evidence_ids=[identity] if outcome == "PASS" else [],
++                                 features={**features, "evaluated_ms": at, "strategy_id": MSS_PRESET})
++        return dict(bar_end=end, timeframe="15m", sweep_minutes=15, side=side,
++                    bybit_reference_price=close, listing_version=listing, receipts=receipts)
+diff --git a/monitor/paper.py b/monitor/paper.py
+index acc5147..4c1add9 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -22,7 +22,7 @@ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_reco
+ from strategy_rules import RULE_ID, RULE_CONFIG, SOURCE, required_source, rule_hash
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits
+-from research_profile import DEFAULT_PROFILE, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import DEFAULT_PROFILE, MSS_PRESET, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -46,7 +46,7 @@ def matches_campaign(snapshot):
+     try:
+         research = normalize_profile(profile.get("research_profile", DEFAULT_PROFILE))
+         expected = profile_campaign_id(profile["catalog_id"], research)
+-        rule = SMA_PRESET if research["preset"] == SMA_PRESET else RULE_ID
++        rule = research["preset"] if research["preset"] in (MSS_PRESET, SMA_PRESET) else RULE_ID
+         return (profile.get("rule_version") == rule and snapshot.get("campaign_id") == expected and
+                 profile.get("sweep_minutes", 15) == sweep_minutes(research))
+     except (KeyError, ValueError, TypeError):
+@@ -100,7 +100,11 @@ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+         pf = Fraction(str(research["minProfitFactorExclusive"]))
+         dd_fraction = Fraction(str(research["maxDrawdownPctInclusive"])) / 100
+         numerator, denominator = row["max_drawdown_fraction"]
+-        if research.get("preset") == SMA_PRESET:
++        mss = research.get("preset") == MSS_PRESET
++        if mss:
++            from mss_market import matches_approval
++            matches = matches_approval(row, research)
++        elif research.get("preset") == SMA_PRESET:
+             matches = sma_paper.matches_approval(row,research)
+         else:
+             matches = (row["rule_version"] == RULE_ID and row["source"] == SOURCE and
+@@ -111,7 +115,7 @@ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+                 0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
+                 (research.get("drawdownComparison") != "lt" or numerator < dd_fraction * denominator) and
+                 row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and
+-                D(str(row["fixed_quote_usdt"])) == D(str(research.get("fixedQuoteUsdt", DEFAULT_PROFILE["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
++                (mss or D(str(row["fixed_quote_usdt"])) == D(str(research["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+     except (KeyError, ArithmeticError, TypeError, ValueError):
+         return False
+@@ -360,7 +364,13 @@ def entry_definition(spec):
+     definition["indicators"] = [d.model_dump(mode="json") for d in decls_usadas(entry)]
+     listing = {key: spec[key] for key in
+                ("tick_size", "quantity_step", "minimum_quantity", "minimum_notional_usdt")}
+-    signature = (sma.rule_hash(),spec["history_start_ms"]) if spec.get("preset") == SMA_PRESET else rule_hash(spec.get("sweep_minutes", 15))
++    if spec.get("preset") == MSS_PRESET:
++        import mss_signal
++        signature = (mss_signal.rule_hash(), spec["history_start_ms"], spec["history_sha256"])
++    elif spec.get("preset") == SMA_PRESET:
++        signature = (sma.rule_hash(), spec["history_start_ms"])
++    else:
++        signature = rule_hash(spec.get("sweep_minutes", 15))
+     encoded = json.dumps([signature, spec["source"], listing, definition],
+                          sort_keys=True, separators=(",", ":"), allow_nan=False)
+     return hashlib.sha256(encoded.encode()).hexdigest(), definition
+@@ -470,13 +480,17 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+             approved = sorted(({**r, "entry_window_seconds": research["entryWindowSeconds"],
+                                  "max_positions": research.get("maxPositions")}
+                                for r in candidates if approval(r, campaign_id, research) and
+-                                  (research["preset"] != SMA_PRESET or r["history_start_ms"] == snapshot["profile"].get("history_start_ms"))),
++                                  (research["preset"] not in (MSS_PRESET, SMA_PRESET) or
++                                   r["history_start_ms"] == snapshot["profile"].get("history_start_ms")) and
++                                  (research["preset"] != MSS_PRESET or
++                                   r["history_end_ms"] == snapshot["profile"].get("history_end_ms"))),
+                               key=lambda r: (-(Fraction(r["net_gains_usdt"]) / Fraction(r["net_losses_usdt"])), r["strategy_id"]))
+             if len(approved) != len(candidates):
+                 errors.append("Registro do Factory sem comprovação dos critérios OOS.")
+         except (OSError, KeyError, ValueError, TypeError) as e:
+             errors.append(str(e)[:250])
+     canonical = research["preset"] == SMA_PRESET
++    mss = research["preset"] == MSS_PRESET
+     def selected(policy):
+         return ((not canonical or (policy.get("paperEntries",True) and policy.get("paperWalletId") == wallet_id
+                                    and bool(wallet_id))) and (policy["lastCommand"] or {}).get("action") != "reset"
+@@ -507,11 +521,12 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+         return selected(current) and monitor_admits(current, end)
+
+     try:
+-        if canonical and approved:
+-            feed.sma_history.archive_root = root / "campaigns"
++        if (canonical or mss) and approved:
++            history = feed.mss_history if mss else feed.sma_history
++            history.archive_root = root / "campaigns"
+             for row in approved:
+-                feed.sma_history.ensure(row["symbol"],row["history_end_ms"],end)
+-        elif not canonical:
++                history.ensure(row["symbol"], row["history_end_ms"], end)
++        elif not (canonical or mss):
+             feed.prepare((row["symbol"] for row in approved), sweep_minutes=minutes)
+     except Exception as e:
+         errors.append(f"Coleta de entradas: {str(e)[:200]}")
+@@ -532,7 +547,7 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+             st["enrolled"][key] = end
+             with db:
+                 save(db, st)
+-        paper_due = (end > st["enrolled"][key] and st["seen"].get(key, 0) < end and
++        paper_due = (not mss and end > st["enrolled"][key] and st["seen"].get(key, 0) < end and
+                      allows_entries(policy, end, campaign_end, research))
+         publication = definitions.get(spec["strategy_id"])
+         if not paper_due and publication is None:
+@@ -601,20 +616,20 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+         except Exception as e:
+             st = ledger(db)
+             errors.append(f"{spec['symbol']}: {str(e)[:220]}")
+-    if ready and not canonical and hasattr(feed, "warmup"):
++    if ready and not (canonical or mss) and hasattr(feed, "warmup"):
+         try:
+             feed.warmup({spec["symbol"]:spec for spec in approved})
+         except Exception as error:
+             errors.append(f"Aquecimento dos pivôs: {str(error)[:180]}")
+     policy = gate.policy() if gate else policy
+     admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" or policy.get("monitorPaused") else
+-                 "signals_only" if not policy.get("paperEntries", True) else
++                 "signals_only" if mss or not policy.get("paperEntries", True) else
+                  "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     portfolio = portfolio_view(db, st, errors)
+     status = ("degraded" if errors or portfolio["equity_usdt"] is None else
+               "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
+-    return {**portfolio, "rule_version":SMA_PRESET if canonical else RULE_ID, "sma_crossover_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {**portfolio, "rule_version":research["preset"] if canonical or mss else RULE_ID, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":max(policy["resumeAfterMs"], policy.get("monitorResumeAfterMs", 0)), "status":status,
+             "sweep_minutes": minutes, "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
+             "approved_count":len(approved)}
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+index 2eebdc8..b3aa458 100644
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -4,7 +4,7 @@ import json
+ from decimal import Decimal, localcontext
+
+
+-from research_profile import SMA_PRESET
++from research_profile import MSS_PRESET, SMA_PRESET
+
+
+ SWEEP_BRACKET = "sweep_wick_3r"
+@@ -23,6 +23,9 @@ def attach(db, root):
+             PRIMARY KEY (campaign, strategy));
+         CREATE TABLE IF NOT EXISTS live_signals.live_signal_events (
+             seq INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
++        CREATE TABLE IF NOT EXISTS live_signals.mss_emissions (
++            campaign TEXT, symbol TEXT, bar_end INTEGER,
++            PRIMARY KEY(campaign,symbol,bar_end)) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS live_signals.decisions (
+             campaign TEXT, symbol TEXT, bar_end INTEGER, entry_key TEXT,
+             original TEXT NOT NULL, variants TEXT NOT NULL,
+@@ -141,10 +144,10 @@ def record(db, spec, signal, variants):
+                 "listing_version": signal.get("listing_version"),
+                 "zone_source": spec["zone_source"],
+             }
+-            db.execute(
+-                "INSERT INTO live_signals.live_signal_events(payload) VALUES (?)",
+-                (json.dumps(event, allow_nan=False),),
+-            )
++            mss = spec.get("preset") == MSS_PRESET
++            if not mss or db.execute("INSERT OR IGNORE INTO live_signals.mss_emissions VALUES (?,?,?)", key[:3]).rowcount:
++                db.execute("INSERT INTO live_signals.live_signal_events(payload) VALUES (?)",
++                           (json.dumps(event, allow_nan=False),))
+     db.executemany(
+         "INSERT OR REPLACE INTO live_signals.processed VALUES (?,?,?)",
+         ((key[0], v["strategy_id"], key[2]) for v in variants),
+diff --git a/monitor/sma_market.py b/monitor/sma_market.py
+index b2cf3ea..72d7376 100644
+--- a/monitor/sma_market.py
++++ b/monitor/sma_market.py
+@@ -36,14 +36,14 @@ def factory_seed(path, expected_hash, symbol):
+         raise sma.CandleError("factory_sma_history_unavailable") from exc
+
+
+-class SmaHistory:
++class ClosedHistory:
+     def __init__(self, db):
+         self.db = db
+         self.archive_root = None
+-        db.execute("""CREATE TABLE IF NOT EXISTS observed_bars_2h(
++        db.execute(f"""CREATE TABLE IF NOT EXISTS {self.table}(
+             symbol TEXT, opened INTEGER, payload TEXT, received INTEGER, PRIMARY KEY(symbol,opened))""")
+-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sma-klines")
+-        self.candles = CandleRequests(120)
++        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"closed-{self.minutes}m-klines")
++        self.candles = CandleRequests(self.minutes)
+         self.jobs = {}
+         self.cursors = {}
+         self.failures = {}
+@@ -55,11 +55,11 @@ class SmaHistory:
+     def _store(self, symbol, first, end, result):
+         page, started, received, server_at = result
+         if page.get("symbol") != symbol or page.get("category", "linear") != "linear":
+-            raise sma.CandleError("incorrect_sma_candle_market")
++            raise ValueError("incorrect_closed_candle_market")
+         rows = sorted(page["list"], key=lambda item: int(item[0]))
+-        sma.candle_frame(rows, expected_start_ms=first, expected_end_ms=end, now_ms=min(started,server_at))
++        self.validate_frame(rows, first, end, min(started, server_at))
+         with self.db:
+-            self.db.executemany("INSERT OR IGNORE INTO observed_bars_2h VALUES(?,?,?,?)",
++            self.db.executemany(f"INSERT OR IGNORE INTO {self.table} VALUES(?,?,?,?)",
+                                 ((symbol,int(row[0]),json.dumps(row),received) for row in rows))
+
+     def ensure(self, symbol, anchor, end):
+@@ -83,27 +83,36 @@ class SmaHistory:
+         if not left <= anchor <= cursor:
+             left = cursor = anchor
+         if cursor < end:
+-            for opened, in self.db.execute("""SELECT opened FROM observed_bars_2h WHERE symbol=?
++            for opened, in self.db.execute(f"""SELECT opened FROM {self.table} WHERE symbol=?
+                     AND opened>=? AND opened<? ORDER BY opened""", (symbol,cursor,end)):
+                 if opened != cursor:
+                     break
+-                cursor += sma.STEP_MS
++                cursor += self.step_ms
+         self.cursors[symbol] = (left,cursor)
+         if cursor >= end:
+             return True
+         fail = self.failures.get(symbol)
+         if not fail or fail[0] != cursor or time.monotonic() - fail[1] >= 10:
+-            count = min((end-cursor)//sma.STEP_MS, 1000)
+-            until = cursor + count * sma.STEP_MS
++            count = min((end-cursor)//self.step_ms, 1000)
++            until = cursor + count * self.step_ms
+             self.jobs[symbol] = (cursor,until,self.pool.submit(self.candles.fetch,symbol,until,count))
+         return False
+
+     def rows(self, symbol, first, end, now):
+         return [(json.loads(payload), observed) for payload,observed in self.db.execute(
+-            """SELECT payload,received FROM observed_bars_2h
++            f"""SELECT payload,received FROM {self.table}
+                WHERE symbol=? AND opened>=? AND opened<? AND received<=? ORDER BY opened""",
+             (symbol,first,end,now))]
+
++
++class SmaHistory(ClosedHistory):
++    minutes = 120
++    step_ms = sma.STEP_MS
++    table = "observed_bars_2h"
++
++    def validate_frame(self, rows, first, end, now):
++        return sma.candle_frame(rows, expected_start_ms=first, expected_end_ms=end, now_ms=now)
++
+     def signal(self, spec, now, clock):
+         symbol, anchor = spec["symbol"], spec["history_start_ms"]
+         end = now // sma.STEP_MS * sma.STEP_MS
+diff --git a/monitor/test_mss_monitor.py b/monitor/test_mss_monitor.py
+new file mode 100644
+index 0000000..4662c5b
+--- /dev/null
++++ b/monitor/test_mss_monitor.py
+@@ -0,0 +1,89 @@
++from contextlib import closing
++from decimal import Decimal as D
++import gzip
++import hashlib
++import json
++from pathlib import Path
++import sqlite3
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++from unittest import TestCase
++
++import mss_signal as mss
++import paper
++import signal_outbox
++from mss_market import MssHistory
++from research_profile import MSS_PRESET
++from test_mss_signal import FIRST, rows
++
++
++class MssMonitorTest(TestCase):
++    def test_fixed_anchor_matches_factory_and_each_close_publishes_once_across_restart(self):
++        data = rows(647)
++        symbol, campaign = "BTCUSDT", "mss-campaign"
++        cut = FIRST + 576 * mss.STEP_MS
++        member = SimpleNamespace(symbol_id=137, launch_time_ms=100, tick_size=D(".001"),
++                                 quantity_step=D(".001"), minimum_quantity=D(".001"), minimum_notional=D(1))
++        catalog = SimpleNamespace(contract_at=lambda *_a, **_k: member)
++        spec = dict(symbol=symbol, campaign_id=campaign, preset=MSS_PRESET, rule_version=MSS_PRESET,
++                    source=mss.SOURCE, zone_source=None, history_start_ms=FIRST, history_end_ms=cut,
++                    entry_window_seconds=120, listing_version=[137, 100], tick_size=".001", quantity_step=".001",
++                    minimum_quantity=".001", minimum_notional_usdt="1", net_gains_usdt="5", net_losses_usdt="1")
++        with TemporaryDirectory() as folder:
++            root = Path(folder)
++            path = root / "campaigns" / campaign / "public_data" / (symbol + ".json.gz")
++            path.parent.mkdir(parents=True)
++            response = {"received_at_ms": cut + 100, "response": {"result": {
++                "symbol": symbol, "category": "linear", "list": list(reversed(data[:576]))}}}
++            with gzip.open(path, "wt") as stream:
++                json.dump(dict(symbol=symbol, from_ms=FIRST, to_ms=cut, last=[response]), stream)
++            spec["history_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
++            db_path = root / "wallet.sqlite3"
++            keys, variants = [], []
++            for hold in mss.HOLDS:
++                native = mss.native_strategy(symbol, hold)
++                variant = {**spec, "hold_bars": hold, "strategy_id": native.name,
++                           "strategy_def": native.model_dump(mode="json")}
++                keys.append(paper.entry_definition(variant)[0])
++                variants.append(signal_outbox.variant(variant, cut))
++            self.assertEqual(keys[0], keys[1])
++            spec["hold_bars"] = 8
++
++            def signal(db, end):
++                history = MssHistory(db)
++                history.archive_root = root / "campaigns"
++                try:
++                    now = end + 20
++                    return history.signal(spec, now, lambda: now, lambda: catalog)
++                finally:
++                    history.close()
++
++            with closing(sqlite3.connect(db_path)) as db:
++                history = MssHistory(db)
++                with db:
++                    db.executemany("INSERT INTO observed_mss_bars_15m VALUES (?,?,?,?)", (
++                        (symbol, int(row[0]), json.dumps(row), int(row[0]) + mss.STEP_MS + 10) for row in data[576:]))
++                history.close()
++                signal_outbox.attach(db, root)
++                for index, side in ((586, "short"), (646, "long")):
++                    end = FIRST + (index + 1) * mss.STEP_MS
++                    decision = signal(db, end)
++                    self.assertEqual(decision["side"], side)
++                    self.assertEqual(decision["receipts"][side]["features"]["bar_received_ms"], end + 10)
++                    self.assertEqual(decision["receipts"][side]["available_at"], end + 20)
++                    self.assertEqual(decision["receipts"][side]["valid_until"], end + 120_001)
++                    with db:
++                        signal_outbox.record(db, spec, {**decision, "entry_key": keys[0],
++                                                        "entry_receipt_id": f"receipt-{index}"}, variants)
++            with closing(sqlite3.connect(db_path)) as db:
++                signal_outbox.attach(db, root)
++                decision = signal(db, end)
++                with db:
++                    signal_outbox.record(db, spec, {**decision, "entry_key": "alternate-key",
++                                                    "entry_receipt_id": "duplicate-receipt"}, variants)
++                payloads = [json.loads(row[0]) for row in db.execute("SELECT payload FROM live_signals.live_signal_events")]
++                self.assertEqual([p["side"] for p in payloads], ["short", "long"])
++                self.assertEqual([v["hold_bars"] for v in payloads[-1]["eligible_strategies"]], [8, 16])
++                self.assertEqual(payloads[-1]["entry_window_seconds"], 120)
++                self.assertIsNone(payloads[-1]["zone_source"])
++                self.assertNotIn("exit_mode", payloads[-1])
+diff --git a/mss_signal.py b/mss_signal.py
+new file mode 100644
+index 0000000..adf6401
+--- /dev/null
++++ b/mss_signal.py
+@@ -0,0 +1,70 @@
++"""The independent QuantInsight MSS rule shared by the Factory and the Monitor."""
++import hashlib
++import inspect
++from decimal import Decimal
++from functools import lru_cache
++
++from research_profile import MSS_PARAMETERS, MSS_PRESET
++
++STEP_MS = 900_000
++WARMUP_BARS = 384
++HOLDS = (8, 16)
++SOURCE = "quantinsight.registry/" + MSS_PRESET
++
++
++def native_strategy(symbol, hold):
++    from mm_engine.strategy.ast import IndicatorDecl, RiskConfig, StrategyDef, all_of, cmp_gt, const, ref
++    from quantinsight.indicators.market_structure_shift.algomaker import register_indicator
++
++    parameters = {name: value for name, value in MSS_PARAMETERS.items() if name != "event_confirmation"}
++    indicator = IndicatorDecl(id="mss", code=register_indicator(), params={"timeframe": "15m", **parameters})
++    ready = cmp_gt(ref("mss", "valid"), const(0.5))
++    return StrategyDef(name=f"{symbol}:market_structure_shift_v1_0_0_t{hold}", long_only=False,
++                       indicators=[indicator], risk=RiskConfig(sizing="all_in", exit_after_bars=hold),
++                       entry_long=all_of(ready, cmp_gt(ref("mss", "bullish_mss"), const(0.5))),
++                       entry_short=all_of(ready, cmp_gt(ref("mss", "bearish_mss"), const(0.5))))
++
++
++def candle_frame(rows, first, end, now):
++    """Validate the consistent, closed Bybit LAST history used by both processes."""
++    import pandas as pd
++
++    columns = ["timestamp", "open", "high", "low", "close", "volume", "closed"]
++    data = []
++    if first % STEP_MS or end % STEP_MS or now < end:
++        raise ValueError("mss_candle_still_open_or_unaligned")
++    for row in rows:
++        opened = int(row[0])
++        prices = [Decimal(str(value)) for value in row[1:6]]
++        op, high, low, close, volume = prices
++        if (not all(value.is_finite() for value in prices) or low <= 0 or volume < 0
++                or not low <= min(op, close) <= max(op, close) <= high):
++            raise ValueError("invalid_mss_ohlcv")
++        data.append([opened, *map(float, prices), True])
++    if len(data) != (end - first) // STEP_MS or any(
++            row[0] != first + index * STEP_MS for index, row in enumerate(data)):
++        raise ValueError("incomplete_contiguous_mss_last_history")
++    return pd.DataFrame(data, columns=columns)
++
++
++def evaluate(strategy, frame):
++    """Use the native indicator's exact flags, including its explicit validity bit."""
++    from mm_engine.strategy.evaluator import compute_indicators
++    from quantinsight.indicators.market_structure_shift.algomaker import register_indicator
++
++    register_indicator()
++    values = compute_indicators(frame, strategy.indicators)["mss"]
++    valid = values["valid"].eq(1)
++    bullish = valid & values["bullish_mss"].eq(1)
++    bearish = valid & values["bearish_mss"].eq(1)
++    if (bullish & bearish).any():
++        raise ValueError("conflicting_mss_pulses")
++    return values.assign(direction=bullish.astype(int) - bearish.astype(int))
++
++
++@lru_cache(maxsize=1)
++def rule_hash():
++    from quantinsight.indicators.market_structure_shift import algomaker, config, engine
++
++    sources = (algomaker, config, engine, native_strategy, candle_frame, evaluate)
++    return hashlib.sha256("\n".join(inspect.getsource(source) for source in sources).encode()).hexdigest()
+diff --git a/ops/control.py b/ops/control.py
+index 563e5f3..dbb66c2 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, read_json, valid_monitor_execution
+ from monitor.wallets import NAME as WALLET_NAME, selection as wallet_selection, selection_lock as wallet_selection_lock
+ from ops.cpu_list import physical_cpus, select_cpus
+-from research_profile import SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
++from research_profile import MSS_PRESET, SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -279,7 +279,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(monitor_control_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(monitor_control_protocol=1, market_structure_shift_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -405,6 +405,7 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+             wallet = command.get("paperWalletId")
+             two_hour_sweep = command["profile"].get("timeframe") == "2h"
+             sma = command["profile"]["preset"] == SMA_PRESET
++            mss = command["profile"]["preset"] == MSS_PRESET
+             if two_hour_sweep and (not command.get("paperEntries", True) or not wallet):
+                 return 400, "Select a Paper wallet for 2h research."
+             if (paper or wallet) and not command.get("paperEntries", True):
+@@ -441,6 +442,8 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 info = read_json(root / heartbeat)
+                 if sma and info.get("sma_crossover_protocol") != 1:
+                     return 409, f"The running {name} must load the SMA Crossover Paper preset."
++                if mss and info.get("market_structure_shift_protocol") != 1:
++                    return 409, f"The running {name} must load the Market Structure Shift preset."
+                 if two_hour_sweep and info.get("sweep_timeframe_protocol") != 1:
+                     return 409, f"The running {name} must load support for 2h Paper sweeps."
+                 if (paper or wallet) and info.get("paper_execution_protocol") != 1:
+diff --git a/research_profile.py b/research_profile.py
+index ce201c0..b2d1c0c 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -24,6 +24,12 @@ SMA_DEFAULTS = {
+     "preset": SMA_PRESET, "timeframe": "2h", "exitMode": SMA_EXIT_MODE, "strategyParameters": SMA_PARAMETERS,
+     "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS,
+ }
++MSS_PRESET = "market_structure_shift@1.0.0"
++MSS_PARAMETERS = {"mss_profile": "Balanced", "mss_confirm_with": "Close", "require_break_quality": True,
++                  "mss_atr_length": 14, "event_confirmation": "Bar Close"}
++MSS_DEFAULTS = {"preset": MSS_PRESET, "timeframe": "15m", "strategyParameters": MSS_PARAMETERS,
++                "backtestSizing": "available_equity", "initialCapitalUsdt": 100, "entryWindowSeconds": 120,
++                "maxPositions": 5}
+ SELECTED_UNIVERSE = "selected_crypto_usdt_perpetuals"
+ SYMBOL_PATTERN = r"^[A-Z0-9][A-Z0-9-]{0,51}USDT$"
+ FIXED = {
+@@ -211,10 +217,14 @@ def sma_options(raw):
+
+
+ def normalize_profile(raw):
++    is_mss = isinstance(raw, dict) and raw.get("preset") == MSS_PRESET
+     if isinstance(raw, dict):
+-        raw = {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw}
++        raw = ({"oosDays": 30, **MSS_DEFAULTS, **raw} if is_mss else
++               {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw})
+     sma = sma_options(raw) if isinstance(raw, dict) else {}
++    mss = mss_options(raw) if is_mss else {}
+     options = {**sma, **research_options(raw)} if isinstance(raw, dict) else {}
++    options.update(mss)
+     if isinstance(raw, dict) and "runId" in raw:
+         run_id = raw.pop("runId")
+         if not isinstance(run_id, str) or str(UUID(run_id)) != run_id:
+@@ -226,17 +236,24 @@ def normalize_profile(raw):
+         if type(version) is not int or version != LIVE_POLICY_VERSION:
+             raise ValueError("Unsupported live policy version.")
+         live_policy["livePolicyVersion"] = version
+-    if not isinstance(raw, dict) or raw.keys() != DEFAULT_PROFILE.keys():
++    required = DEFAULT_PROFILE.keys() - ({"fixedQuoteUsdt"} if is_mss else set())
++    if not isinstance(raw, dict) or raw.keys() != required:
+         raise ValueError("Research profile fields must match the capability manifest.")
+     fixed = dict(FIXED)
+     if sma:
+         fixed["preset"] = SMA_PRESET
+         if "symbols" in sma:
+             fixed["symbolUniverse"] = SELECTED_UNIVERSE
++    if is_mss:
++        fixed["preset"] = MSS_PRESET
++        if "symbols" in mss:
++            fixed["symbolUniverse"] = SELECTED_UNIVERSE
+     if any(raw[k] != v for k, v in fixed.items()):
+         raise ValueError("Unsupported research intent, preset, venue or universe.")
+     result = dict(fixed)
+     for name, (low, high) in LIMITS.items():
++        if name not in required:
++            continue
+         value = raw[name]
+         if type(value) not in (float, int):
+             raise ValueError(f"{name} requires a JSON number.")
+@@ -257,6 +274,33 @@ def normalize_profile(raw):
+     return {**result, "factoryCpuCores": cores, **live_policy, **options}
+
+
++def mss_options(raw):
++    if raw.keys() & {"fixedQuoteUsdt", "exitMode", "paperExecution", "technicalSearch", "riskRewardMultiple",
++                     "requireLeverage10x", "feeBps", "slippageBps"}:
++        raise ValueError("MSS uses available equity, the registered signal and the native timer variants.")
++    result = {}
++    for name, expected in MSS_DEFAULTS.items():
++        value = raw[name]
++        if value != expected or isinstance(value, bool) != isinstance(expected, bool):
++            raise ValueError(f"MSS requires its registered {name}.")
++        if name not in {"preset", "initialCapitalUsdt", "entryWindowSeconds"}:
++            result[name] = raw.pop(name)
++    if type(result["maxPositions"]) is not int:
++        raise ValueError("MSS requires five position slots.")
++    params = result["strategyParameters"]
++    if type(params["require_break_quality"]) is not bool or type(params["mss_atr_length"]) is not int:
++        raise ValueError("MSS requires its registered strategy parameter types.")
++    result["strategyParameters"] = dict(MSS_PARAMETERS)
++    if raw.get("symbolUniverse") == SELECTED_UNIVERSE:
++        symbols = raw.pop("symbols", None)
++        if (not isinstance(symbols, list) or not 1 <= len(symbols) <= 1024 or
++                any(not isinstance(sym, str) or not re.fullmatch(SYMBOL_PATTERN, sym) for sym in symbols) or
++                len(set(symbols)) != len(symbols)):
++            raise ValueError("Supply distinct Bybit Linear USDT contract symbols for the selected universe.")
++        result["symbols"] = sorted(symbols)
++    return result
++
++
+ def same_profile(left, right):
+     try:
+         return normalize_profile(DEFAULT_PROFILE if left is None else left) == normalize_profile(
+@@ -275,7 +319,7 @@ def campaign_id(catalog_id, profile):
+         return prefix + "-pf12"
+     # Retain the historical digest for all profiles with legacy window values.
+     for key in ("fixedQuoteUsdt", "oosDays", "entryWindowSeconds"):
+-        if normalized[key] == DEFAULT_PROFILE[key]:
++        if normalized.get(key) == DEFAULT_PROFILE[key]:
+             del normalized[key]
+     if "technicalSearch" in normalized:
+         normalized["nativeSearchVersion"] = 1
+@@ -288,22 +332,31 @@ def capabilities():
+     return {
+         "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1, "campaignRunVersion": 1,
+         "paperExecutionVersion": 1,
+-        "defaults": defaults, "presetDefaults": {SMA_PRESET: SMA_DEFAULTS},
++        "defaults": defaults, "presetDefaults": {SMA_PRESET: SMA_DEFAULTS, MSS_PRESET: MSS_DEFAULTS},
+         "registeredStrategies": {SMA_PRESET: {
+             "destinations": ["paper"], "directions": ["long"], "warmupBars": 1000,
+             "signal": "SMA50 crosses above SMA100 with RSI14 above its 200-bar mean; previous RSI mean required.",
+             "protection": "2 ATR from signal close; 3R target; breakeven to signal close at 1R. First bracket at next 2h close.",
+             "universe": "Bybit Linear USDT catalog or explicit symbols. Funding from recorded settlements.",
++        }, MSS_PRESET: {
++            "destinations": ["paper", "bingx"], "directions": ["long", "short"], "warmupBars": 384,
++            "signal": "QuantInsight QI_MSS Balanced, valid closed 15m bullish_mss and bearish_mss pulses.",
++            "universe": "Bybit Linear USDT catalog or explicit symbols, intersected with BingX for execution.",
++            "execution": "Paper publishes signals only. Live order execution uses the bound BingX account.",
+         }},
+         "profileSchema": {
+-            "type": "object", "additionalProperties": False, "required": list(defaults),
++            "type": "object", "additionalProperties": False, "required": [key for key in defaults if key != "fixedQuoteUsdt"],
++            "allOf": [{"if": {"properties": {"preset": {"const": MSS_PRESET}}},
++                       "then": {"not": {"required": ["fixedQuoteUsdt"]}},
++                       "else": {"required": ["fixedQuoteUsdt"]}}],
+             "properties": {
+                 **{k: {"type": "string", "const": v} for k, v in FIXED.items()},
+-                "preset": {"type": "string", "enum": [PRESET, SMA_PRESET]},
++                "preset": {"type": "string", "enum": [PRESET, SMA_PRESET, MSS_PRESET]},
+                 "symbolUniverse": {"type": "string", "enum": [FIXED["symbolUniverse"], SELECTED_UNIVERSE]},
+                 "symbols": {"type": "array", "minItems": 1, "maxItems": 1024, "uniqueItems": True,
+                             "items": {"type": "string", "pattern": SYMBOL_PATTERN}},
+-                "strategyParameters": {"type": "object", "const": SMA_PARAMETERS},
++                "strategyParameters": {"type": "object", "enum": [SMA_PARAMETERS, MSS_PARAMETERS]},
++                "backtestSizing": {"type": "string", "const": "available_equity"},
+                 "feeBps": {"type": "number", "minimum": 0, "exclusiveMaximum": 10000},
+                 "slippageBps": {"type": "number", "minimum": 0, "exclusiveMaximum": 10000},
+                 "livePolicyVersion": {"type": "integer", "const": LIVE_POLICY_VERSION},
+diff --git a/test_mss_signal.py b/test_mss_signal.py
+new file mode 100644
+index 0000000..1cead94
+--- /dev/null
++++ b/test_mss_signal.py
+@@ -0,0 +1,52 @@
++from random import Random
++import unittest
++
++from mm_engine.strategy.evaluator import evaluate_strategy
++
++import mss_signal as mss
++
++
++FIRST = 1735689600000
++
++
++def rows(count, seed=111):
++    sequence, previous = Random(seed), 100.0
++    history = []
++    for index in range(count):
++        close = max(15.0, previous + sequence.gauss(0, 2))
++        history.append(list(map(str, (FIRST + index * mss.STEP_MS, previous, max(previous, close) + 0.1,
++                                      min(previous, close) - 0.1, close, 10, 1000))))
++        previous = close
++    return history
++
++
++class MssSignalTest(unittest.TestCase):
++    def test_balanced_flags_are_exactly_the_native_ast_and_ignore_bos(self):
++        data = rows(800)
++        end = FIRST + len(data) * mss.STEP_MS
++        frame = mss.candle_frame(data, FIRST, end, end)
++        strategy = mss.native_strategy("BTCUSDT", 8)
++        values = mss.evaluate(strategy, frame)
++        native = evaluate_strategy(strategy, frame)
++        self.assertEqual(values.index[values.direction.eq(1)].tolist(), [98, 221, 274, 341, 365, 461, 553, 646])
++        self.assertIn(586, values.index[values.direction.eq(-1)])
++        self.assertEqual(native["entry_long"].tolist(), values.direction.eq(1).tolist())
++        self.assertEqual(native["entry_short"].tolist(), values.direction.eq(-1).tolist())
++        bos = values.bullish_bos.eq(1) | values.bearish_bos.eq(1)
++        self.assertTrue(bos.any())
++        self.assertTrue(values.loc[bos, "direction"].eq(0).all())
++        self.assertEqual(values.loc[647, "structure_dir"], 1)
++        self.assertEqual(values.loc[647, "direction"], 0)
++
++        partial = frame.iloc[:647].copy()
++        partial.loc[646, "closed"] = False
++        value = mss.evaluate(strategy, partial).iloc[-1]
++        self.assertEqual((value.valid, value.direction), (0, 0))
++
++    def test_candle_gap_and_open_terminal_bar_raise_instead_of_a_signal(self):
++        data = rows(5)
++        end = FIRST + len(data) * mss.STEP_MS
++        with self.assertRaisesRegex(ValueError, "incomplete_contiguous"):
++            mss.candle_frame(data[:2] + data[3:], FIRST, end, end)
++        with self.assertRaisesRegex(ValueError, "candle_still_open"):
++            mss.candle_frame(data, FIRST, end, end - 1)

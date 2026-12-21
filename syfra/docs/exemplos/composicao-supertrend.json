@@ -1,0 +1,23 @@
+{
+  "preset": "algomaker.native@1.0.0",
+  "symbols": ["BTCUSDT"],
+  "symbolUniverse": "selected_crypto_usdt_perpetuals",
+  "timeframe": "15m",
+  "exitMode": "stop_and_reverse",
+  "nativeStrategy": {
+    "warmupBars": 384,
+    "indicators": [{"id": "st", "code": "SUPERTREND", "params": {"period": 10}}],
+    "entry_long": {"kind": "crossover", "left": {"kind": "ref", "id": "st", "output": "dir"}, "right": {"kind": "const", "value": 0}},
+    "entry_short": {"kind": "crossunder", "left": {"kind": "ref", "id": "st", "output": "dir"}, "right": {"kind": "const", "value": 0}}
+  },
+  "strategyParameters": {"st.mult": [2, 3]},
+  "factoryCpuCores": 1,
+  "initialCapitalUsdt": 100,
+  "minProfitFactorExclusive": 1.2,
+  "maxDrawdownPctInclusive": 10,
+  "drawdownComparison": "lt",
+  "oosDays": 2,
+  "mining": {"mode": "full_mining", "trainDays": 2, "validationDays": 1, "folds": 2,
+             "minTrainTrades": 1, "minTrades": 3, "minPositive": 2, "blockDays": 1,
+             "simulations": 200, "seed": 127}
+}

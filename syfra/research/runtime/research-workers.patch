@@ -1,0 +1,512 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index ad3d27e..50bd082 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -16,6 +16,7 @@ from market import DAY, STEP, capture, load, save
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+ from ops.control_state import ControlGate, atomic_json
++from research_profile import DEFAULT_PROFILE, campaign_id, normalize_profile
+
+
+ def utc():
+@@ -40,19 +41,22 @@ def table(pages, *, funding=False):
+     return result
+
+
+-def campaign_profile(snapshot):
++def campaign_profile(snapshot, requested=None):
+     from strategy_rules import RULE_ID, RULE_CONFIG, RULE_DESCRIPTION
+
+     end = snapshot.available_at_ms // DAY * DAY
+-    return dict(campaign_id=f"bybit-{snapshot.snapshot_id[:16]}-{RULE_ID}-pf12",
++    effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
++    return dict(campaign_id=campaign_id(snapshot.snapshot_id, effective),
++                **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+-                initial_equity=1000, fixed_quote_usdt=250, fee_bps=5.5, slippage_bps=2,
++                initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=250, fee_bps=5.5, slippage_bps=2,
+                 holdings_bars=[8,16], sweep_minutes=15, zone_sources=RULE_CONFIG["zone_sources"],
+                 rule_version=RULE_ID, entry_rule_parameters=RULE_CONFIG, entry_rule_description=RULE_DESCRIPTION,
+                 cohort="snapshot_cohort", perspective="reconciled", catalog_id=snapshot.snapshot_id,
+                 catalog_at=when(snapshot.available_at_ms), warmup_days=4, oos_days=30,
+                 oos_start=when(end - 30*DAY), oos_end_exclusive=when(end),
+-                profit_factor_strictly_above=1.2, max_drawdown_pct=20,
++                profit_factor_strictly_above=effective["minProfitFactorExclusive"],
++                max_drawdown_pct=effective["maxDrawdownPctInclusive"],
+                 source_of_zones="QuantInsight confirmed price pivots on native Bybit LAST for all contracts.", variants_predeclared=True)
+
+
+@@ -132,7 +136,8 @@ def run_symbol(state, symbol, profile, data_root):
+         signals = evaluate_strategy(strategy, frame)
+         directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
+                       zip(times, signals["entry_long"], signals["entry_short"])}
+-        verdict = simulate(data, (prices, marks, rates, interval), directions, spec, hold, max(beginning, raw_start), end)
++        verdict = simulate(data, (prices, marks, rates, interval), directions, spec, hold, max(beginning, raw_start), end,
++                           profile=profile.get("research_profile", DEFAULT_PROFILE))
+         ledger[key] = {f: verdict.pop(f) for f in ("equity","trade_ledger","funding_ledger")}
+         row = dict(id=key, strategy_id=key, campaign_id=profile["campaign_id"], symbol=symbol,
+                    hold_bars=hold, fixed_quote_usdt=250, fee_bps=5.5, slippage_bps=2,
+@@ -167,7 +172,9 @@ def start_campaign(state, workers):
+         with gate.lock():
+             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+             policy = gate.policy()
+-        if policy["intent"] == "pause":
++        requested = policy.get("researchProfile")
++        if policy["intent"] == "pause" or (requested and workers != requested["factoryCpuCores"]):
++            # A stale service launch yields its lock to the supervisor with the new CPU affinity.
+             return
+         error_file = state / "control-factory-error.json"
+         try:
+@@ -185,6 +192,15 @@ def capture_catalog(state, period_end, fetch):
+     # A new UTC interval gets its own immutable catalog. Legacy starts always use the pinned root catalog.
+     path = state / "catalogs" / (period_end + ".json.gz") if period_end else state / "catalog.json.gz"
+     if not path.exists():
++        legacy = state / "catalog.json.gz"
++        if period_end and legacy.is_file():
++            wire = load(legacy)
++            if when(wire["available_at_ms"])[:10] == period_end:
++                # The original worker used a single pinned catalog. Resume its checkpoints on this date.
++                from quantinsight.market_data.bybit_universe import BybitUniverseSnapshot
++                BybitUniverseSnapshot.from_dict(wire)
++                save(path, wire)
++                return wire
+         if period_end and period_end != datetime.now(timezone.utc).date().isoformat():
+             raise ValueError("No recorded catalog for the selected UTC interval.")
+         wire = fetch().to_dict()
+@@ -202,7 +218,7 @@ def research(state, workers, gate, period_end, error_file):
+
+     wire = capture_catalog(state, period_end, capture_bybit_universe)
+     snapshot = BybitUniverseSnapshot.from_dict(wire)
+-    profile = campaign_profile(snapshot)
++    profile = campaign_profile(snapshot, gate.policy().get("researchProfile"))
+     if period_end and period_end != profile["oos_end_exclusive"][:10]:
+         raise ValueError("Pinned catalog differs from the selected UTC interval.")
+     symbols = sorted((m.symbol for m in snapshot.members), key=lambda s:(s not in ("BTCUSDT","ETHUSDT"),s))
+diff --git a/factory/ledger.py b/factory/ledger.py
+index 6ff0c27..c42f2d7 100644
+--- a/factory/ledger.py
++++ b/factory/ledger.py
+@@ -3,12 +3,12 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
+ from fractions import Fraction
+ from quantinsight.structure_flow.bybit_factory import screen_oos as quantinsight_screen
+ from market import STEP
++from research_profile import DEFAULT_PROFILE
+
+ D = Decimal
+ FEE = D("0.00055")
+ SLIPPAGE = D("0.0002")
+ NOTIONAL = D("250")
+-MINIMUM_PF = Fraction(6, 5)
+
+
+ def _finite_decimal(amount):
+@@ -18,23 +18,23 @@ def _finite_decimal(amount):
+         return str(D(amount.numerator) / D(amount.denominator))
+
+
+-def campaign_screen(net_closed_pnls, equity, *, complete):
+-    """Retain QuantInsight's coverage and DD checks; apply this campaign's exact 6/5 PF."""
+-    verdict = quantinsight_screen(net_closed_pnls, equity, complete=complete)
++def campaign_screen(net_closed_pnls, equity, *, complete, profile=DEFAULT_PROFILE):
++    """Keep the exact evidence for independent admission of the same campaign by the Monitor."""
++    verdict = quantinsight_screen(net_closed_pnls, equity, complete=complete,
++                                 initial_capital=profile["initialCapitalUsdt"],
++                                 min_profit_factor=profile["minProfitFactorExclusive"],
++                                 max_drawdown_pct=profile["maxDrawdownPctInclusive"])
+     if verdict["outcome"] == "UNAVAILABLE":
+         return verdict
+     pnl = [Fraction(str(x)) for x in net_closed_pnls]
+     gains = sum((p for p in pnl if p > 0), Fraction(0))
+     losses = -sum((p for p in pnl if p < 0), Fraction(0))
+-    reasons = [reason for reason in verdict["reasons"] if reason != "profit_factor_not_above_1.3"]
+-    if gains <= MINIMUM_PF * losses:
+-        reasons.append("profit_factor_not_above_1.2")
+     peak, drawdown = Fraction(str(equity[0])), Fraction(0)
+     for amount in equity:
+         current = Fraction(str(amount))
+         peak = max(current, peak)
+         drawdown = max(drawdown, (peak - current) / peak)
+-    return dict(verdict, outcome="FAIL" if reasons else "PASS", reasons=reasons,
++    return dict(verdict,
+                 net_gains_usdt=_finite_decimal(gains), net_losses_usdt=_finite_decimal(losses),
+                 max_drawdown_fraction=[drawdown.numerator, drawdown.denominator])
+
+@@ -45,9 +45,10 @@ def fill(price, side, tick):
+     return (slipped / tick).to_integral_value(rounding=rounding) * tick
+
+
+-def simulate(raw, markets, native, spec, hold, beginning, end, *, input_issues=()):
++def simulate(raw, markets, native, spec, hold, beginning, end, *, input_issues=(), profile=DEFAULT_PROFILE):
+     prices, marks, rates, interval = markets
+-    capital, cash = D(1000), D(1000)
++    capital = D(str(profile["initialCapitalUsdt"]))
++    cash = capital
+     equity, trades, issues = [capital], [], set(input_issues)
+     position = None
+     cashflows = []
+@@ -90,7 +91,7 @@ def simulate(raw, markets, native, spec, hold, beginning, end, *, input_issues=(
+         equity.append(cash + (position["qty"] * (mark[1] - position["entry"]) if position else 0))
+     if position:
+         issues.add("open_position_at_end")
+-    verdict = campaign_screen([p["net_usdt"] for p in trades], equity, complete=not issues)
++    verdict = campaign_screen([p["net_usdt"] for p in trades], equity, complete=not issues, profile=profile)
+     return dict(**verdict, trades=len(trades), ledger_complete=not issues, data_issues=sorted(issues),
+                 final_equity=str(equity[-1]), net_funding_usdt=str(sum((D(x["usdt"]) for x in cashflows), D(0))),
+                 trade_ledger=trades, funding_ledger=cashflows, equity=[str(x) for x in equity])
+diff --git a/factory/test_research_profile.py b/factory/test_research_profile.py
+new file mode 100644
+index 0000000..f340b79
+--- /dev/null
++++ b/factory/test_research_profile.py
+@@ -0,0 +1,61 @@
++"""Campaign identity, independent capital and historical catalogs for /pesquisa."""
++import unittest
++from decimal import Decimal
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++from unittest.mock import Mock, patch
++
++from campaign import campaign_profile, capture_catalog, start_campaign, when
++from ledger import campaign_screen, simulate
++from market import STEP, save
++from research_profile import DEFAULT_PROFILE, capabilities, normalize_profile
++
++SNAPSHOT = SimpleNamespace(snapshot_id="e" * 64, available_at_ms=1795867200000)
++PROFILE = dict(DEFAULT_PROFILE, initialCapitalUsdt=2500, minProfitFactorExclusive=1.5, maxDrawdownPctInclusive=10)
++
++
++class ResearchProfileTest(unittest.TestCase):
++    def test_normalization_and_stable_identity(self):
++        legacy = campaign_profile(SNAPSHOT)
++        same = campaign_profile(SNAPSHOT, dict(DEFAULT_PROFILE, initialCapitalUsdt=1000.0))
++        self.assertEqual(same["campaign_id"], legacy["campaign_id"])
++        changed = campaign_profile(SNAPSHOT, PROFILE)
++        self.assertNotEqual(changed["campaign_id"], same["campaign_id"])
++        self.assertEqual(changed["campaign_id"], campaign_profile(SNAPSHOT, dict(reversed(PROFILE.items())))["campaign_id"])
++        self.assertEqual(changed["initial_equity"], 2500)
++        self.assertEqual(changed["research_profile"], PROFILE)
++        self.assertEqual(capabilities()["defaults"], DEFAULT_PROFILE)
++        for extra in ({"factoryCpuCores": True}, {"initialCapitalUsdt":1.2345678}, {"minProfitFactorExclusive":0},
++                      {"maxDrawdownPctInclusive":101}, {"venue":"bingx"}, {"profile":"surprise"}):
++            with self.subTest(extra=extra), self.assertRaises(ValueError):
++                normalize_profile(dict(PROFILE, **extra))
++
++    def test_variable_capital_reaches_ledger_and_exact_screen(self):
++        spec = SimpleNamespace(tick_size=Decimal(".01"), quantity_step=Decimal(".01"),
++                               minimum_quantity=Decimal(".01"), minimum_notional=Decimal(5))
++        prices = {i*STEP:(Decimal(100), Decimal(100)) for i in range(12)}
++        report = simulate({}, (prices,prices,{},100*STEP), {0:1}, spec, 8, 0, 12*STEP, profile=PROFILE)
++        self.assertEqual(report["equity"][0], "2500")
++        self.assertEqual(report["trades"], 1)
++        self.assertEqual(Decimal(report["final_equity"]), Decimal(2500)+Decimal(report["trade_ledger"][0]["net_usdt"]))
++        for gains, low, result in [("15", "2250", "FAIL"), ("15.000000000000000000000000001", "2250", "PASS"),
++                                   ("16", "2249.999999999999999999999999999", "FAIL")]:
++            verdict = campaign_screen([gains, "-10"], [2500, low], complete=True, profile=PROFILE)
++            self.assertEqual(verdict["outcome"], result)
++            if result == "PASS":
++                self.assertEqual(verdict["max_drawdown_fraction"], [1, 10])
++
++    def test_legacy_catalog_on_the_selected_date_and_mismatched_launch(self):
++        with TemporaryDirectory() as temp:
++            state = Path(temp)
++            wire = {"available_at_ms": SNAPSHOT.available_at_ms, "snapshot_id": SNAPSHOT.snapshot_id}
++            save(state / "catalog.json.gz", wire)
++            fetch = Mock(side_effect=AssertionError("existing dated archive must be reused"))
++            with patch("quantinsight.market_data.bybit_universe.BybitUniverseSnapshot.from_dict", return_value=SNAPSHOT):
++                first = capture_catalog(state, when(SNAPSHOT.available_at_ms)[:10], fetch)
++                self.assertEqual(capture_catalog(state, when(SNAPSHOT.available_at_ms)[:10], fetch), first)
++            fetch.assert_not_called()
++            with patch("campaign.ControlGate.policy", return_value={"intent":"start", "researchProfile":PROFILE}), patch("campaign.research") as run:
++                start_campaign(state, 2)
++            run.assert_not_called()
+diff --git a/monitor/paper.py b/monitor/paper.py
+index b9421c9..11e746e 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -18,6 +18,7 @@ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_reco
+ from strategy_rules import RULE_ID, RULE_HASH, RULE_CONFIG, SOURCE, required_source
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries
++from research_profile import DEFAULT_PROFILE, campaign_id as profile_campaign_id, normalize_profile
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -38,21 +39,25 @@ def fill_price(last, buying, spec):
+
+ def matches_campaign(snapshot):
+     profile = snapshot.get("profile") or {}
+-    catalog = profile.get("catalog_id")
+-    return (isinstance(catalog, str) and len(catalog) == 64 and
+-            profile.get("rule_version") == RULE_ID and snapshot.get("campaign_id") ==
+-            f"bybit-{catalog[:16]}-{RULE_ID}-pf12")
++    try:
++        research = normalize_profile(profile.get("research_profile", DEFAULT_PROFILE))
++        expected = profile_campaign_id(profile["catalog_id"], research)
++        return profile.get("rule_version") == RULE_ID and snapshot.get("campaign_id") == expected
++    except (KeyError, ValueError, TypeError):
++        return False
+
+
+-def approval(row, campaign_id):
++def approval(row, campaign_id, research=DEFAULT_PROFILE):
+     try:
+         gains, losses = (Fraction(D(str(row[k]))) for k in ("net_gains_usdt", "net_losses_usdt"))
++        pf = Fraction(str(research["minProfitFactorExclusive"]))
++        dd_fraction = Fraction(str(research["maxDrawdownPctInclusive"])) / 100
+         numerator, denominator = row["max_drawdown_fraction"]
+         return (row["ledger_complete"] is True and row["rule_version"] == RULE_ID and
+                 row["source"] == SOURCE and row["zone_source"] == required_source(row["symbol"]) and
+-                row["outcome"] == "PASS" and losses > 0 and 5*gains > 6*losses and
++                row["outcome"] == "PASS" and losses > 0 and gains > pf * losses and
+                 type(numerator) is int and type(denominator) is int and denominator > 0 and
+-                0 <= 5*numerator <= denominator and int(row["trades"]) > 0 and
++                0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
+                 row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and row["hold_bars"] in (8,16) and
+                 0 < D(str(row["fixed_quote_usdt"])) <= CAPITAL and D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+@@ -231,7 +236,7 @@ def entry_definition(spec):
+     return hashlib.sha256(encoded.encode()).hexdigest(), definition
+
+
+-def shared_signal(db, feed, spec, end, entry_key, variants=()):
++def shared_signal(db, feed, spec, end, entry_key, variants=(), gate=None, selected=None):
+     """Use one original decision for every consumer and publish its eligible variants atomically."""
+     key = (spec["campaign_id"], spec["symbol"], end, entry_key)
+     row = db.execute("""SELECT value FROM entry_decisions
+@@ -244,11 +249,11 @@ def shared_signal(db, feed, spec, end, entry_key, variants=()):
+         sides = [signal["receipts"][side]["id"] for side in ("long", "short")]
+         receipt_id = hashlib.sha256(json.dumps([*key, *sides], separators=(",", ":")).encode()).hexdigest()
+         signal = {**signal, "entry_key": entry_key, "entry_receipt_id": receipt_id}
+-    with db:
++    with (gate.lock() if gate and variants else nullcontext()), db:
+         if not row:
+             db.execute("INSERT INTO entry_decisions VALUES (?,?,?,?,?)",
+                        (*key, json.dumps(signal, allow_nan=False)))
+-        if variants:
++        if variants and (not gate or selected(gate.policy())):
+             signal_outbox.record(db, spec, signal, variants)
+     return signal
+
+@@ -289,6 +294,7 @@ def cycle(db, feed, root, gate=None):
+     signal_outbox.attach(db, root)
+     st = manage_positions(db, ledger(db), errors)
+     last_managed = time.monotonic()
++    research, campaign_end = DEFAULT_PROFILE, None
+     approval_file = root / "factory.json"
+     if approval_file.exists():
+         try:
+@@ -296,17 +302,24 @@ def cycle(db, feed, root, gate=None):
+             if not matches_campaign(snapshot):
+                 raise ValueError("Aguardando a campanha atual do Factory para admitir novas entradas.")
+             campaign_id = snapshot["campaign_id"]
++            research = snapshot["profile"].get("research_profile", DEFAULT_PROFILE)
++            campaign_end = (snapshot["profile"].get("oos_end_exclusive") or "")[:10]
+             candidates = snapshot["approved"]
+             if not isinstance(candidates, list):
+                 raise ValueError("invalid approved list")
+-            approved = sorted((r for r in candidates if approval(r, campaign_id)),
++            approved = sorted((r for r in candidates if approval(r, campaign_id, research)),
+                               key=lambda r: (-(Fraction(r["net_gains_usdt"]) / Fraction(r["net_losses_usdt"])), r["strategy_id"]))
+             if len(approved) != len(candidates):
+                 errors.append("Registro do Factory sem comprovação dos critérios OOS.")
+         except (OSError, KeyError, ValueError, TypeError) as e:
+             errors.append(str(e)[:250])
+-    campaign_end = ((snapshot.get("profile") or {}).get("oos_end_exclusive") or "")[:10] if campaign_id else None
++    def selected(policy):
++        return (campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
++                and (policy.get("researchProfile") or DEFAULT_PROFILE) == research)
++
+     policy = gate.policy() if gate else DEFAULT
++    if not selected(policy):
++        approved = []
+     end = milliseconds() // STEP * STEP
+     try:
+         feed.prepare(row["symbol"] for row in approved)
+@@ -328,7 +341,7 @@ def cycle(db, feed, root, gate=None):
+             with db:
+                 save(db, st)
+         paper_due = (end > st["enrolled"][key] and st["seen"].get(key, 0) < end and
+-                     allows_entries(policy, end, campaign_end))
++                     allows_entries(policy, end, campaign_end, research))
+         publication = definitions.get(spec["strategy_id"])
+         if not paper_due and publication is None:
+             continue
+@@ -340,7 +353,7 @@ def cycle(db, feed, root, gate=None):
+             if group not in signals:
+                 try:
+                     signals[group] = shared_signal(db, feed, {**spec, "strategy_def": definition},
+-                                                   end, entry_key, members.get(group, ()))
++                                                   end, entry_key, members.get(group, ()), gate, selected)
+                 except Exception:
+                     failed_entries.add(group)
+                     raise
+@@ -358,7 +371,7 @@ def cycle(db, feed, root, gate=None):
+                 db.execute("INSERT INTO observations(value) VALUES (?)", (json.dumps({
+                     "strategy_id": spec["strategy_id"], "campaign_id": campaign_id, "symbol": spec["symbol"],
+                     "time": iso(decision_at), **sig}),))
+-                if (tick and allows_entries(gate.policy() if gate else policy, sig["bar_end"], campaign_end)
++                if (tick and allows_entries(gate.policy() if gate else policy, sig["bar_end"], campaign_end, research)
+                         and milliseconds() < sig["receipts"][sig["side"]]["valid_until"]):
+                     enter(db,st,spec,sig,tick)
+                 st["seen"][key] = sig["bar_end"]
+@@ -402,9 +415,9 @@ def cycle(db, feed, root, gate=None):
+         observation["enrollment_bar"] = enrolled is not None and observation["bar_end"] <= enrolled
+     policy = gate.policy() if gate else policy
+     admission = ("blocked" if policy["intent"] == "pause" else
+-                 "accepting" if allows_entries(policy, end, campaign_end) and ready else "warming")
++                 "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"applied_revision":policy["revision"], "admission_state":admission,
++    return {"research_protocol":1, "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+             "decision_delay_ms": RULE_CONFIG["decision_delay_ms"], "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+diff --git a/monitor/test_research_profile.py b/monitor/test_research_profile.py
+new file mode 100644
+index 0000000..2ede8bd
+--- /dev/null
++++ b/monitor/test_research_profile.py
+@@ -0,0 +1,56 @@
++"""An earlier campaign cannot open a position after a same-day profile switch."""
++import json
++import sqlite3
++import unittest
++from contextlib import nullcontext
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest.mock import patch
++
++import paper
++from market import STEP
++from ops.control_state import DEFAULT
++from research_profile import DEFAULT_PROFILE, campaign_id
++from test_shared_entries import CATALOG, END, Feed, spec
++
++
++class VariableProfileMonitor(unittest.TestCase):
++    def test_exact_approval_incremental_enrollment_and_same_day_switch(self):
++        profile = dict(DEFAULT_PROFILE, initialCapitalUsdt=2500, minProfitFactorExclusive=1.5, maxDrawdownPctInclusive=10)
++        ident = campaign_id(CATALOG, profile)
++        row = dict(spec(), campaign_id=ident, net_gains_usdt="1.500000000000000000000001", max_drawdown_fraction=[1,10])
++        self.assertTrue(paper.approval(row, ident, profile))
++        self.assertFalse(paper.approval(dict(row, net_gains_usdt="1.5"), ident, profile))
++        self.assertFalse(paper.approval(dict(row, max_drawdown_fraction=[11,100]), ident, profile))
++        policy = dict(DEFAULT, intent="start", researchProfile=profile)
++        class Gate:
++            lock = staticmethod(nullcontext)
++            def policy(self):
++                return dict(policy)
++        gate, feed = Gate(), Feed()
++        with TemporaryDirectory() as temp, sqlite3.connect(":memory:") as db:
++            root = Path(temp)
++            snapshot = {"profile":{"rule_version":paper.RULE_ID, "catalog_id":CATALOG, "research_profile":profile},
++                        "campaign_id":ident, "status":"running", "approved":[row]}
++            file = root / "factory.json"
++            file.write_text(json.dumps(snapshot))
++            feed.now = END+500
++            with patch.object(paper, "milliseconds", return_value=feed.now):
++                first = paper.cycle(db,feed,root,gate)
++            self.assertEqual((first["approved_count"], first["initial_balance_usdt"], first["cash_usdt"]), (1,1000,1000))
++            self.assertEqual(first["research_protocol"], 1)
++            snapshot["status"] = "completed"
++            file.write_text(json.dumps(snapshot))
++            def switch(_):
++                policy.update(revision=1, researchProfile=DEFAULT_PROFILE)
++                return dict(at=feed.now,event=feed.now,last="100",mark="100",next_funding=END+20*STEP)
++            feed.now = END + STEP + 500
++            with patch.object(paper, "milliseconds", return_value=feed.now), patch.object(paper, "quote", side_effect=switch) as quote:
++                second = paper.cycle(db,feed,root,gate)
++            quote.assert_called_once()
++            self.assertFalse(second["fills"])
++            self.assertEqual(second["cash_usdt"], 1000)
++            with patch.object(paper,"milliseconds",return_value=feed.now):
++                waiting = paper.cycle(db,feed,root,gate)
++            self.assertEqual(waiting["approved_count"], 0)
++            self.assertTrue(waiting["heartbeat_at"])
+diff --git a/research_profile.py b/research_profile.py
+new file mode 100644
+index 0000000..a417fc4
+--- /dev/null
++++ b/research_profile.py
+@@ -0,0 +1,79 @@
++"""Versioned contract for the Bybit sweep worker, usable without the trading engine."""
++import hashlib
++import json
++import re
++from decimal import Decimal
++
++PRESET = "zustmme.bybit.pivot_sweep.v5"
++FIXED = {
++    "intent": "start_research_and_paper",
++    "preset": PRESET,
++    "venue": "bybit_linear",
++    "symbolUniverse": "listed_crypto_usdt_perpetuals",
++}
++DEFAULT_PROFILE = {
++    **FIXED, "initialCapitalUsdt": 1000, "minProfitFactorExclusive": 1.2,
++    "maxDrawdownPctInclusive": 20, "factoryCpuCores": 3,
++}
++LIMITS = {
++    "initialCapitalUsdt": (0.000001, 1_000_000_000),
++    "minProfitFactorExclusive": (0.000001, 1000),
++    "maxDrawdownPctInclusive": (0, 100),
++}
++
++
++def normalize_profile(raw):
++    if not isinstance(raw, dict) or raw.keys() != DEFAULT_PROFILE.keys():
++        raise ValueError("Research profile fields must match the capability manifest.")
++    if any(raw[k] != v for k, v in FIXED.items()):
++        raise ValueError("Unsupported research intent, preset, venue or universe.")
++    result = dict(FIXED)
++    for name, (low, high) in LIMITS.items():
++        value = raw[name]
++        if type(value) not in (float, int):
++            raise ValueError(f"{name} requires a JSON number.")
++        n = Decimal(str(value))
++        if not n.is_finite() or not Decimal(str(low)) <= n <= high or n != n.quantize(Decimal("0.000001")):
++            raise ValueError(f"{name} must be in [{low}, {high}] with at most six decimal places.")
++        result[name] = int(n) if n == n.to_integral_value() else float(n)
++    cores = raw["factoryCpuCores"]
++    if type(cores) is not int or not 1 <= cores <= 8:
++        raise ValueError("factoryCpuCores requires an integer from 1 to 8.")
++    return {**result, "factoryCpuCores": cores}
++
++
++def campaign_id(catalog_id, profile):
++    if not isinstance(catalog_id, str) or not re.fullmatch("[0-9a-f]{64}", catalog_id):
++        raise ValueError("Invalid content hash of the pinned Bybit catalog.")
++    normalized = normalize_profile(profile)
++    prefix = f"bybit-{catalog_id[:16]}-{PRESET}"
++    if normalized == DEFAULT_PROFILE:
++        return prefix + "-pf12"
++    wire = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
++    return prefix + "-p" + hashlib.sha256(wire).hexdigest()[:24]
++
++
++def capabilities():
++    return {
++        "version": 1,
++        "defaults": dict(DEFAULT_PROFILE),
++        "profileSchema": {
++            "type": "object", "additionalProperties": False, "required": list(DEFAULT_PROFILE),
++            "properties": {
++                **{k: {"type": "string", "const": v} for k, v in FIXED.items()},
++                **{k: {"type": "number", "minimum": lo, "maximum": hi, "multipleOf": 0.000001}
++                   for k, (lo, hi) in LIMITS.items()},
++                "factoryCpuCores": {"type": "integer", "minimum": 1, "maximum": 8},
++            },
++        },
++        "universe": "Todos os perpétuos cripto Bybit Linear liquidados em USDT do catálogo datado.",
++        "signal": "Liquidity Sweep direcional. Compra após pavio atravessar a zona inferior e fechar acima; venda simétrica.",
++        "zoneSource": "Pivôs de preço confirmados e sobrepostos da QuantInsight, em Bybit LAST 15m.",
++        "zonePriority": "Priorizar número de pivôs sobrepostos; desempatar por distância à abertura do candle.",
++        "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "sinais personalizados"],
++        "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "fixedQuoteUsdt": 250,
++                      "oosDays": 30, "warmupDays": 4, "feeBps": 5.5, "slippageBps": 2},
++        "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
++        "screen": "Capital inicial em USDT por backtest; PF líquido estritamente maior e drawdown percentual inclusivo.",
++        "monitor": "Pesquisa e Monitor paper. A carteira mantém identidade, capital e posições. Contas live preservam sua autorização.",
++    }

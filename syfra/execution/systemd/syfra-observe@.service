@@ -1,0 +1,17 @@
+[Unit]
+Description=Syfra Observe %i
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+WorkingDirectory=%h/Projects/SPECTRALNULL/syfra
+ExecStart=/usr/bin/python3 -B -m execution.observe --binding %i --service
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

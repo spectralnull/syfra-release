@@ -1,0 +1,119 @@
+{
+  "version": "0.0.219",
+  "indicator": "QI_OCC_EMA",
+  "bars": 3840,
+  "seed": 127,
+  "signalHash": "a249b3661dec8d4f574e4363489523af6d2be2d47559d86b1b024da8ee5aad89",
+  "rpc": {
+    "backtest": {
+      "trades": 1,
+      "returnedKeys": [
+        "costs_efetivos",
+        "coverage",
+        "data",
+        "equity",
+        "intrabar",
+        "metrics",
+        "split",
+        "stats",
+        "strategy_def",
+        "trades"
+      ],
+      "approval": false
+    },
+    "optimizer": {
+      "saved": 0,
+      "best_fitness": null,
+      "returnedKeys": [
+        "best_fitness",
+        "best_id",
+        "history",
+        "optimizer_id",
+        "saved"
+      ],
+      "approval": false
+    },
+    "robustness": {
+      "total": 9,
+      "survived": 0,
+      "returnedKeys": [
+        "baseline",
+        "results",
+        "run_id",
+        "seed",
+        "survival_rate_pct",
+        "survived",
+        "total"
+      ],
+      "approval": false
+    },
+    "walkforward": {
+      "mode": "anchored",
+      "optimize": false,
+      "slices": 3,
+      "returnedKeys": [
+        "avg_is_sharpe",
+        "avg_oos_sharpe",
+        "mode",
+        "n_splits",
+        "oos_consistency",
+        "optimize",
+        "run_id",
+        "slices",
+        "wf_efficiency"
+      ],
+      "approval": false
+    },
+    "montecarlo": {
+      "n_simulations": 100,
+      "trades_in_base": 1,
+      "mode": "retrades_shuffle",
+      "returnedKeys": [
+        "baseline_curve",
+        "baseline_metrics",
+        "baseline_profit_factor",
+        "baseline_ret_dd",
+        "confidence_table",
+        "final_equity",
+        "initial_equity",
+        "max_drawdown_pct",
+        "mode",
+        "modo",
+        "n_simulations",
+        "o_que_isto_mede",
+        "profitable_pct",
+        "ret_dd",
+        "return_pct",
+        "ruin_pct",
+        "run_id",
+        "sample_curves",
+        "seed",
+        "trades_in_base"
+      ],
+      "approval": false
+    }
+  },
+  "externalDailyKeys": [
+    "baseline_curve",
+    "baseline_metrics",
+    "baseline_profit_factor",
+    "baseline_ret_dd",
+    "bloco_dias",
+    "confidence_table",
+    "drawdown_confiavel",
+    "final_equity",
+    "initial_equity",
+    "max_drawdown_pct",
+    "mode",
+    "n_simulations",
+    "profitable_pct",
+    "ret_dd",
+    "return_pct",
+    "ruin_pct",
+    "run_id",
+    "sample_curves",
+    "seed",
+    "trades_in_base",
+    "unidade_eixo"
+  ]
+}

@@ -1,0 +1,68 @@
+.execution-field {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #101619;
+}
+.ef-summary {
+  display: flex;
+  align-items: center;
+  padding: 5px 11px;
+  color: var(--sub);
+  font-size: 9px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.ef-summary b {
+  font-weight: 500;
+  color: var(--text);
+}
+.ef-stage {
+  position: relative;
+  flex: 1;
+  background: radial-gradient(circle, #8eabb727 .7px, transparent 1px) center / 23px 23px,
+    radial-gradient(ellipse at center, #152126 0%, #0e1519 78%);
+  min-height: 0;
+  min-width: 0;
+}
+.ef-stage::before, .ef-stage::after {
+  content: '';
+  position: absolute;
+  width: 6px;
+  height: 6px;
+  border: solid #3e5059;
+  pointer-events: none;
+  z-index: 1;
+}
+.ef-stage::before { inset: 5px auto auto 7px; border-width: 1px 0 0 1px; }
+.ef-stage::after { inset: auto 7px 5px auto; border-width: 0 1px 1px 0; }
+.ef-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+.ef-canvas[tabindex='0'] { cursor: grab; }
+.ef-canvas[tabindex='0']:active { cursor: grabbing; }
+.ef-canvas:focus-visible { outline: 1px solid var(--cyan); outline-offset: -2px; }
+.ef-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  padding: 8px;
+  pointer-events: none;
+  text-align: center;
+  color: var(--sub);
+}
+.ef-scale { margin-right: auto; }
+.ef-selection { color: var(--text); }
+.ef-selection:empty { display: none; }

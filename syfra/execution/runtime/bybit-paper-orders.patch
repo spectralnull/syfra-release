@@ -1,0 +1,1027 @@
+diff --git a/monitor/market.py b/monitor/market.py
+index c4344b8..6010de6 100644
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -88,7 +88,7 @@ def quote(symbol):
+     last, mark = Decimal(row["lastPrice"]), Decimal(row["markPrice"])
+     if min(last, mark) <= 0:
+         raise ValueError("invalid quote")
+-    return {"last": str(last), "mark": str(mark), "at": observed, "event": event,
++    return {"last": str(last), "mark": str(mark), "bid": row.get("bid1Price"), "ask": row.get("ask1Price"), "at": observed, "event": event,
+             "next_funding": int(row["nextFundingTime"])}
+
+
+@@ -414,13 +414,13 @@ class Feed:
+                     register_entry_filters()
+                     outputs = evaluate_strategy(strategy, pd.DataFrame([frame]))
+                     sides = [s for s in passing if bool(outputs["entry_" + s].iloc[-1])]
+-            if len(sides) == 1 and spec.get("exit_mode") == SWEEP_BRACKET:
++            if len(sides) == 1 and spec.get("exit_mode") in (SWEEP_BRACKET, "sweep_wick_rr"):
+                 side = sides[0]
+                 record = records[side]
+                 wick = str(candle.low if side == "long" else candle.high)
+-                record["features"].update(exit_mode=SWEEP_BRACKET, sweep_stop_price=wick,
++                record["features"].update(exit_mode=spec["exit_mode"], sweep_stop_price=wick,
+                                           sweep_receipt_id=record["id"])
+-                record["id"] = canonical_hash((record["id"], SWEEP_BRACKET, side, wick))
++                record["id"] = canonical_hash((record["id"], spec["exit_mode"], side, wick))
+             if window is not None and milliseconds() > deadline:
+                 at = milliseconds()
+                 return unavailable("decision_deadline_missed", False)
+diff --git a/monitor/paper.py b/monitor/paper.py
+index f542e90..af4bb8d 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -12,6 +12,7 @@ import os
+ from pathlib import Path
+ import sqlite3
+ import signal_outbox
++import paper_orders
+ import time
+
+ from wallets import db_path, selection, selection_lock, wallet_data
+@@ -49,16 +50,26 @@ def matches_campaign(snapshot):
+
+
+ @lru_cache(maxsize=4096)
+-def expected_strategy_model(symbol, hold, nominal, rule_json, plan_json):
+-    from factory.candidates import build_candidate
+-    strategy = build_candidate(symbol, hold, nominal, json.loads(rule_json), json.loads(plan_json))
++def expected_strategy_model(symbol, hold, nominal, rule_json, plan_json, multiple=3):
++    from factory.candidates import build_candidate, sweep_strategy
++    if hold is None:
++        strategy = sweep_strategy(symbol, hold, nominal, multiple) if multiple != 3 else sweep_strategy(symbol, hold, nominal)
++    else:
++        strategy = build_candidate(symbol, hold, nominal, json.loads(rule_json), json.loads(plan_json))
+     return strategy.name, strategy.model_dump(mode="json")
+
+
+ def strategy_approval(row, research):
+     search, rule = research.get("technicalSearch"), row.get("technical_rule")
++    policy = research.get("paperExecution")
++    if row.get("paper_execution") != policy:
++        return False
++    multiple = research.get("riskRewardMultiple", 3)
+     if research.get("exitMode") == signal_outbox.SWEEP_BRACKET:
+-        if search or rule is not None or row.get("exit_mode") != signal_outbox.SWEEP_BRACKET or row["hold_bars"] is not None:
++        mode = paper_orders.BRACKET if policy is not None else signal_outbox.SWEEP_BRACKET
++        if policy is not None and row.get("risk_multiple") != multiple:
++            return False
++        if search or rule is not None or row.get("exit_mode") != mode or row["hold_bars"] is not None:
+             return False
+     else:
+         if row.get("exit_mode") is not None or row["hold_bars"] not in (8, 16):
+@@ -68,7 +79,7 @@ def strategy_approval(row, research):
+         if not isinstance(rule, dict):
+             return False
+     name, model = expected_strategy_model(row["symbol"], row["hold_bars"], research["fixedQuoteUsdt"],
+-                                           json.dumps(rule, sort_keys=True), json.dumps(search, sort_keys=True))
++                                           json.dumps(rule, sort_keys=True), json.dumps(search, sort_keys=True), multiple)
+     return row["strategy_id"] == name and row["strategy_def"] == model
+
+
+@@ -93,6 +104,7 @@ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+
+
+ def ledger(db):
++    paper_orders.ledger(db)
+     db.execute("CREATE TABLE IF NOT EXISTS wallet (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
+     db.execute("CREATE TABLE IF NOT EXISTS fills (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+     db.execute("CREATE TABLE IF NOT EXISTS trades (symbol TEXT, opened INTEGER, value TEXT NOT NULL, PRIMARY KEY(symbol, opened))")
+@@ -135,10 +147,9 @@ def enter(db, st, spec, sig, q, observation=None):
+     receipt = sig["receipts"][side]
+     if q["event"] < receipt["available_at"]:
+         return decline("quote_before_signal")
+-    if q["at"] >= receipt["valid_until"]:
++    if max(q["at"], q["event"]) >= receipt["valid_until"]:
+         return decline("entry_window_expired")
+-    exit_ms = sig["bar_end"] + int(spec["hold_bars"]) * STEP
+-    if max(q["at"], q["event"]) >= exit_ms:
++    if spec["hold_bars"] is not None and max(q["at"], q["event"]) >= sig["bar_end"] + int(spec["hold_bars"]) * STEP:
+         return decline("scheduled_exit_reached")
+     if q["next_funding"] <= q["at"]:
+         return decline("funding_due")
+@@ -149,7 +160,10 @@ def enter(db, st, spec, sig, q, observation=None):
+         return decline("position_already_open")
+     if sig["bar_end"] == st["last_exit"].get(sym):
+         return decline("same_bar_reentry")
+-    reserved = sum(D(p["quantity"]) * D(p["price"]) for p in st["positions"].values())
++    if "paper_execution" in spec:
++        reason = paper_orders.admit(db, st, spec, sig, q, marked_equity(st), open_position, fill_price, observation)
++        return decline(reason) if reason else True
++    reserved = paper_orders.committed(st)
+     free = min(D(st["cash"]), marked_equity(st)) - reserved
+     price = fill_price(q["last"], side == "long", spec)
+     fee_rate = D(str(spec["fee_bps"])) / 10000
+@@ -158,7 +172,15 @@ def enter(db, st, spec, sig, q, observation=None):
+     gross = qty * price
+     if min(price,qty) <= 0 or qty < D(str(spec["minimum_quantity"])) or gross < D(str(spec["minimum_notional_usdt"])):
+         return decline("insufficient_funds" if target < D(str(spec["fixed_quote_usdt"])) else "quantity_below_minimum")
+-    fee = gross * fee_rate
++    open_position(db, st, spec, sig, q, qty, price)
++    return True
++
++
++def open_position(db, st, spec, sig, q, qty, price):
++    side, sym = sig["side"], spec["symbol"]
++    receipt = sig["receipts"][side]
++    exit_ms = sig["bar_end"] + int(spec["hold_bars"]) * STEP if spec["hold_bars"] is not None else None
++    fee = qty * price * D(str(spec["fee_bps"])) / 10000
+     zone_source = receipt.get("features", {}).get("zone_source")
+     adjust(st, -fee)
+     st["positions"][sym] = {"symbol": sym, "strategy_id": spec["strategy_id"], "campaign_id": spec.get("campaign_id"), "side": side,
+@@ -167,7 +189,7 @@ def enter(db, st, spec, sig, q, observation=None):
+         "exit_ms": exit_ms, "entry_fee": str(fee),
+         "funding_posted": "0", "spec": spec, "zone_source": zone_source, "next_funding": q["next_funding"]}
+     log_fill(db,sym,spec,side,"open",qty,price,fee,-fee,q["at"],receipt_id=receipt["id"],zone_source=zone_source)
+-    return True
++    return st["positions"][sym]
+
+
+ def position_zone_source(position):
+@@ -193,17 +215,24 @@ def update_position(db, st, p, q):
+         if q["next_funding"] <= q["at"]:
+             raise ValueError("stale next funding time")
+     p.update(next_funding=q["next_funding"], mark_price=q["mark"], mark_at_ms=q["at"])
+-    if q["at"] < p["exit_ms"]:
+-        return
+-    price = fill_price(q["last"], side == "short", spec)
++    if "paper_execution" in spec:
++        exit_result = paper_orders.exit_fill(db, p, q, fill_price)
++        if exit_result is None:
++            return
++        price, reason = exit_result
++    else:
++        if q["at"] < p["exit_ms"]:
++            return
++        price = fill_price(q["last"], side == "short", spec)
++        reason = "time_exit"
+     fee = price * qty * D(str(spec["fee_bps"])) / 10000
+     realized = (price - entry) * sign * qty - fee
+     adjust(st, realized)
+-    log_fill(db,sym,spec,side,"close",qty,price,fee,realized,q["at"],reason="time_exit",zone_source=position_zone_source(p))
++    log_fill(db,sym,spec,side,"close",qty,price,fee,realized,q["at"],reason=reason,zone_source=position_zone_source(p))
+     trade = {"symbol": sym, "side": side, "strategy_id": spec["strategy_id"], "campaign_id": spec.get("campaign_id"), "opened_at":p["opened_at"],
+              "opened_ms":p["opened_ms"], "closed_at":iso(q["at"]), "entry_price":str(entry), "zone_source":position_zone_source(p),
+              "exit_price":str(price), "quantity":str(qty), "funding_usdt":p["funding_posted"],
+-             "fees_usdt":str(D(p["entry_fee"])+fee),
++             "fees_usdt":str(D(p["entry_fee"])+fee), "exit_reason":reason,
+              "net_before_funding":str(realized-D(p["entry_fee"]))}
+     db.execute("INSERT INTO trades VALUES (?,?,?)",(sym,p["opened_ms"],json.dumps(trade)))
+     st["last_exit"][sym] = q["at"] // STEP * STEP
+@@ -337,7 +366,26 @@ def manage_positions(db, st, errors, price_for=None):
+     return st
+
+
+-def cycle(db, feed, root, gate=None):
++def manage_entries(db, st, allowed, gate, errors):
++    for sym in list(st.get("pending_entries", {})):
++        try:
++            entry = st["pending_entries"][sym]
++            tick = quote(sym) if allowed(entry) and milliseconds() < entry["expires_ms"] else None
++            with (gate.lock() if gate else nullcontext()), db:
++                now = milliseconds()
++                if not allowed(entry) or now >= entry["expires_ms"]:
++                    reason = "entry_window_expired" if now >= entry["expires_ms"] else "admission_blocked"
++                    paper_orders.cancel_entry(db, st, sym, now, reason)
++                elif tick:
++                    paper_orders.advance_entry(db, st, sym, tick, open_position, marked_equity(st))
++                save(db, st)
++        except Exception as exc:
++            st = ledger(db)
++            errors.append(f"{sym}: {str(exc)[:200]}")
++    return st
++
++
++def cycle(db, feed, root, gate=None, wallet_id=None):
+     errors, approved, campaign_id = [], [], None
+     signal_outbox.attach(db, root)
+     st = manage_positions(db, ledger(db), errors)
+@@ -356,7 +404,8 @@ def cycle(db, feed, root, gate=None):
+             candidates = snapshot["approved"]
+             if not isinstance(candidates, list):
+                 raise ValueError("invalid approved list")
+-            approved = sorted(({**r, "entry_window_seconds": research["entryWindowSeconds"]}
++            approved = sorted(({**r, "entry_window_seconds": research["entryWindowSeconds"],
++                                 "max_positions": research.get("maxPositions")}
+                                for r in candidates if approval(r, campaign_id, research)),
+                               key=lambda r: (-(Fraction(r["net_gains_usdt"]) / Fraction(r["net_losses_usdt"])), r["strategy_id"]))
+             if len(approved) != len(candidates):
+@@ -366,12 +415,20 @@ def cycle(db, feed, root, gate=None):
+     def selected(policy):
+         return ((policy["lastCommand"] or {}).get("action") != "reset"
+                 and campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
+-                and (research.get("exitMode") != signal_outbox.SWEEP_BRACKET or policy.get("paperEntries") is False)
++                and (not policy.get("paperWalletId") or policy["paperWalletId"] == wallet_id)
++                and (research.get("exitMode") != signal_outbox.SWEEP_BRACKET or
++                     research.get("paperExecution") is not None or policy.get("paperEntries") is False)
+                 and same_profile(policy.get("researchProfile"), research))
+
+     policy = gate.policy() if gate else DEFAULT
+     if not selected(policy):
+         approved = []
++    def entry_allowed(entry):
++        current = gate.policy() if gate else policy
++        return (selected(current) and entry["spec"]["campaign_id"] == campaign_id and
++                allows_entries(current, entry["signal"]["bar_end"], campaign_end, research))
++
++    st = manage_entries(db, st, entry_allowed, gate, errors)
+     end = milliseconds() // STEP * STEP
+     try:
+         feed.prepare(row["symbol"] for row in approved)
+@@ -383,8 +440,9 @@ def cycle(db, feed, root, gate=None):
+     members, definitions = publication_groups(db, approved if ready else (), campaign_id, end, errors)
+     signals, failed_entries = {}, set()
+     for spec in approved if ready else ():
+-        if st["positions"] and time.monotonic() - last_managed >= 10:
++        if (st["positions"] or st.get("pending_entries")) and time.monotonic() - last_managed >= 10:
+             st = manage_positions(db, st, errors)
++            st = manage_entries(db, st, entry_allowed, gate, errors)
+             last_managed = time.monotonic()
+         key = str(spec["campaign_id"]) + "/" + str(spec["strategy_id"])
+         if key not in st["enrolled"]:
+@@ -416,11 +474,15 @@ def cycle(db, feed, root, gate=None):
+             decision_at = max(r["available_at"] for r in sig["receipts"].values())
+             reason = None
+             if sig["side"]:
+-                if sig["bar_end"] <= max(st["enrolled"][key], st.get("selected_after_ms", 0)):
++                # UI wallet selection does not change a campaign bound to this ledger.
++                selected_after = 0 if policy.get("paperWalletId") else st.get("selected_after_ms", 0)
++                if sig["bar_end"] <= max(st["enrolled"][key], selected_after):
+                     reason = "enrollment_bar"
+                 elif spec["symbol"] in st["positions"]:
+                     reason = "position_already_open"
+-                elif "maxPositions" in research and len(st["positions"]) >= research["maxPositions"]:
++                elif spec["symbol"] in st.get("pending_entries", {}):
++                    reason = "order_pending"
++                elif "maxPositions" in research and len(st["positions"]) + len(st.get("pending_entries", {})) >= research["maxPositions"]:
+                     reason = "position_limit_reached"
+                 elif st["funding"]:
+                     reason = "funding_pending"
+@@ -437,7 +499,7 @@ def cycle(db, feed, root, gate=None):
+                 if eligible:
+                     if not tick:
+                         reason = "quote_unavailable"
+-                    elif not allows_entries(gate.policy() if gate else policy, sig["bar_end"], campaign_end, research):
++                    elif not entry_allowed({"spec": spec, "signal": sig}):
+                         reason = "admission_blocked"
+                     elif milliseconds() >= min(sig["receipts"][sig["side"]]["valid_until"],
+                                                sig["bar_end"] + spec["entry_window_seconds"] * 1000 + 1):
+@@ -460,9 +522,23 @@ def cycle(db, feed, root, gate=None):
+             feed.warmup({spec["symbol"]:spec for spec in approved})
+         except Exception as error:
+             errors.append(f"Aquecimento dos pivôs: {str(error)[:180]}")
++    policy = gate.policy() if gate else policy
++    admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" else
++                 "signals_only" if not policy.get("paperEntries", True) else
++                 "blocked" if policy["intent"] == "pause" else
++                 "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
++    portfolio = portfolio_view(db, st, errors)
++    status = ("degraded" if errors or portfolio["equity_usdt"] is None else
++              "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
++    return {**portfolio, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++            "admission_after_ms":policy["resumeAfterMs"], "status":status,
++            "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
++            "approved_count":len(approved)}
++
++
++def portfolio_view(db, st, errors):
+     at, complete, value = record_equity(db, st)
+     history = [json.loads(r[0]) for r in db.execute("SELECT value FROM equity ORDER BY slot DESC LIMIT 300")][::-1]
+-    status = "degraded" if errors or not complete else "running" if approved or st["positions"] else "waiting_approval"
+     positions = []
+     for saved in st["positions"].values():
+         position = {k:v for k,v in saved.items() if k != "spec"}
+@@ -486,20 +562,16 @@ def cycle(db, feed, root, gate=None):
+         key = str(observation.get("campaign_id")) + "/" + str(observation.get("strategy_id"))
+         enrolled = st["enrolled"].get(key)
+         observation["enrollment_bar"] = enrolled is not None and observation["bar_end"] <= enrolled
+-    policy = gate.policy() if gate else policy
+-    admission = ("blocked" if (policy["lastCommand"] or {}).get("action") == "reset" else
+-                 "signals_only" if not policy.get("paperEntries", True) else
+-                 "blocked" if policy["intent"] == "pause" else
+-                 "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"sweep_bracket_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+-            "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+-            "rule_version":RULE_ID,"campaign_id":campaign_id,
+-            "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
++    committed = paper_orders.committed(st)
++    free = max(D(0), min(D(st["cash"]), marked_equity(st)) - committed) if complete else None
++    return {"schema_version":2,"mode":"paper","venue":"Bybit Linear","rule_version":RULE_ID,
++            "reserved_margin_usdt":str(committed), "available_margin_usdt":str(free) if free is not None else None,
++            "orders":paper_orders.recent(db),"heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+             "equity_usdt":value,"pnl_usdt":value-float(initial_capital) if value is not None else None,"equity_history":history,
+             "trades":trades, "realized_pnl_usdt":None if pending - open_keys else float(marked_equity(st)-initial_capital-open_pnl),
+             "unrealized_pnl_usdt":float(open_pnl) if all(p["unrealized_pnl_usdt"] is not None for p in positions) else None,
+-            "approved_count":len(approved),"positions":positions,"fills":recent(db,"fills",80),
++            "positions":positions,"fills":recent(db,"fills",80),
+             "observations":observations,"pending_funding_count":len(st["funding"]),
+             "errors":errors[:15]}
+
+@@ -529,10 +601,12 @@ def manage_inactive_wallets(folder, inactive):
+         try:
+             path = db_path(folder, name)
+             wallet, funding = wallet_data(path, name)
+-            if not wallet["positions"] and not funding:
++            if not wallet["positions"] and not funding and not wallet.get("pendingEntries"):
+                 continue
+             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+-                state = manage_positions(db, ledger(db), issues, price_for)
++                state = ledger(db)
++                state = manage_entries(db, state, lambda entry: False, None, issues)
++                state = manage_positions(db, state, issues, price_for)
+                 record_equity(db, state)
+         except Exception as error:
+             issues.append(str(error)[:180])
+@@ -557,22 +631,26 @@ def main():
+             while True:
+                 with selection_lock(dest):
+                     _, selected, names = selection(dest)
+-                    if selected != wallet_id:
++                    # Pending entries and exposure stay on the wallet captured by the controller.
++                    pinned = gate.policy().get("paperWalletId") or selected
++                    if pinned != "default" and pinned not in names:
++                        raise RuntimeError("The campaign paper wallet is unavailable.")
++                    if pinned != wallet_id:
+                         if db is not None:
+                             db.close()
+-                        path = db_path(dest, selected)
+-                        if selected != "default" and not path.is_file():
++                        path = db_path(dest, pinned)
++                        if pinned != "default" and not path.is_file():
+                             raise RuntimeError("Selected paper ledger is missing.")
+                         db = sqlite3.connect(path)
+-                        wallet_id = selected
++                        wallet_id = pinned
+                     if feed is None:
+                         # Keep one public bar cache and its in-flight captures across selections.
+                         # Reuse the legacy ledger's observed_bars, or the first registered wallet's.
+                         cache = db_path(dest, names[0]) if names else path
+                         feed_db = sqlite3.connect(cache if cache.is_file() else path)
+                         feed = Feed(feed_db)
+-                    status = cycle(db,feed,config.state_dir,gate=gate)
+-                    issues = manage_inactive_wallets(dest, (name for name in names if name != selected))
++                    status = cycle(db,feed,config.state_dir,gate=gate,wallet_id=wallet_id)
++                    issues = manage_inactive_wallets(dest, (name for name in names if name != wallet_id))
+                     if issues:
+                         status["status"] = "degraded"
+                         status["errors"].extend(issues[:15])
+@@ -580,6 +658,16 @@ def main():
+                     tmp = dest / "status.json.tmp"
+                     tmp.write_text(json.dumps(status, ensure_ascii=False, allow_nan=False))
+                     os.replace(tmp,dest / "status.json")
++                    if selected == wallet_id:
++                        portfolio = status
++                    else:
++                        with closing(sqlite3.connect(db_path(dest, selected))) as view_db:
++                            portfolio = portfolio_view(view_db, ledger(view_db), issues)
++                        portfolio.update(wallet_id=selected, status="degraded" if issues else "running",
++                                         campaign_id=None, approved_count=0)
++                    tmp = dest / "portfolio.json.tmp"
++                    tmp.write_text(json.dumps(portfolio, ensure_ascii=False, allow_nan=False))
++                    os.replace(tmp, dest / "portfolio.json")
+                 if config.once:
+                     return
+                 # Wake just after the UTC boundary to observe the close inside the QI decision deadline.
+diff --git a/monitor/paper_orders.py b/monitor/paper_orders.py
+new file mode 100644
+index 0000000..b6aa0c0
+--- /dev/null
++++ b/monitor/paper_orders.py
+@@ -0,0 +1,318 @@
++"""Bybit paper orders matched forward against public quotes. Every row belongs to its wallet ledger."""
++from decimal import Decimal as D, ROUND_DOWN
++import hashlib
++import json
++
++
++
++BRACKET = "sweep_wick_rr"
++
++
++def ledger(db):
++    db.execute("""CREATE TABLE IF NOT EXISTS paper_orders (
++        order_id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, value TEXT NOT NULL)""")
++    db.execute("CREATE INDEX IF NOT EXISTS paper_order_history ON paper_orders(created_ms DESC)")
++    db.execute("""CREATE INDEX IF NOT EXISTS paper_working_orders ON paper_orders(created_ms DESC)
++               WHERE json_extract(value, '$.status') IN ('open','waiting_trigger')""")
++    db.execute("""CREATE INDEX IF NOT EXISTS paper_suspended_orders ON paper_orders(created_ms DESC)
++               WHERE json_extract(value, '$.status') = 'suspended'""")
++
++
++def recent(db, limit=150):
++    return [json.loads(row[0]) for row in db.execute("""
++        WITH latest AS (SELECT rowid FROM paper_orders ORDER BY created_ms DESC,rowid DESC LIMIT ?),
++             visible AS (SELECT rowid FROM latest UNION SELECT rowid FROM paper_orders
++                         WHERE json_extract(value, '$.status') IN ('open','waiting_trigger')
++                         UNION SELECT rowid FROM paper_orders WHERE json_extract(value, '$.status') = 'suspended')
++        SELECT value FROM paper_orders WHERE rowid IN visible ORDER BY created_ms DESC,rowid DESC""", (limit,))]
++
++
++def write(db, order):
++    db.execute("""INSERT INTO paper_orders VALUES(?,?,?) ON CONFLICT(order_id)
++               DO UPDATE SET value=excluded.value""",
++               (order["order_id"], order["created_ms"], json.dumps(order, allow_nan=False)))
++
++
++def load(db, ident):
++    return json.loads(db.execute("SELECT value FROM paper_orders WHERE order_id=?", (ident,)).fetchone()[0])
++
++
++def ticket(spec, receipt, purpose, mode, side, quantity, at, *, trigger=None, limit=None):
++    identity = [spec["campaign_id"], spec["strategy_id"], spec["symbol"], receipt, purpose]
++    ident = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
++    return dict(order_id=ident, receipt_id=receipt, symbol=spec["symbol"], strategy_id=spec["strategy_id"],
++                campaign_id=spec["campaign_id"], side=side, mode=mode, purpose=purpose,
++                quantity=str(quantity), limit_price=str(limit) if limit is not None else None,
++                trigger_price=str(trigger) if trigger is not None else None, fill_price=None,
++                created_ms=at, updated_ms=at, status="waiting_trigger" if trigger is not None else "open",
++                amendments=0)
++
++
++def finish(db, order, status, at, *, price=None, reason=None):
++    order.update(status=status, updated_ms=at)
++    if price is not None:
++        order["fill_price"] = str(price)
++    if reason:
++        order["reason"] = reason
++    write(db, order)
++
++
++def book(q):
++    if not q:
++        return None
++    try:
++        bid, ask = D(str(q["bid"])), D(str(q["ask"]))
++        if bid.is_finite() and ask.is_finite() and 0 < bid <= ask:
++            return bid, ask
++    except (ArithmeticError, KeyError, ValueError):
++        pass
++    return None
++
++
++def spread_ok(prices, policy):
++    limit = policy.get("maxSpreadBps")
++    bid, ask = prices
++    return limit is None or (ask - bid) * 20_000 <= D(str(limit)) * (bid + ask)
++
++
++def committed(st):
++    opened = sum(D(p["margin_usdt"]) if "margin_usdt" in p else D(p["quantity"]) * D(p["price"])
++                 for p in st["positions"].values())
++    return opened + sum(D(e["reserved"]) for e in st.get("pending_entries", {}).values())
++
++
++def terms(spec, side, price, receipt):
++    if spec.get("exit_mode") != BRACKET:
++        return None
++    from sweep_bracket import paper_levels
++
++    features = receipt["features"]
++    if features.get("exit_mode") != BRACKET:
++        raise ValueError("The paper signal has no matching sweep stop.")
++    return paper_levels(side, price, features["sweep_stop_price"], spec["tick_size"], spec["risk_multiple"])
++
++
++def capacity(st, spec, equity):
++    policy = spec["paper_execution"]
++    capital = min(D(st["cash"]), equity)
++    free = capital - committed(st)
++    if policy.get("positionSizing") == "margin_per_slot":
++        return min(free, capital / (spec.get("max_positions") or 1))
++    return free
++
++
++def reserve(spec, qty, price):
++    leverage = D(str(spec["paper_execution"].get("leverage", 1)))
++    return qty * price * (1 / leverage + D(str(spec["fee_bps"])) / 10000)
++
++
++def admit(db, st, spec, sig, q, equity, open_fill, slip, observation):
++    side = sig["side"]
++    buy = side == "long"
++    sym = spec["symbol"]
++    receipt = sig["receipts"][side]
++    policy = spec["paper_execution"]
++    mode = policy["entryMode"]
++    pending = st.setdefault("pending_entries", {})
++    if sym in pending:
++        return "order_pending"
++    if sym in st["positions"]:
++        return "position_already_open"
++    if spec.get("max_positions") and len(st["positions"]) + len(pending) >= spec["max_positions"]:
++        return "position_limit_reached"
++    prices = book(q)
++    if prices is None:
++        return "quote_unavailable"
++    if not spread_ok(prices, policy):
++        return "spread_exceeds_limit"
++    bid, ask = prices
++    price = slip(ask if buy else bid, buy, spec) if mode == "market" else (bid if buy else ask)
++    budget = capacity(st, spec, equity)
++    qty = budget / reserve(spec, D(1), price)
++    if policy.get("positionSizing", "fixed_notional") == "fixed_notional":
++        qty = min(qty, D(str(spec["fixed_quote_usdt"])) / price)
++    step = D(str(spec["quantity_step"]))
++    qty = (qty / step).to_integral_value(rounding=ROUND_DOWN) * step
++    if qty <= 0 or qty < D(str(spec["minimum_quantity"])) or qty * price < D(str(spec["minimum_notional_usdt"])):
++        return "insufficient_funds" if budget <= 0 else "quantity_below_minimum"
++    try:
++        terms(spec, side, price, receipt)
++    except (ValueError, KeyError, ArithmeticError):
++        return "invalid_bracket_at_fill"
++    order = ticket(spec, receipt["id"], "entry", mode, side, qty, q["at"],
++                   limit=None if mode == "market" else price)
++    if db.execute("SELECT 1 FROM paper_orders WHERE order_id=?", (order["order_id"],)).fetchone():
++        return "order_already_recorded"
++    expiry = min(receipt["valid_until"], sig["bar_end"] + spec["entry_window_seconds"] * 1000 + 1)
++    if spec["hold_bars"] is not None:
++        from market import STEP
++        expiry = min(expiry, sig["bar_end"] + spec["hold_bars"] * STEP)
++    entry = dict(order_id=order["order_id"], reserved=str(reserve(spec, qty, price)), spec=spec,
++                 signal=sig, expires_ms=expiry)
++    if mode == "market":
++        fill_entry(db, st, entry, order, q, price, open_fill)
++    else:
++        pending[sym] = entry
++        order["quote_ms"] = q["event"]
++        order["expires_ms"] = expiry
++        write(db, order)
++    if observation is not None:
++        observation["paper_order_id"] = order["order_id"]
++    return None
++
++
++def fill_entry(db, st, entry, order, q, price, open_fill):
++    spec, signal = entry["spec"], entry["signal"]
++    qty = D(order["quantity"])
++    side = order["side"]
++    levels_ = terms(spec, side, price, signal["receipts"][side])
++    position = open_fill(db, st, spec, signal, q, qty, price)
++    position.update(leverage=str(spec["paper_execution"].get("leverage", 1)),
++                    margin_usdt=str(qty * price / D(str(spec["paper_execution"].get("leverage", 1)))),
++                    entry_order_id=order["order_id"], receipt_id=order["receipt_id"])
++    if levels_ is not None:
++        stop, target = levels_
++        position.update(stop_price=str(stop), target_price=str(target))
++        policy = spec["paper_execution"]
++        for purpose, trigger, mode in (("stop", stop, policy.get("stopMode", "market")), ("target", target, policy["exitMode"])):
++            child = ticket(spec, order["receipt_id"], purpose, mode, side, qty, q["at"], trigger=trigger)
++            write(db, child)
++            position[purpose + "_order_id"] = child["order_id"]
++    finish(db, order, "filled", q["at"], price=price)
++    st.get("pending_entries", {}).pop(spec["symbol"], None)
++
++
++def cancel_entry(db, st, sym, at, reason):
++    entry = st["pending_entries"].pop(sym)
++    finish(db, load(db, entry["order_id"]), "cancelled", at, reason=reason)
++
++
++def passive(db, order, q, prices, buy, *, bound=None, can_amend=None):
++    """Check the old limit against a later book before repricing the remaining order."""
++    if q["event"] <= order["quote_ms"]:
++        return None
++    bid, ask = prices
++    limit = D(order["limit_price"])
++    if (ask <= limit if buy else bid >= limit):
++        return limit
++    if order["mode"] == "chase_continuous" or (order["mode"] == "chase_once" and not order["amendments"]):
++        next_price = bid if buy else ask
++        if bound is not None:
++            next_price = min(next_price, bound) if buy else max(next_price, bound)
++        if limit != next_price and (can_amend is None or can_amend(next_price)):
++            order.update(limit_price=str(next_price), amendments=order["amendments"] + 1, updated_ms=q["at"])
++    order["quote_ms"] = q["event"]
++    write(db, order)
++    return None
++
++
++def advance_entry(db, st, sym, q, open_fill, equity):
++    entry = st["pending_entries"][sym]
++    spec = entry["spec"]
++    if max(q["at"], q["event"]) >= entry["expires_ms"]:
++        cancel_entry(db, st, sym, q["at"], "entry_window_expired")
++        return
++    prices = book(q)
++    if prices is None or not spread_ok(prices, spec["paper_execution"]) or q["next_funding"] <= q["at"] or st["funding"]:
++        return
++    order = load(db, entry["order_id"])
++    side = order["side"]
++    qty = D(order["quantity"])
++    # Repricing may use only the same slot and the wallet's free collateral.
++    capital = min(D(st["cash"]), equity)
++    budget = capital - committed(st) + D(entry["reserved"])
++    if spec["paper_execution"].get("positionSizing") == "margin_per_slot":
++        budget = min(budget, capital / (spec.get("max_positions") or 1))
++
++    def can_amend(price):
++        try:
++            terms(spec, side, price, entry["signal"]["receipts"][side])
++        except (ValueError, ArithmeticError):
++            return False
++        amount = reserve(spec, qty, price)
++        if amount > budget:
++            # Replacing a passive order cannot reserve more margin than its slot.
++            step = D(str(spec["quantity_step"]))
++            lots = (budget / reserve(spec, step, price)).to_integral_value(rounding=ROUND_DOWN)
++            qty_new = lots * step
++            if qty_new <= 0 or qty_new < D(str(spec["minimum_quantity"])) or qty_new * price < D(str(spec["minimum_notional_usdt"])):
++                return False
++            order["quantity"] = str(qty_new)
++            amount = reserve(spec, qty_new, price)
++        entry["reserved"] = str(amount)
++        return True
++
++    fill = passive(db, order, q, prices, side == "long", can_amend=can_amend)
++    if fill is not None:
++        fill_entry(db, st, entry, order, q, fill, open_fill)
++
++
++def bracket_exit(db, p, q):
++    """A triggered stop owns the remaining position, even through restarts or a price reversal."""
++    stop_order = load(db, p["stop_order_id"])
++    long = p["side"] == "long"
++    last, stop, target = D(q["last"]), D(p["stop_price"]), D(p["target_price"])
++    stop_hit = last <= stop if long else last >= stop
++    if stop_order["status"] == "open" or stop_hit:
++        if stop_order["status"] == "waiting_trigger":
++            stop_order.update(status="open", triggered_ms=q["event"], updated_ms=q["at"])
++            write(db, stop_order)
++            sibling = load(db, p["target_order_id"])
++            finish(db, sibling, "suspended", q["at"], reason="stop_triggered")
++        return stop_order, "stop_loss", None, p["target_order_id"]
++    target_order = load(db, p["target_order_id"])
++    if target_order["status"] == "waiting_trigger":
++        hit = last >= target if long else last <= target
++        if not hit:
++            return None
++        target_order.update(status="open", triggered_ms=q["event"], updated_ms=q["at"])
++        write(db, target_order)
++    return target_order, "take_profit", target, p["stop_order_id"]
++
++
++def exit_fill(db, p, q, slip):
++    """Return a confirmed exit price and reason. Keep collateral reserved until the fill."""
++    spec = p["spec"]
++    if q["event"] < p["opened_ms"] or q["event"] <= p.get("last_exit_event_ms", -1):
++        return None
++    p["last_exit_event_ms"] = q["event"]
++    bound = sibling_id = None
++    if p.get("stop_order_id"):
++        chosen = bracket_exit(db, p, q)
++        if chosen is None:
++            return None
++        order, reason, bound, sibling_id = chosen
++    else:
++        if q["at"] < p["exit_ms"]:
++            return None
++        reason = "time_exit"
++        if p.get("exit_order_id"):
++            order = load(db, p["exit_order_id"])
++        else:
++            order = ticket(spec, p["receipt_id"], "exit", spec["paper_execution"]["exitMode"], p["side"],
++                           p["quantity"], q["at"])
++            p["exit_order_id"] = order["order_id"]
++            write(db, order)
++    prices = book(q)
++    if prices is None:
++        # The LAST trigger is already durable. Wait for executable BBO on a subsequent poll.
++        return None
++    bid, ask = prices
++    buy = p["side"] == "short"
++    if order["mode"] == "market":
++        price = slip(ask if buy else bid, buy, spec)
++    elif order["limit_price"] is None:
++        price = bid if buy else ask
++        if bound is not None:
++            price = min(price, bound) if buy else max(price, bound)
++        order.update(limit_price=str(price), quote_ms=q["event"], updated_ms=q["at"])
++        write(db, order)
++        return None
++    else:
++        price = passive(db, order, q, prices, buy, bound=bound)
++        if price is None:
++            return None
++    finish(db, order, "filled", q["at"], price=price)
++    if sibling_id:
++        finish(db, load(db, sibling_id), "cancelled", q["at"], reason="other_exit_filled")
++    return price, reason
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+index 483f940..47b3d35 100644
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -95,7 +95,7 @@ def record(db, spec, signal, variants):
+         "INSERT OR IGNORE INTO live_signals.decisions VALUES (?,?,?,?,?,?)",
+         (*key, json.dumps(signal, allow_nan=False), json.dumps(variants, allow_nan=False)),
+     )
+-    if stored.rowcount:
++    if stored.rowcount and "paper_execution" not in spec:
+         side = signal.get("side")
+         receipt = signal["receipts"].get(side, {})
+         at, end = receipt.get("available_at"), signal["bar_end"]
+diff --git a/monitor/test_paper_orders.py b/monitor/test_paper_orders.py
+new file mode 100644
+index 0000000..3a6cc43
+--- /dev/null
++++ b/monitor/test_paper_orders.py
+@@ -0,0 +1,285 @@
++"""Forward Bybit depth, simulated orders and protected exits in an isolated paper wallet."""
++from contextlib import closing
++from decimal import Decimal as D
++import json
++from pathlib import Path
++import sqlite3
++import sys
++from tempfile import TemporaryDirectory
++import unittest
++from unittest.mock import patch
++
++import paper
++import paper_orders as orders
++from market import STEP
++import wallets
++from test_wallets import request
++
++
++NOW = 100 * STEP
++
++
++def book(bid="100", ask="100.1", *, at=NOW + 10, last=None):
++    return dict(bid=bid, ask=ask, last=last or bid, mark=bid, at=at, event=at, next_funding=at + 10 * STEP)
++
++
++def candidate(entry="market", exit="market", *, risk=None):
++    out = dict(symbol="BTCUSDT", strategy_id="s", campaign_id="demo", fixed_quote_usdt=250, fee_bps=5.5,
++               slippage_bps=2, tick_size=".01", quantity_step=".001", minimum_quantity=".001",
++               minimum_notional_usdt=5, entry_window_seconds=120, max_positions=20, hold_bars=8,
++               paper_execution=dict(entryMode=entry, exitMode=exit, maxSpreadBps=15,
++                                    leverage=10, positionSizing="margin_per_slot"))
++    if risk is not None:
++        out.update(exit_mode=orders.BRACKET, risk_multiple=risk, hold_bars=None)
++    return out
++
++
++def receipt(side="long"):
++    return dict(side=side, bar_end=NOW, receipts={side: dict(id="signal-" + side, available_at=NOW + 1,
++                valid_until=NOW + 120001, features={"exit_mode": orders.BRACKET,
++                "sweep_stop_price": "95" if side == "long" else "103", "zone_source": "pivot_proxy"})})
++
++
++class PaperOrders(unittest.TestCase):
++    def setUp(self):
++        self.folder = Path(self.enterContext(TemporaryDirectory()))
++        self.path = self.folder / "wallet.sqlite3"
++        self.restart()
++        self.obs = {}
++
++    def restart(self):
++        self.db = self.enterContext(closing(sqlite3.connect(self.path)))
++        self.st = paper.ledger(self.db)
++
++    def enter(self, spec, side="long", q=None):
++        with self.db:
++            ok = paper.enter(self.db, self.st, spec, receipt(side), q or book(), self.obs)
++            paper.save(self.db, self.st)
++        return ok
++
++    def advance(self, sym, q):
++        with self.db:
++            orders.advance_entry(self.db, self.st, sym, q, paper.open_position, paper.marked_equity(self.st))
++            paper.save(self.db, self.st)
++
++    def mark(self, sym, q):
++        with self.db:
++            paper.update_position(self.db, self.st, self.st["positions"][sym], q)
++            paper.save(self.db, self.st)
++
++    def test_market_entry_uses_its_side_book_and_slot_margin(self):
++        self.assertTrue(self.enter(candidate()))
++        pos, = self.st["positions"].values()
++        self.assertEqual(pos["price"], "100.13")
++        self.assertLessEqual(D(pos["margin_usdt"]) + D(pos["entry_fee"]), 50)
++        self.assertGreater(D(pos["quantity"]) * D(pos["price"]), 495)
++        self.assertEqual(pos["leverage"], "10")
++        self.assertEqual(orders.load(self.db, self.obs["paper_order_id"])["status"], "filled")
++        self.mark("BTCUSDT", book("106", "106.02", at=NOW+8*STEP))
++        self.assertFalse(self.st["positions"])
++        close, = [o for o in orders.recent(self.db) if o["purpose"] == "exit"]
++        self.assertEqual((close["mode"], close["fill_price"]), ("market", "105.97"))
++
++    def test_twenty_slots_include_both_working_orders_and_open_positions(self):
++        for i in range(20):
++            policy = candidate("market" if i % 2 else "limit_gtc")
++            self.assertTrue(self.enter(dict(policy, symbol=f"T{i}USDT")))
++        self.assertEqual((len(self.st["positions"]), len(self.st["pending_entries"])), (10, 10))
++        self.assertLessEqual(orders.committed(self.st), D(self.st["cash"]))
++        self.assertFalse(self.enter(dict(candidate(), symbol="EXTRAUSDT")))
++        self.assertEqual(self.obs["paper_entry_reason"], "position_limit_reached")
++
++    def test_gtc_survives_restart_reserves_a_slot_and_expires_exactly_once(self):
++        spec = candidate("limit_gtc")
++        spec["max_positions"] = 1
++        self.assertTrue(self.enter(spec))
++        reserve = orders.committed(self.st)
++        self.assertGreater(reserve, 990)
++        self.assertFalse(self.enter(dict(spec, symbol="ETHUSDT")))
++        self.assertEqual(self.obs["paper_entry_reason"], "position_limit_reached")
++        self.db.close()
++        self.restart()
++        self.assertEqual(orders.committed(self.st), reserve)
++        # Replaying the admission quote cannot fill or reprice a resting order.
++        self.advance("BTCUSDT", book("99", "99.9"))
++        self.assertFalse(self.st["positions"])
++        self.advance("BTCUSDT", book("99", "99.9", at=NOW+120001))
++        self.assertEqual(orders.committed(self.st), 0)
++        order, = orders.recent(self.db)
++        self.assertEqual((order["status"], order["reason"]), ("cancelled", "entry_window_expired"))
++        self.assertFalse(self.st["positions"])
++        self.assertFalse(self.enter(spec))
++        self.assertEqual(self.obs["paper_entry_reason"], "order_already_recorded")
++
++    def test_spread_blocks_admission_and_a_pending_entry_fill(self):
++        spec = candidate("limit_gtc")
++        self.assertFalse(self.enter(spec, q=book("100", "100.16")))
++        self.assertEqual(self.obs["paper_entry_reason"], "spread_exceeds_limit")
++        self.assertTrue(self.enter(spec))
++        self.advance("BTCUSDT", book("98", "99.98", at=NOW+11))
++        self.assertFalse(self.st["positions"])
++        self.advance("BTCUSDT", book("99.98", "99.99", at=NOW+12))
++        self.assertEqual(self.st["positions"]["BTCUSDT"]["price"], "100")
++
++    def test_gtc_chase_once_and_continuous_use_distinct_limits(self):
++        for i, (mode, expected, amendments) in enumerate((("limit_gtc", "100.1", 0),
++                ("chase_once", "99.91", 1), ("chase_continuous", "99.81", 2))):
++            with self.subTest(mode=mode):
++                spec = dict(candidate(mode), symbol=f"C{i}USDT")
++                self.assertTrue(self.enter(spec, "short"))
++                self.advance(spec["symbol"], book("99.9", "99.91", at=NOW+11))
++                self.advance(spec["symbol"], book("99.8", "99.81", at=NOW+12))
++                order = orders.load(self.db, self.obs["paper_order_id"])
++                self.assertEqual((order["limit_price"], order["amendments"]), (expected, amendments))
++                self.advance(spec["symbol"], book("100.1", "100.12", at=NOW+13))
++                self.assertEqual(self.st["positions"][spec["symbol"]]["price"], expected)
++
++    def test_rr_calculated_from_fill_and_other_leg_cancelled_for_both_directions(self):
++        for i, multiple in enumerate([3, 6, 10, 20]):
++            for side in ("long", "short"):
++                sym = f"{side}{i}USDT"
++                with self.subTest(multiple=multiple, side=side):
++                    q = book("100", "100.01")
++                    self.assertTrue(self.enter(dict(candidate(risk=multiple), symbol=sym), side, q))
++                    p = self.st["positions"][sym]
++                    entry, stop, target = map(D, (p["entry_price"], p["stop_price"], p["target_price"]))
++                    self.assertEqual(target, entry + multiple * (entry - stop))
++                    self.assertIsNone(p["exit_ms"])
++                    self.mark(sym, book(str(target), str(target + D(".01")), at=NOW+20))
++                    self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "filled")
++                    self.assertEqual(orders.load(self.db, p["stop_order_id"])["status"], "cancelled")
++                    self.assertNotIn(sym, self.st["positions"])
++
++    def test_stop_preempts_pending_target_chase_across_restart(self):
++        self.assertTrue(self.enter(candidate(exit="chase_continuous", risk=3)))
++        p = self.st["positions"]["BTCUSDT"]
++        self.mark("BTCUSDT", book("116", "116.01", at=NOW+12))
++        self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "open")
++        self.mark("BTCUSDT", book("114", "114.01", at=NOW+13))
++        self.assertEqual(orders.load(self.db, p["target_order_id"])["limit_price"], p["target_price"])
++        self.db.close()
++        self.restart()
++        self.mark("BTCUSDT", book("93", "93.01", at=NOW+14))
++        close, = list(self.db.execute("SELECT value FROM fills WHERE json_extract(value,'$.action')='close'"))
++        self.assertEqual(json.loads(close[0])["reason"], "stop_loss")
++        self.assertEqual(orders.load(self.db, p["stop_order_id"])["status"], "filled")
++        self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "cancelled")
++
++    def test_passive_stops_latch_suspend_working_target_and_resume_after_restart(self):
++        for i, (mode, expected, count) in enumerate((("limit_gtc", "95.20", 0),
++                ("chase_once", "95.10", 1), ("chase_continuous", "95.08", 2))):
++            with self.subTest(stop_mode=mode):
++                spec = dict(candidate(exit="chase_continuous", risk=3), symbol=f"STOP{i}USDT")
++                spec["paper_execution"]["stopMode"] = mode
++                sym = spec["symbol"]
++                self.assertTrue(self.enter(spec))
++                p = self.st["positions"][sym]
++                self.mark(sym, book("116", "116.01", at=NOW+11))
++                self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "open")
++                reserve = orders.committed(self.st)
++                self.mark(sym, book("94.90", "95.20", last="94.90", at=NOW+12))
++                self.assertEqual(orders.committed(self.st), reserve)
++                self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "suspended")
++                self.assertEqual(orders.load(self.db, p["stop_order_id"])["triggered_ms"], NOW+12)
++                self.db.close()
++                self.restart()
++                self.mark(sym, book("95.00", "95.10", last="95.05", at=NOW+13))
++                self.mark(sym, book("94.98", "95.08", last="95.03", at=NOW+14))
++                stop = orders.load(self.db, p["stop_order_id"])
++                self.assertEqual((stop["mode"], stop["status"], stop["limit_price"], stop["amendments"]),
++                                 (mode, "open", expected, count))
++                self.assertEqual(orders.committed(self.st), reserve)
++                self.mark(sym, book("116.0", "116.01", at=NOW+15))
++                self.assertNotIn(sym, self.st["positions"])
++                self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "cancelled")
++                self.assertEqual(orders.load(self.db, p["stop_order_id"])["fill_price"], expected)
++                close, = self.db.execute("SELECT value FROM fills WHERE json_extract(value,'$.action')='close' AND json_extract(value,'$.symbol')=?", (sym,))
++                self.assertEqual(json.loads(close[0])["reason"], "stop_loss")
++
++    def test_short_market_stop_latches_without_bbo_and_fills_once_when_ask_recovers(self):
++        spec = candidate(risk=3)
++        spec["paper_execution"]["stopMode"] = "market"
++        self.assertTrue(self.enter(spec, "short"))
++        p = self.st["positions"]["BTCUSDT"]
++        self.mark("BTCUSDT", dict(book("104", "104.01", at=NOW+12), ask=None))
++        self.assertEqual(orders.load(self.db, p["stop_order_id"])["status"], "open")
++        self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "suspended")
++        self.mark("BTCUSDT", book("99", "99.02", at=NOW+13))
++        self.assertFalse(self.st["positions"])
++        self.assertEqual(orders.load(self.db, p["stop_order_id"])["fill_price"], "99.04")
++        self.assertEqual(orders.load(self.db, p["target_order_id"])["status"], "cancelled")
++
++    def test_timed_chase_once_exit_keeps_position_until_bid_crosses(self):
++        self.assertTrue(self.enter(candidate(exit="chase_once")))
++        self.mark("BTCUSDT", book("105", "105.01", at=NOW+8*STEP))
++        self.mark("BTCUSDT", book("104", "104.01", at=NOW+8*STEP+10))
++        self.mark("BTCUSDT", book("103", "103.01", at=NOW+8*STEP+20))
++        pos = self.st["positions"]["BTCUSDT"]
++        order = orders.load(self.db, pos["exit_order_id"])
++        self.assertEqual((order["status"], order["limit_price"], order["amendments"]), ("open", "104.01", 1))
++        self.mark("BTCUSDT", book("104.02", "104.03", at=NOW+8*STEP+30))
++        self.assertFalse(self.st["positions"])
++
++    def test_approved_six_r_campaign_enters_from_factory_snapshot_on_bound_wallet(self):
++        from factory.candidates import sweep_strategy
++        from research_profile import DEFAULT_PROFILE, campaign_id
++        from test_shared_entries import CATALOG, Feed, spec
++
++        class BookFeed(Feed):
++            def signals(self, strategy):
++                sig = super().signals(strategy)
++                sig["receipts"]["long"]["features"] = {"sweep_stop_price": "95", "exit_mode": orders.BRACKET}
++                return dict(sig, bybit_reference_price="100.0", listing_version=["BTCUSDT", 100])
++
++        entry = candidate(risk=6)["paper_execution"]
++        profile = dict(DEFAULT_PROFILE, exitMode="sweep_wick_3r", riskRewardMultiple=6,
++                       paperExecution=entry, maxPositions=20, entryWindowSeconds=120)
++        campaign = campaign_id(CATALOG, profile)
++        strategy = sweep_strategy("BTCUSDT", None, profile["fixedQuoteUsdt"], 6)
++        feed = BookFeed()
++        row = dict(spec(), hold_bars=None, exit_mode=orders.BRACKET, risk_multiple=6, paper_execution=entry,
++                   strategy_id=strategy.name, strategy_def=strategy.model_dump(mode="json"), campaign_id=campaign)
++        self.assertTrue(paper.approval(row, campaign, profile))
++        self.assertFalse(paper.approval(dict(row, risk_multiple=3), campaign, profile))
++        (self.folder / "factory.json").write_text(json.dumps(dict(campaign_id=campaign, approved=[row],
++          profile=dict(rule_version=paper.RULE_ID, catalog_id=CATALOG, research_profile=profile))))
++        policy = dict(paper.DEFAULT, paperWalletId="bound", researchProfile=profile, paperEntries=True)
++        def cycle(at, wallet):
++            feed.now = at
++            with patch.object(paper, "DEFAULT", policy), patch.object(paper, "milliseconds", return_value=at), \
++                    patch.object(paper, "quote", return_value=book(at=at)):
++                return paper.cycle(self.db, feed, self.folder, wallet_id=wallet)
++        cycle(NOW-STEP+10, "bound")
++        self.assertFalse(cycle(NOW+10, "other")["positions"])
++        with self.db:
++            state = paper.ledger(self.db)
++            state["selected_after_ms"] = NOW+15
++            paper.save(self.db, state)
++        snap = cycle(NOW+20, "bound")
++        self.assertFalse(snap["errors"])
++        self.assertEqual(snap["approved_count"], 1)
++        pos, = snap["positions"]
++        self.assertEqual(pos["strategy_id"], strategy.name)
++        self.assertEqual(D(pos["target_price"]), D(pos["entry_price"]) + 6*(D(pos["entry_price"]) - D("95")))
++        self.assertEqual([(s["purpose"], s["status"]) for s in reversed(snap["orders"])],
++                         [("stop", "waiting_trigger"), ("target", "waiting_trigger"), ("entry", "filled")])
++        self.assertIsNotNone(snap["observations"][0]["paper_order_id"])
++        self.assertEqual(self.db.execute("SELECT count(*) FROM live_signals.live_signal_events").fetchone()[0], 0)
++        self.assertEqual(self.db.execute("SELECT count(*) FROM live_signals.decisions").fetchone()[0], 1)
++
++    def test_pinned_campaign_ledger_is_independent_of_selected_portfolio(self):
++        folder = self.folder / "monitor"
++        wallets.command(folder, request("paper-create", "campaign", 0, initialCapitalUsdt="1000"))
++        wallets.command(folder, request("paper-create", "other", 1, initialCapitalUsdt="3000"))
++        class FixtureFeed:
++            def __init__(self, db): pass
++            def prepare(self, symbols): pass
++            def close(self): pass
++        with patch.object(sys, "argv", ["paper", "--state-dir", str(self.folder), "--once"]), \
++                patch.object(paper.ControlGate, "policy", return_value=dict(paper.DEFAULT, paperWalletId="campaign")), \
++                patch.object(paper, "Feed", FixtureFeed):
++            paper.main()
++        campaign = json.loads((folder / "status.json").read_text())
++        displayed = json.loads((folder / "portfolio.json").read_text())
++        self.assertEqual((campaign["wallet_id"], campaign["cash_usdt"]), ("campaign", 1000))
++        self.assertEqual((displayed["wallet_id"], displayed["cash_usdt"]), ("other", 3000))
+diff --git a/monitor/wallets.py b/monitor/wallets.py
+index 4dd1968..a0217ec 100644
+--- a/monitor/wallets.py
++++ b/monitor/wallets.py
+@@ -51,7 +51,7 @@ def wallet_data(path, name):
+         if capital is None:
+             raise WalletError("Missing paper wallet capital.", 409)
+         return ({"id": name, "initialCapitalUsdt": str(capital), "cashUsdt": str(data["cash"]),
+-                 "positions": len(data["positions"])}, bool(data["funding"]))
++                 "pendingEntries": len(data.get("pending_entries", {})), "positions": len(data["positions"])}, bool(data["funding"]))
+     if name != LEGACY:
+         raise WalletError("Paper ledger has no balance record.", 409)
+     return {"id": name, "initialCapitalUsdt": "1000", "cashUsdt": "1000", "positions": 0}, False

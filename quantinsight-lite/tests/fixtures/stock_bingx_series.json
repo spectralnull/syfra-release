@@ -1,0 +1,93 @@
+{
+  "source": "Public BingX GET endpoints, NVDA stock perpetual, most recent rows at 2026-12-18 02:26 UTC",
+  "symbol": "NCSKNVDA2USD-USDT",
+  "listingId": "101963",
+  "interval": "15m",
+  "atMs": 1797560760000,
+  "last": [
+    {
+      "open": "134.72",
+      "close": "134.29",
+      "high": "134.72",
+      "low": "134.29",
+      "volume": "1489.412",
+      "time": 1797560100000
+    },
+    {
+      "open": "135.01",
+      "close": "134.72",
+      "high": "135.32",
+      "low": "134.68",
+      "volume": "453.043",
+      "time": 1797559200000
+    },
+    {
+      "open": "134.82",
+      "close": "135.01",
+      "high": "135.13",
+      "low": "134.72",
+      "volume": "128.330",
+      "time": 1797558300000
+    },
+    {
+      "open": "134.77",
+      "close": "134.82",
+      "high": "134.86",
+      "low": "134.41",
+      "volume": "2357.355",
+      "time": 1797557400000
+    }
+  ],
+  "mark": [
+    {
+      "open": "134.72",
+      "close": "134.31",
+      "high": "134.72",
+      "low": "134.29",
+      "volume": "0.000",
+      "openTime": 1797560100000,
+      "closeTime": 1797560999999
+    },
+    {
+      "open": "135.03",
+      "close": "134.72",
+      "high": "135.33",
+      "low": "134.66",
+      "volume": "0.000",
+      "openTime": 1797559200000,
+      "closeTime": 1797560099999
+    },
+    {
+      "open": "134.83",
+      "close": "135.03",
+      "high": "135.16",
+      "low": "134.72",
+      "volume": "0.000",
+      "openTime": 1797558300000,
+      "closeTime": 1797559199999
+    },
+    {
+      "open": "134.78",
+      "close": "134.83",
+      "high": "134.88",
+      "low": "134.40",
+      "volume": "0.000",
+      "openTime": 1797557400000,
+      "closeTime": 1797558299999
+    }
+  ],
+  "funding": [
+    {
+      "symbol": "NCSKNVDA2USD-USDT",
+      "fundingRate": "0.00025500",
+      "fundingTime": 1797552000000,
+      "markPrice": "134.64"
+    },
+    {
+      "symbol": "NCSKNVDA2USD-USDT",
+      "fundingRate": "0.00028200",
+      "fundingTime": 1797523200000,
+      "markPrice": "134.37"
+    }
+  ]
+}

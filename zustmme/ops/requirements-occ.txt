@@ -1,0 +1,2 @@
+# Required by the QuantInsight package import, also for headless workers.
+plotly>=5

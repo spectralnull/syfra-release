@@ -1,0 +1,403 @@
+diff --git a/src/quantinsight/structure_flow/bybit_factory.py b/src/quantinsight/structure_flow/bybit_factory.py
+index 8d40c68..50a652d 100644
+--- a/src/quantinsight/structure_flow/bybit_factory.py
++++ b/src/quantinsight/structure_flow/bybit_factory.py
+@@ -8,6 +8,7 @@ from fractions import Fraction
+ from quantinsight.market_data.bybit_universe import UniverseUnavailable, bybit_universe_at
+ from quantinsight.derivatives.liquidation_heatmap_v25 import BYBIT_VERSION
+ from .common import canonical_hash, clock
++from .bybit_factory_prices import sweep_step_ms, validate_price_bars
+ from .projection import FilterPolicy, project
+ 
+ STEP_MS = 900_000
+@@ -24,12 +25,17 @@ _PRESET_GATES = {
+ }
+ 
+ 
+-def _gate_columns(liquidity_source, require_mss, decision_delay_ms=None):
++def _gate_columns(liquidity_source, require_mss, decision_delay_ms=None, sweep_minutes=15):
+     if liquidity_source not in ("pivot", "heatmap"):
+         raise ValueError("liquidity_source must be pivot or heatmap")
+     if type(require_mss) is not bool:
+         raise ValueError("require_mss must be boolean")
++    sweep_step_ms(sweep_minutes)
+     gates = _PRESET_GATES[(liquidity_source, require_mss)]
++    if sweep_minutes == 120:
++        if liquidity_source != "pivot":
++            raise ValueError("2h sweeps require confirmed price pivots")
++        gates = {side: column + "_2h" for side, column in gates.items()}
+     if decision_delay_ms is None:
+         return gates
+     if liquidity_source != "heatmap" or type(decision_delay_ms) is not int or not 0 <= decision_delay_ms < STEP_MS:
+@@ -39,9 +45,9 @@ def _gate_columns(liquidity_source, require_mss, decision_delay_ms=None):
+     return {side: f"{column}_d{decision_delay_ms}ms" for side, column in gates.items()}
+ 
+ 
+-def entry_policy(side, *, liquidity_source="pivot", require_mss=True, decision_delay_ms=None):
++def entry_policy(side, *, liquidity_source="pivot", require_mss=True, decision_delay_ms=None, sweep_minutes=15):
+     """An explicit directional source with the same 8h event window on each book."""
+-    _gate_columns(liquidity_source, require_mss, decision_delay_ms)
++    _gate_columns(liquidity_source, require_mss, decision_delay_ms, sweep_minutes)
+     if side not in _GATES:
+         raise ValueError("expected long or short")
+     return FilterPolicy(profile="SWEEP_MSS" if require_mss else "SWEEP_ONLY", require_mss_2h=require_mss,
+@@ -50,13 +56,13 @@ def entry_policy(side, *, liquidity_source="pivot", require_mss=True, decision_d
+                         direction="BULLISH" if side == "long" else "BEARISH")
+ 
+ 
+-def factory_settings(*, liquidity_source="pivot", require_mss=True, decision_delay_ms=None):
++def factory_settings(*, liquidity_source="pivot", require_mss=True, decision_delay_ms=None, sweep_minutes=15):
+     """Common capital, exact OOS screen and economic entry rules for every universe plan."""
+     filters = [{"metric": "profit_factor", "op": ">", "value": 1.3, "sample": "oos"},
+                {"metric": "max_drawdown_pct", "op": "<=", "value": 20, "sample": "oos"}]
+-    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms)
++    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms, sweep_minutes)
+     policies = {side: entry_policy(side, liquidity_source=liquidity_source, require_mss=require_mss,
+-                                   decision_delay_ms=decision_delay_ms) for side in gates}
++                                   decision_delay_ms=decision_delay_ms, sweep_minutes=sweep_minutes) for side in gates}
+     settings = {
+         "schema_version": VERSION,
+         "capital_basis": "USDT_per_independent_strategy_and_contract",
+@@ -65,7 +71,7 @@ def factory_settings(*, liquidity_source="pivot", require_mss=True, decision_del
+         "factory": {"destino": "bybit_api", "initial_equity": CAPITAL, "filters": []},
+         "acceptance": {"method": "screen_oos", "filters": filters, "basis": "complete_net_oos_ledger",
+                        "undefined_profit_factor": "UNAVAILABLE"},
+-        "entries": {"profile": "SWEEP_MSS" if require_mss else "SWEEP_ONLY", "source": "LAST_confirmed_price_pivots", "sweep_minutes": 15,
++        "entries": {"profile": "SWEEP_MSS" if require_mss else "SWEEP_ONLY", "source": "LAST_confirmed_price_pivots", "sweep_minutes": sweep_minutes,
+                     "mss_minutes": 120 if require_mss else None, "event_window_ms": policies["long"].event_window_ms,
+                     "rules": {side: policy.rule_hash for side, policy in policies.items()}},
+     }
+@@ -85,17 +91,17 @@ def factory_settings(*, liquidity_source="pivot", require_mss=True, decision_del
+ 
+ 
+ def research_input(snapshot, *, decision_at_ms, max_age_ms=DAY_MS, liquidity_source="pivot", require_mss=True,
+-                   decision_delay_ms=None):
++                   decision_delay_ms=None, sweep_minutes=15):
+     """Partition one pinned universe into independent one-contract research jobs."""
+     members = snapshot.members_at(decision_at_ms, max_age_ms=max_age_ms)
+     result = {
+-        **factory_settings(liquidity_source=liquidity_source, require_mss=require_mss, decision_delay_ms=decision_delay_ms),
++        **factory_settings(liquidity_source=liquidity_source, require_mss=require_mss, decision_delay_ms=decision_delay_ms, sweep_minutes=sweep_minutes),
+         "catalog": snapshot.summary(), "decision_at_ms": decision_at_ms,
+         "universe_max_age_ms": max_age_ms, "universe_mode": "point_in_time",
+         "jobs": [{"book": f"bybit:linear:{m.symbol}", "tick_size": str(m.tick_size),
+                   "quantity_step": str(m.quantity_step), "minimum_quantity": str(m.minimum_quantity),
+                   "minimum_notional_usdt": str(m.minimum_notional),
+-                  "data": {"source": "bybit", "category": "linear", "symbol": m.symbol, "interval": "15m"}}
++                  "data": {"source": "bybit", "category": "linear", "symbol": m.symbol, "interval": "2h" if sweep_minutes == 120 else "15m"}}
+                  for m in members],
+     }
+     result["plan_hash"] = canonical_hash(result)
+@@ -119,7 +125,7 @@ def _check_zone_admission(zone, member, catalogs, max_age_ms):
+ def structure_frame(journal, bars, *, bars_book, catalogs, universe_mode="point_in_time",
+                     cohort_at_ms=None, max_age_ms=DAY_MS, perspective="as_known",
+                     observed_prices=None, max_rows=4096, liquidity_source="pivot", decision_times=None, require_mss=True,
+-                    decision_delay_ms=None):
++                    decision_delay_ms=None, sweep_minutes=15):
+     """Project both directional receipts at each real bar close, retaining admission and evidence IDs.
+ 
+     snapshot_cohort explicitly studies today's observed survivors with simulated/reconciled prices.
+@@ -127,14 +133,13 @@ def structure_frame(journal, bars, *, bars_book, catalogs, universe_mode="point_
+     """
+     import pandas as pd
+     from .algomaker import _with_price_bars
+-    from .bybit_factory_prices import validate_price_bars
+ 
+-    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms)
++    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms, sweep_minutes)
+     sweep_basis = "MARK" if liquidity_source == "heatmap" else "LAST"
+     if (journal.book.venue != "bybit" or journal.book.market != "linear" or bars_book != journal.book.book
+-            or journal.sweep_minutes != 15 or journal.sweep_basis != sweep_basis
++            or journal.sweep_minutes != sweep_minutes or journal.sweep_basis != sweep_basis
+             or require_mss and journal.mss_basis != "LAST"):
+-        raise ValueError(f"expected the same Bybit linear book, 15m {sweep_basis} sweeps and LAST structure")
++        raise ValueError(f"expected the same Bybit linear book, {sweep_minutes}m {sweep_basis} sweeps and LAST structure")
+     if type(max_rows) is not int or not 1 <= max_rows <= 65536 or not 1 <= len(bars) <= max_rows:
+         raise ValueError("partition price bars into bounded, nonempty batches")
+     if universe_mode not in ("point_in_time", "snapshot_cohort") or perspective not in ("as_known", "reconciled"):
+@@ -146,15 +151,16 @@ def structure_frame(journal, bars, *, bars_book, catalogs, universe_mode="point_
+     if perspective == "as_known" and journal.history_kind != "observed":
+         raise ValueError("as_known needs observed price receipts")
+     validate_price_bars(bars, bars_book=bars_book, perspective=perspective, observed_prices=observed_prices,
+-                        decision_times=decision_times)
++                        decision_times=decision_times, sweep_minutes=sweep_minutes)
+     catalogs = tuple(catalogs)
+     by_id = {snapshot.snapshot_id: snapshot for snapshot in catalogs}
+     clock(max_age_ms)
+     rows = []
+     policies = {side: entry_policy(side, liquidity_source=liquidity_source, require_mss=require_mss,
+-                                   decision_delay_ms=decision_delay_ms) for side in gates}
++                                   decision_delay_ms=decision_delay_ms, sweep_minutes=sweep_minutes) for side in gates}
++    step = sweep_step_ms(sweep_minutes)
+     for opened in bars["timestamp"].tolist():
+-        end = opened + STEP_MS
++        end = opened + step
+         decision = end if decision_times is None else clock(decision_times[opened])
+         cut = decision if universe_mode == "point_in_time" else clock(cohort_at_ms)
+         if cut < decision:
+@@ -226,24 +232,27 @@ def structure_frame(journal, bars, *, bars_book, catalogs, universe_mode="point_
+     return _with_price_bars(pd.DataFrame(rows), bars)
+ 
+ 
+-def register_entry_filters(*, liquidity_source="pivot", require_mss=True, decision_delay_ms=None):
++def register_entry_filters(*, liquidity_source="pivot", require_mss=True, decision_delay_ms=None, sweep_minutes=15):
+     from .algomaker import _column_reader, _register_specs
+-    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms)
++    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms, sweep_minutes)
+     _register_specs([(column.upper(), _column_reader(column, VERSION), []) for column in gates.values()],
+                     "QuantInsight Bybit directional liquidity sweep" + (" and 2h MSS" if require_mss else ""))
+ 
+ 
+-def bind_entries(strategy, *, liquidity_source="pivot", require_mss=True, decision_delay_ms=None):
++def bind_entries(strategy, *, liquidity_source="pivot", require_mss=True, decision_delay_ms=None, sweep_minutes=15):
+     """Apply the selected directional gate before scoring a native StrategyDef."""
+     from mm_engine.strategy.ast import IndicatorDecl, all_of, cmp_gt, const, ref
+ 
+-    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms)
+-    register_entry_filters(liquidity_source=liquidity_source, require_mss=require_mss, decision_delay_ms=decision_delay_ms)
++    gates = _gate_columns(liquidity_source, require_mss, decision_delay_ms, sweep_minutes)
++    register_entry_filters(liquidity_source=liquidity_source, require_mss=require_mss,
++                           decision_delay_ms=decision_delay_ms, sweep_minutes=sweep_minutes)
+     fields = {"entry": "long", "entry_long": "long", "entry_short": "short"}
+     entries = {field: side for field, side in fields.items() if getattr(strategy, field) is not None}
+     if not entries:
+         raise ValueError("strategy needs an existing entry")
+     reserved = {name for preset in _PRESET_GATES.values() for name in preset.values()}
++    for mss in (False, True):
++        reserved.update(_gate_columns("pivot", mss, sweep_minutes=120).values())
+     if any(decl.id in reserved or decl.id.rpartition("_d")[0] in reserved for decl in strategy.indicators):
+         raise ValueError("strategy already bound or reserved entry filter alias in use")
+     columns = sorted({gates[side] for side in entries.values()})
+diff --git a/src/quantinsight/structure_flow/bybit_factory_history_plan.py b/src/quantinsight/structure_flow/bybit_factory_history_plan.py
+index 6a25d73..91d3225 100644
+--- a/src/quantinsight/structure_flow/bybit_factory_history_plan.py
++++ b/src/quantinsight/structure_flow/bybit_factory_history_plan.py
+@@ -7,14 +7,15 @@ from .common import clock, canonical_hash
+ 
+ 
+ def historical_research_input(catalogs, *, start_ms, end_ms, max_age_ms=DAY_MS, liquidity_source="pivot", require_mss=True,
+-                              decision_delay_ms=None):
++                              decision_delay_ms=None, sweep_minutes=15):
+     """Union jobs over [start_ms,end_ms); each admission carries its own contract specification.
+ 
+     The union is a retrospective scheduling aid. Strategy eligibility at each decision
+     requires the corresponding admission interval and a fresh quantitative data receipt.
+     """
+     start, end, ttl = clock(start_ms), clock(end_ms), clock(max_age_ms)
+-    preset = dict(liquidity_source=liquidity_source, require_mss=require_mss, decision_delay_ms=decision_delay_ms)
++    preset = dict(liquidity_source=liquidity_source, require_mss=require_mss,
++                  decision_delay_ms=decision_delay_ms, sweep_minutes=sweep_minutes)
+     settings = factory_settings(**preset)
+     if end <= start:
+         raise ValueError("expected nonempty half-open decision interval")
+diff --git a/src/quantinsight/structure_flow/bybit_factory_prices.py b/src/quantinsight/structure_flow/bybit_factory_prices.py
+index 104e700..dd91b6f 100644
+--- a/src/quantinsight/structure_flow/bybit_factory_prices.py
++++ b/src/quantinsight/structure_flow/bybit_factory_prices.py
+@@ -1,4 +1,4 @@
+-"""Validate native Factory inputs at its decision clock, the 15m bar close."""
++"""Validate native Factory inputs at the decision clock of the selected closed candle."""
+ from __future__ import annotations
+ 
+ from collections.abc import Mapping
+@@ -14,6 +14,13 @@ PRICE_FIELDS = ("open", "high", "low", "close", "volume")
+ STEP_MS = 15 * 60_000
+ 
+ 
++def sweep_step_ms(sweep_minutes: int) -> int:
++    """Supported native bar lengths for the Bybit pivot-sweep campaign."""
++    if type(sweep_minutes) is not int or sweep_minutes not in (15, 120):
++        raise ValueError("expected Bybit sweep_minutes of 15 or 120")
++    return sweep_minutes * 60_000
++
++
+ def _price_value(value):
+     if isinstance(value, bool) or not isinstance(value, (Decimal, Real)) or not isfinite(value):
+         raise ValueError("native OHLCV must contain finite numeric values")
+@@ -21,7 +28,8 @@ def _price_value(value):
+     return Decimal(str(value))
+ 
+ 
+-def validate_price_bars(bars, *, bars_book: str, perspective: str, observed_prices=None, decision_times=None):
++def validate_price_bars(bars, *, bars_book: str, perspective: str, observed_prices=None, decision_times=None,
++                        sweep_minutes: int = 15):
+     """Validate a single contiguous native Bybit USDT bar segment, without modifying its frame.
+ 
+     For as_known, supply {open_ms: (native OHLCV, actual_publication_ms)} and activate
+@@ -30,6 +38,7 @@ def validate_price_bars(bars, *, bars_book: str, perspective: str, observed_pric
+     """
+     from pandas.api.types import is_integer_dtype
+ 
++    step = sweep_step_ms(sweep_minutes)
+     if not isinstance(bars_book, str) or not bars_book.startswith("bybit:linear:") or not bars_book.endswith("USDT"):
+         raise ValueError("expected native Bybit linear USDT book")
+     base = bars_book[len("bybit:linear:"):-len("USDT")]
+@@ -51,12 +60,12 @@ def validate_price_bars(bars, *, bars_book: str, perspective: str, observed_pric
+         if not isinstance(opened, Real):
+             raise ValueError("expected integer UTC millisecond opens")
+         opened = clock(int(opened))
+-        end = clock(opened + STEP_MS)
++        end = clock(opened + step)
+         decision = end if decision_times is None else clock(decision_times.get(opened))
+-        if not end <= decision < end + STEP_MS:
++        if not end <= decision < end + step:
+             raise ValueError("decision must follow the closed bar and precede the next bar close")
+-        if opened % STEP_MS or (previous is not None and opened != previous + STEP_MS):
+-            raise ValueError("partition native prices into contiguous, aligned 15m segments before evaluation")
++        if opened % step or (previous is not None and opened != previous + step):
++            raise ValueError(f"partition native prices into contiguous, aligned {sweep_minutes}m segments before evaluation")
+         previous = opened
+         op, hi, lo, cl, vol = map(_price_value, ohlcv)
+         if lo <= 0 or not (lo <= op <= hi and lo <= cl <= hi) or vol < 0:
+diff --git a/src/quantinsight/structure_flow/bybit_history.py b/src/quantinsight/structure_flow/bybit_history.py
+index 4204cf0..e3e6963 100644
+--- a/src/quantinsight/structure_flow/bybit_history.py
++++ b/src/quantinsight/structure_flow/bybit_history.py
+@@ -1,4 +1,4 @@
+-"""Build a reproducible, explicitly simulated tape from reconciled Bybit 15m LAST klines."""
++"""Build a reproducible, explicitly simulated tape from reconciled Bybit LAST klines."""
+ from __future__ import annotations
+ 
+ from collections import deque
+@@ -11,6 +11,7 @@ from quantinsight.market_data.models import Exchange, ExchangeProduct, SourceMet
+ from quantinsight.market_data.normalizers import normalize_timestamp
+ from quantinsight.trade_flow import bybit_linear_listing
+ 
++from .bybit_factory_prices import sweep_step_ms
+ from .common import Candle, book_for, canonical_hash, clock, require_tick
+ from .feeds import candle_from_ohlcv
+ from .journal import StructureJournal
+@@ -18,21 +19,22 @@ from .mss import MSSConfig
+ from .sweep import SweepConfig
+ from .zones import PivotClusterSource
+ 
+-_HISTORY_VERSION = "bybit.pivot_structure_15m.simulated.v1"
++_HISTORY_VERSION = "bybit.pivot_structure_{minutes}m.simulated.v1"
+ 
+ 
+-def recorded_bybit_klines(capture: Mapping) -> tuple[OHLCV, ...]:
+-    """Decode one archived, unmodified V5 15m linear kline page, preserving its download clock."""
++def recorded_bybit_klines(capture: Mapping, *, sweep_minutes: int = 15) -> tuple[OHLCV, ...]:
++    """Decode one archived, unmodified V5 linear kline page for this sweep interval, preserving its download clock."""
+     from quantinsight.data.providers.normalized_rest import normalize_bybit_kline_rows
+ 
++    step = sweep_step_ms(sweep_minutes)
+     url = urlsplit(capture["url"])
+     query = parse_qs(url.query)
+     response = capture["response"]
+     if (capture.get("kind") != "recorded_bybit_rest_response" or url.scheme != "https" or
+             url.hostname != "api.bybit.com" or url.path != "/v5/market/kline" or
+-            query.get("category") != ["linear"] or query.get("interval") != ["15"] or
++            query.get("category") != ["linear"] or query.get("interval") != [str(sweep_minutes)] or
+             str(response.get("retCode")) != "0"):
+-        raise ValueError("expected recorded Bybit linear 15m LAST kline page")
++        raise ValueError(f"expected recorded Bybit linear {sweep_minutes}m LAST kline page")
+     result = response["result"]
+     symbol = result["symbol"]
+     if (result.get("category") != "linear" or query.get("symbol") != [symbol] or
+@@ -63,28 +65,28 @@ def recorded_bybit_klines(capture: Mapping) -> tuple[OHLCV, ...]:
+                 or not row[0].isascii() or not row[0].isdigit()):
+             raise ValueError("invalid native Bybit kline row")
+         start = clock(int(row[0]))
+-        if (start % 900_000 or start < bounds.get("start", 0) or start > bounds.get("end", generated)
++        if (start % step or start < bounds.get("start", 0) or start > bounds.get("end", generated)
+                 or start > generated):
+             raise ValueError("Bybit kline start outside aligned request bounds")
+         rows.append((start, row, source))
+-    return normalize_bybit_kline_rows(symbol, ExchangeProduct.PERPETUALS, "15m", rows)
++    return normalize_bybit_kline_rows(symbol, ExchangeProduct.PERPETUALS, str(sweep_minutes), rows)
+ 
+ 
+ def _higher_candle(bars: deque[Candle], minutes: int) -> Candle | None:
+     last = bars[-1]
+-    count = minutes // 15
++    count = minutes // last.timeframe_minutes
+     step = minutes * 60_000
+     if last.end_ms % step or len(bars) < count:
+         return None
+     members = tuple(bars)[-count:]
+     first = members[0]
+-    # Source bars are unique, UTC-15m-aligned and strictly ordered.
++    # Source bars are unique, aligned to the source interval and strictly ordered.
+     if first.start_ms != last.end_ms - step:
+         return None
+     return Candle(last.book, minutes, "LAST", first.start_ms, last.end_ms, first.open,
+                   max(c.high for c in members), min(c.low for c in members), last.close,
+                   last.received_at_ms, last.available_at_ms,
+-                  canonical_hash((_HISTORY_VERSION, tuple(c.evidence_id for c in members))),
++                  canonical_hash((_HISTORY_VERSION.format(minutes=last.timeframe_minutes), tuple(c.evidence_id for c in members))),
+                   clock_kind="simulated")
+ 
+ 
+@@ -92,10 +94,10 @@ def build_bybit_structure_history(path, symbol: str, rows: Iterable[OHLCV], *, a
+                                   publication_delay_ms: int = 0, segment: str = "factory",
+                                   swing_length: int = 20, mss_config: MSSConfig | None = None,
+                                   sweep_config: SweepConfig | None = None,
+-                                  max_inputs: int = 32_768) -> StructureJournal:
++                                  max_inputs: int = 32_768, sweep_minutes: int = 15) -> StructureJournal:
+     """Prepare or reopen one fixed-cohort research segment; the caller owns the SQLite handle.
+ 
+-    Activate the chosen contract catalog first. Supply native 15m REST klines ordered or
++    Activate the chosen contract catalog first. Supply native 15m or 2h REST klines matching sweep_minutes, ordered or
+     unordered, all from the same vintage. Their real receipt must fit the analysis cutoff.
+     Only closed candles contribute. Missing bars are never constructed. The detector
+     clock is simulated at close + delay; use perspective="reconciled". For as_known
+@@ -103,6 +105,7 @@ def build_bybit_structure_history(path, symbol: str, rows: Iterable[OHLCV], *, a
+     """
+     clock(analysis_at_ms)
+     clock(publication_delay_ms)
++    sweep_step_ms(sweep_minutes)
+     if type(max_inputs) is not int or max_inputs < 1 or not isinstance(segment, str) or not segment:
+         raise ValueError("invalid history segment or capacity")
+     listing = bybit_linear_listing(symbol)
+@@ -113,15 +116,15 @@ def build_bybit_structure_history(path, symbol: str, rows: Iterable[OHLCV], *, a
+     mss_config = mss_config or MSSConfig(listing.tick_size)
+     require_tick(book, sweep_config.tick_size)
+     require_tick(book, mss_config.tick_size)
+-    pivot = PivotClusterSource(book, 15, "LAST", swing_length=swing_length)
++    pivot = PivotClusterSource(book, sweep_minutes, "LAST", swing_length=swing_length)
+     candles = {}
+     for row in rows:
+         if (not isinstance(row, OHLCV) or row.exchange is not Exchange.BYBIT or row.symbol != symbol or
+                 row.source_metadata.source_type is not MarketDataSourceType.REST or row.source_metadata.received_at is None):
+             raise ValueError("expected native Bybit REST klines with recorded download receipt")
+         original = candle_from_ohlcv(row, available_at_ms=analysis_at_ms, clock_kind="reconciled")
+-        if original.timeframe_minutes != 15:
+-            raise ValueError("expected 15m source klines")
++        if original.timeframe_minutes != sweep_minutes:
++            raise ValueError(f"expected {sweep_minutes}m source klines")
+         if (not original.closed or original.start_ms < listing.launch_time_ms or
+                 listing.delivery_time_ms is not None and original.end_ms > listing.delivery_time_ms):
+             continue
+@@ -143,24 +146,25 @@ def build_bybit_structure_history(path, symbol: str, rows: Iterable[OHLCV], *, a
+                          source_event_ms=None, clock_kind="simulated", source_id=source_id)
+         previous = candles.get(economic)
+         if previous is not None and previous != candle:
+-            raise ValueError("conflicting Bybit 15m vintages; choose a single source revision")
++            raise ValueError(f"conflicting Bybit {sweep_minutes}m vintages; choose a single source revision")
+         candles[economic] = candle
+         if 2 * len(candles) > max_inputs:
+             raise ValueError("history exceeds configured segment capacity")
+     ordered = [candles[t] for t in sorted(candles)]
+     if not ordered:
+-        raise ValueError("no eligible closed Bybit 15m candles")
++        raise ValueError(f"no eligible closed Bybit {sweep_minutes}m candles")
+     # Count emitted HTF bars before changing the destination tape.
+     higher = {}
+-    window = deque(maxlen=16)
++    higher_minutes = [tf for tf in (120, 240) if tf > sweep_minutes]
++    window = deque(maxlen=240 // sweep_minutes)
+     for candle in ordered:
+         window.append(candle)
+-        higher[candle.end_ms] = [bar for tf in (120, 240) if (bar := _higher_candle(window, tf)) is not None]
++        higher[candle.end_ms] = [bar for tf in higher_minutes if (bar := _higher_candle(window, tf)) is not None]
+     if 2 * len(ordered) + sum(map(len, higher.values())) > max_inputs:
+         raise ValueError("history exceeds configured segment capacity")
+-    vintage = canonical_hash((_HISTORY_VERSION, segment, listing, analysis_at_ms, publication_delay_ms,
++    vintage = canonical_hash((_HISTORY_VERSION.format(minutes=sweep_minutes), segment, listing, analysis_at_ms, publication_delay_ms,
+                               pivot.config_hash, tuple(c.evidence_id for c in ordered)))
+-    journal = StructureJournal(path, book, sweep_config=sweep_config,
++    journal = StructureJournal(path, book, sweep_config=sweep_config, sweep_minutes=sweep_minutes,
+                                mss_config=mss_config, known_at_ms=0,
+                                history_kind="simulated", max_inputs=max_inputs, segment=vintage)
+     try:

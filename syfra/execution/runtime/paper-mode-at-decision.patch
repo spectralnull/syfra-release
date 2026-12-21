@@ -1,0 +1,44 @@
+diff --git a/monitor/paper.py b/monitor/paper.py
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -238,7 +238,7 @@
+     return hashlib.sha256(encoded.encode()).hexdigest(), definition
+ 
+ 
+-def shared_signal(db, feed, spec, end, entry_key, variants=(), gate=None, selected=None):
++def shared_signal(db, feed, spec, end, entry_key, variants=(), gate=None, selected=None, paper_entries=None):
+     """Use one original decision for every consumer and publish its eligible variants atomically."""
+     key = (spec["campaign_id"], spec["symbol"], end, entry_key)
+     row = db.execute("""SELECT value FROM entry_decisions
+@@ -251,6 +251,9 @@
+         sides = [signal["receipts"][side]["id"] for side in ("long", "short")]
+         receipt_id = hashlib.sha256(json.dumps([*key, *sides], separators=(",", ":")).encode()).hexdigest()
+         signal = {**signal, "entry_key": entry_key, "entry_receipt_id": receipt_id}
++        # Record the admission policy used for this evaluation, only on a new decision.
++        if type(paper_entries) is bool:
++            signal["paperEntries"] = paper_entries
+     with (gate.lock() if gate and variants else nullcontext()), db:
+         if not row:
+             db.execute("INSERT INTO entry_decisions VALUES (?,?,?,?,?)",
+@@ -357,7 +360,8 @@
+             if group not in signals:
+                 try:
+                     signals[group] = shared_signal(db, feed, {**spec, "strategy_def": definition},
+-                                                   end, entry_key, members.get(group, ()), gate, selected)
++                                                   end, entry_key, members.get(group, ()), gate, selected,
++                                                   paper_entries=policy.get("paperEntries", True))
+                 except Exception:
+                     failed_entries.add(group)
+                     raise
+diff --git a/monitor/test_research_profile.py b/monitor/test_research_profile.py
+--- a/monitor/test_research_profile.py
++++ b/monitor/test_research_profile.py
+@@ -58,6 +58,8 @@
+                         self.assertEqual(result["admission_state"], "signals_only")
+                     rows = db.execute("SELECT payload FROM live_signals.live_signal_events").fetchall()
+                     self.assertEqual(len(rows), 1)
++                    original, = db.execute("SELECT original FROM live_signals.decisions WHERE bar_end=?", (closed,)).fetchone()
++                    self.assertIs(json.loads(original)["paperEntries"], mode != "live")
+                     self.assertEqual(json.loads(rows[0][0])["valid_until_ms"], closed+15001)
+                     if mode in ("quote_late", "received_late"):
+                         with patch.object(paper, "quote") as second_quote:

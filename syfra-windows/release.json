@@ -1,0 +1,12 @@
+{
+  "name": "syfra-windows",
+  "version": "0.0.1",
+  "stateSchema": 1,
+  "mode": "paper",
+  "nodeVersion": "26.14.0",
+  "windowsNodeExecutableSha256": "14c768f33959dd5678c37be4d8c31784f6821dedd3b7fe49831858d6d1345623",
+  "engineVersion": "0.0.223",
+  "enginePython": "cp311",
+  "enginePlatform": "win_amd64",
+  "engineSha256": "e31e5b24209fea7732b0f9ccc824ffb0b77e6ac8582ddd06a391415f121614df"
+}

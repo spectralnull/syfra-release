@@ -1,0 +1,26 @@
+{
+  "schema": 1, "kind": "synthetic",
+  "base": {
+    "clock": {
+      "compiled": {"origin": "counter", "unit": "count", "step": 10, "cut": 20, "precision": 1},
+      "data": [
+        {"event": 10, "available": 11, "revision": 1, "precision": 1, "value": 3},
+        {"event": 20, "available": 21, "revision": 1, "precision": 1, "value": 4}
+      ]
+    }
+  },
+  "candidate": {
+    "clock": {
+      "compiled": {"origin": "counter", "unit": "count", "step": 10, "cut": 21, "precision": 1},
+      "data": [
+        {"event": 10, "available": 11, "revision": 1, "precision": 1, "value": 3},
+        {"event": 20, "available": 21, "revision": 1, "precision": 1, "value": 4}
+      ]
+    }
+  },
+  "observations": [
+    {"at": 21, "service": true, "data": true, "auditor": true, "shift": false, "opportunities": 1,
+     "planned": 1, "simulated": 1, "actual": 0, "expectedNet": 2, "observedNet": 0, "tolerance": 1},
+    {"at": 31, "service": true, "data": false, "auditor": true, "shift": false, "opportunities": 0}
+  ]
+}

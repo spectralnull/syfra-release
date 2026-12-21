@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "kind": "snapshot",
+  "base": {
+    "opportunity-lab": {
+      "destination": "archived-paper",
+      "data": "1012b84702019f48f89a9b9bf206dc081751879f80de25f5cbee720c5b631da9",
+      "version": "days.v1",
+      "compiled": {
+        "selector": "block-control"
+      }
+    }
+  },
+  "candidate": {
+    "opportunity-lab": {
+      "destination": "archived-paper",
+      "data": "1012b84702019f48f89a9b9bf206dc081751879f80de25f5cbee720c5b631da9",
+      "version": "paths.v1",
+      "compiled": {
+        "selector": "all-signals"
+      }
+    }
+  },
+  "protocol": {
+    "hypothesis": "entry-before-exit.v1",
+    "phase": "exploration",
+    "confirmation": "reserved",
+    "explored": true,
+    "priorSearchCount": null,
+    "reference": "two-day-clock-permutation",
+    "metric": "mean-directional-open-bps",
+    "source": "83d4ec0f57cdad7c501792aa2f3339335026deafee1e9a35cec32e869eca6a55",
+    "engine": "0.0.219",
+    "assets": [
+      "ADAUSDT",
+      "DOGEUSDT",
+      "XRPUSDT",
+      "LINKUSDT",
+      "WETUSDT"
+    ],
+    "frames": [
+      15,
+      60
+    ],
+    "modes": [
+      "long",
+      "short",
+      "both"
+    ],
+    "windows": [
+      1,
+      2,
+      3
+    ],
+    "stop": "all-frozen-signals",
+    "endExclusive": 1797120000000,
+    "warmup": 384,
+    "seed": 427101,
+    "draws": 9999,
+    "familyAlpha": 0.05,
+    "minimumLift": 0,
+    "minimumSignals": 30,
+    "minimumAssets": 3,
+    "minimumFolds": 3,
+    "blockDays": 2,
+    "days": 28,
+    "minimumRegimePairs": 15,
+    "maxAssetShare": 0.6,
+    "extra": {
+      "family": "recovery",
+      "code": "CCI",
+      "attempts": 4,
+      "levels": [
+        100,
+        150
+      ]
+    },
+    "originalAttempts": 72,
+    "directions": "mirrored-conditions",
+    "conditions": "first-transition",
+    "costs": "paper-market",
+    "quote": 20,
+    "capital": 100,
+    "feeBps": 5.5,
+    "slippageBps": 2,
+    "spreadTicks": 2,
+    "regime": {
+      "trendBars": 32,
+      "trendZ": 0.8,
+      "volBars": 16,
+      "volRatio": 1.25,
+      "liquidityBars": 32,
+      "liquidityRatio": 1.5
+    },
+    "minOverlap": 0.8,
+    "minTrades": 5,
+    "behaviorHorizon": 8,
+    "givebackShare": 0.75,
+    "horizons": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "comparisons": 234
+  }
+}

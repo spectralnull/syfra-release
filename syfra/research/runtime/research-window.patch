@@ -1,0 +1,696 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index 50bd082..e4fc2a1 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -46,21 +46,24 @@ def campaign_profile(snapshot, requested=None):
+
+     end = snapshot.available_at_ms // DAY * DAY
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
++    days, window = effective["oosDays"], effective["entryWindowSeconds"]
+     return dict(campaign_id=campaign_id(snapshot.snapshot_id, effective),
+                 **({"research_profile": effective} if requested is not None else {}),
+                 venue="Bybit Linear", quote="USDT", source="QuantInsight / AlgoMaker 0.0.219",
+                 initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=250, fee_bps=5.5, slippage_bps=2,
+                 holdings_bars=[8,16], sweep_minutes=15, zone_sources=RULE_CONFIG["zone_sources"],
+-                rule_version=RULE_ID, entry_rule_parameters=RULE_CONFIG, entry_rule_description=RULE_DESCRIPTION,
++                rule_version=RULE_ID, entry_rule_parameters={**RULE_CONFIG, "decision_delay_ms":window * 1000,
++                                                          "entry_window_seconds":window},
++                entry_rule_description=RULE_DESCRIPTION, entry_window_seconds=window,
+                 cohort="snapshot_cohort", perspective="reconciled", catalog_id=snapshot.snapshot_id,
+-                catalog_at=when(snapshot.available_at_ms), warmup_days=4, oos_days=30,
+-                oos_start=when(end - 30*DAY), oos_end_exclusive=when(end),
++                catalog_at=when(snapshot.available_at_ms), warmup_days=4, oos_days=days,
++                oos_start=when(end - days*DAY), oos_end_exclusive=when(end),
+                 profit_factor_strictly_above=effective["minProfitFactorExclusive"],
+                 max_drawdown_pct=effective["maxDrawdownPctInclusive"],
+                 source_of_zones="QuantInsight confirmed price pivots on native Bybit LAST for all contracts.", variants_predeclared=True)
+
+
+-def directional_frame(tape, bars, rows, start_ms):
++def directional_frame(tape, bars, rows, start_ms, entry_window_seconds=None):
+     """Project exactly the journal vintage available at each decision's simulated close."""
+     from quantinsight.structure_flow.bybit_factory_prices import validate_price_bars
+     from strategy_rules import column, evaluate_pair
+@@ -70,7 +73,8 @@ def directional_frame(tape, bars, rows, start_ms):
+     stats = {side: {"pass": 0, "eligible": 0, "source_bars": Counter(), "reasons": Counter()} for side in ("long", "short")}
+     for bar_open, price in zip(bars.timestamp.tolist(), rows):
+         end_ms = bar_open + STEP
+-        pair = evaluate_pair(tape, end_ms=end_ms, decision_ms=end_ms, close=price.close, perspective="reconciled")
++        pair = evaluate_pair(tape, end_ms=end_ms, decision_ms=end_ms, close=price.close, perspective="reconciled",
++                             entry_window_seconds=entry_window_seconds)
+         record, audit = {}, {"bar_open":bar_open}
+         for side, decision in pair.items():
+             valid = decision.outcome != "UNAVAILABLE"
+@@ -103,7 +107,7 @@ def run_symbol(state, symbol, profile, data_root):
+     snapshot = BybitUniverseSnapshot.from_dict(wire)
+     spec = snapshot.contract_at(symbol, decision_at_ms=snapshot.available_at_ms, max_age_ms=DAY)
+     end = snapshot.available_at_ms // DAY * DAY
+-    beginning = end - 30 * DAY
++    beginning = end - profile["oos_days"] * DAY
+     data = capture(data_root, symbol, beginning - 4 * DAY, end)
+     cut = max(snapshot.available_at_ms, *(p["received_at_ms"] for k in ("last","mark","funding") for p in data[k]))
+     rows = sorted((r for p in data["last"] for r in recorded_bybit_klines(p)
+@@ -126,7 +130,7 @@ def run_symbol(state, symbol, profile, data_root):
+         with build_bybit_structure_history("", symbol, rows, analysis_at_ms=cut) as tape:
+             if tape.bybit_listing_identity != (spec.launch_time_ms, spec.symbol_id):
+                 raise ValueError("research tape differs from captured Bybit listing")
+-            frame, evidence, coverage = directional_frame(tape, bars, rows, beginning)
++            frame, evidence, coverage = directional_frame(tape, bars, rows, beginning, profile.get("entry_window_seconds"))
+     positive = cmp_gt(SeriesNode(field="close"), const(0))
+     result, ledger = [], {}
+     for hold in profile["holdings_bars"]:
+@@ -225,7 +229,8 @@ def research(state, workers, gate, period_end, error_file):
+     campaign_dir = state / "campaigns" / profile["campaign_id"]
+     if not (campaign_dir / "catalog.json.gz").exists():
+         save(campaign_dir / "catalog.json.gz", wire)
+-    data_root = state if not period_end and (state / "public_data").is_dir() else campaign_dir
++    data_root = (state if not period_end and profile["oos_days"] == 30 and (state / "public_data").is_dir()
++                 else campaign_dir)
+     cache = campaign_dir / "results"
+     cache.mkdir(parents=True, exist_ok=True)
+     rows = []
+diff --git a/factory/test_research_profile.py b/factory/test_research_profile.py
+index f340b79..9b16159 100644
+--- a/factory/test_research_profile.py
++++ b/factory/test_research_profile.py
+@@ -1,4 +1,6 @@
+ """Campaign identity, independent capital and historical catalogs for /pesquisa."""
++import hashlib
++import json
+ import unittest
+ from decimal import Decimal
+ from pathlib import Path
+@@ -6,7 +8,7 @@ from tempfile import TemporaryDirectory
+ from types import SimpleNamespace
+ from unittest.mock import Mock, patch
+
+-from campaign import campaign_profile, capture_catalog, start_campaign, when
++from campaign import DAY, campaign_profile, run_symbol, capture_catalog, start_campaign, when
+ from ledger import campaign_screen, simulate
+ from market import STEP, save
+ from research_profile import DEFAULT_PROFILE, capabilities, normalize_profile
+@@ -31,6 +33,31 @@ class ResearchProfileTest(unittest.TestCase):
+             with self.subTest(extra=extra), self.assertRaises(ValueError):
+                 normalize_profile(dict(PROFILE, **extra))
+
++    def test_sixty_day_oos_capture_and_legacy_digest(self):
++        legacy = {k: v for k, v in PROFILE.items() if k not in ("oosDays", "entryWindowSeconds")}
++        wire = json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
++        old_digest = "-p" + hashlib.sha256(wire).hexdigest()[:24]
++        self.assertTrue(campaign_profile(SNAPSHOT, PROFILE)["campaign_id"].endswith(old_digest))
++        self.assertEqual(normalize_profile(legacy), PROFILE)
++        extended = dict(PROFILE, oosDays=60, entryWindowSeconds=15)
++        p = campaign_profile(SNAPSHOT, extended)
++        end = SNAPSHOT.available_at_ms // DAY * DAY
++        self.assertEqual((p["oos_start"], p["oos_end_exclusive"], p["entry_window_seconds"]),
++                         (when(end-60*DAY), when(end), 15))
++        ids = {campaign_profile(SNAPSHOT, dict(PROFILE, **change))["campaign_id"]
++               for change in [{}, {"oosDays":60}, {"entryWindowSeconds":15}, {"oosDays":60, "entryWindowSeconds":15}]}
++        self.assertEqual(len(ids), 4)
++        with patch("campaign.load"), patch(
++            "quantinsight.market_data.bybit_universe.BybitUniverseSnapshot.from_dict",
++            return_value=SimpleNamespace(available_at_ms=SNAPSHOT.available_at_ms, contract_at=Mock())
++        ), patch("campaign.capture", side_effect=InterruptedError) as fetch:
++            with self.assertRaises(InterruptedError):
++                run_symbol(Path("state"), "BTCUSDT", p, Path("campaign_cache"))
++            fetch.assert_called_once_with(Path("campaign_cache"), "BTCUSDT", end-64*DAY, end)
++        for change in ({"oosDays": 0}, {"oosDays":366}, {"entryWindowSeconds":True}, {"entryWindowSeconds":31}):
++            with self.subTest(change=change), self.assertRaises(ValueError):
++                normalize_profile(dict(PROFILE, **change))
++
+     def test_variable_capital_reaches_ledger_and_exact_screen(self):
+         spec = SimpleNamespace(tick_size=Decimal(".01"), quantity_step=Decimal(".01"),
+                                minimum_quantity=Decimal(".01"), minimum_notional=Decimal(5))
+diff --git a/monitor/market.py b/monitor/market.py
+index cb30ff4..6ca6442 100644
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -190,11 +190,9 @@ class Feed:
+                               (symbol,)).fetchone()
+         latest, received = row or (None, None)
+         missing = latest != end - STEP
+-        deadline = end + RULE_CONFIG["decision_delay_ms"]
+-        if missing or received > deadline:
+-            if at < end + RULE_CONFIG["decision_delay_ms"]:
+-                raise CapturePending(symbol)
+-            reason = "last_candle_unavailable_by_deadline" if missing else "last_candle_received_after_deadline"
++        window = spec.get("entry_window_seconds")
++        deadline = end + (window * 1000 if window is not None else RULE_CONFIG["decision_delay_ms"])
++        def unavailable(reason, missing):
+             timing = {"bar_received_ms": None if missing else received, "evaluated_ms": at}
+             if missing and symbol in self.capture_errors:
+                 timing["collection_error"] = self.capture_errors[symbol][1]
+@@ -205,6 +203,14 @@ class Feed:
+                                "features":{"zone_source":"unavailable","required_zone_source":source,"source_reason":reason, **timing}}
+                         for side in ("long","short")}
+             return {"bar_end":end,"side":None,"receipts":receipts}
++
++        if missing or received > deadline or (window is not None and at > deadline):
++            if at < deadline:
++                raise CapturePending(symbol)
++            reason = "last_candle_unavailable_by_deadline" if missing else "last_candle_received_after_deadline"
++            if not missing and received <= deadline:
++                reason = "decision_deadline_missed"
++            return unavailable(reason, missing)
+         model = self.advance_model(spec, latest)
+         with self.catalog.activate(milliseconds(), max_age_ms=DAY):
+             tape = model["journal"]
+@@ -213,7 +219,7 @@ class Feed:
+             if candle.end_ms != at // STEP * STEP:
+                 raise ValueError("latest closed candle unavailable")
+             receipts = evaluate_pair(tape, end_ms=candle.end_ms, decision_ms=at, close=candle.close,
+-                                     perspective="as_known")
++                                     perspective="as_known", entry_window_seconds=window)
+             frame = dict(timestamp=candle.start_ms, **{k: float(getattr(candle, k)) for k in ("open","high","low","close")},
+                          volume=float(model["volume"]))
+             for side, receipt in receipts.items():
+@@ -222,6 +228,9 @@ class Feed:
+                 frame[col + "_valid"] = receipt.outcome != "UNAVAILABLE"
+             register_entry_filters()
+             outputs = evaluate_strategy(StrategyDef.model_validate(spec["strategy_def"]), pd.DataFrame([frame]))
++            if window is not None and milliseconds() > deadline:
++                at = milliseconds()
++                return unavailable("decision_deadline_missed", False)
+             sides = [s for s,r in receipts.items() if r.outcome == "PASS" and bool(outputs["entry_" + s].iloc[-1])]
+             return {"bar_end": candle.end_ms, "side": sides[0] if len(sides) == 1 else None,
+                     "bybit_reference_price": str(candle.close), "listing_version": list(model["identity"]),
+diff --git a/monitor/paper.py b/monitor/paper.py
+index 11e746e..f612a8e 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -18,7 +18,7 @@ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_reco
+ from strategy_rules import RULE_ID, RULE_HASH, RULE_CONFIG, SOURCE, required_source
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries
+-from research_profile import DEFAULT_PROFILE, campaign_id as profile_campaign_id, normalize_profile
++from research_profile import DEFAULT_PROFILE, campaign_id as profile_campaign_id, normalize_profile, same_profile
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -101,6 +101,8 @@ def enter(db, st, spec, sig, q):
+     receipt = sig["receipts"][side]
+     if q["event"] < receipt["available_at"] or q["at"] >= receipt["valid_until"] or q["next_funding"] <= q["at"]:
+         return False
++    if "entry_window_seconds" in spec and max(q["at"], q["event"]) > sig["bar_end"] + 1000 * spec["entry_window_seconds"]:
++        return False
+     sym = spec["symbol"]
+     if sym in st["positions"] or sig["bar_end"] == st["last_exit"].get(sym):
+         return False
+@@ -302,12 +304,14 @@ def cycle(db, feed, root, gate=None):
+             if not matches_campaign(snapshot):
+                 raise ValueError("Aguardando a campanha atual do Factory para admitir novas entradas.")
+             campaign_id = snapshot["campaign_id"]
+-            research = snapshot["profile"].get("research_profile", DEFAULT_PROFILE)
++            stored_profile = snapshot["profile"].get("research_profile")
++            research = normalize_profile(DEFAULT_PROFILE if stored_profile is None else stored_profile)
+             campaign_end = (snapshot["profile"].get("oos_end_exclusive") or "")[:10]
+             candidates = snapshot["approved"]
+             if not isinstance(candidates, list):
+                 raise ValueError("invalid approved list")
+-            approved = sorted((r for r in candidates if approval(r, campaign_id, research)),
++            approved = sorted(({**r, "entry_window_seconds": research["entryWindowSeconds"]}
++                               for r in candidates if approval(r, campaign_id, research)),
+                               key=lambda r: (-(Fraction(r["net_gains_usdt"]) / Fraction(r["net_losses_usdt"])), r["strategy_id"]))
+             if len(approved) != len(candidates):
+                 errors.append("Registro do Factory sem comprovação dos critérios OOS.")
+@@ -315,7 +319,7 @@ def cycle(db, feed, root, gate=None):
+             errors.append(str(e)[:250])
+     def selected(policy):
+         return (campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
+-                and (policy.get("researchProfile") or DEFAULT_PROFILE) == research)
++                and same_profile(policy.get("researchProfile"), research))
+
+     policy = gate.policy() if gate else DEFAULT
+     if not selected(policy):
+@@ -364,7 +368,7 @@ def cycle(db, feed, root, gate=None):
+             eligible = (sig["side"] and sig["bar_end"] > max(st["enrolled"][key], st.get("selected_after_ms", 0)) and
+                         spec["symbol"] not in st["positions"] and not st["funding"] and
+                         all(milliseconds() - p["mark_at_ms"] < 90_000 for p in st["positions"].values()) and
+-                        milliseconds() - sig["bar_end"] <= 60_000)
++                        milliseconds() - sig["bar_end"] <= spec["entry_window_seconds"] * 1000)
+             # Fetch the quote outside the admission lock. Revalidate intent and receipt after the I/O.
+             tick = quote(spec["symbol"]) if eligible else None
+             with (gate.lock() if gate and eligible else nullcontext()), db:
+@@ -372,7 +376,8 @@ def cycle(db, feed, root, gate=None):
+                     "strategy_id": spec["strategy_id"], "campaign_id": campaign_id, "symbol": spec["symbol"],
+                     "time": iso(decision_at), **sig}),))
+                 if (tick and allows_entries(gate.policy() if gate else policy, sig["bar_end"], campaign_end, research)
+-                        and milliseconds() < sig["receipts"][sig["side"]]["valid_until"]):
++                        and milliseconds() < min(sig["receipts"][sig["side"]]["valid_until"],
++                                                 sig["bar_end"] + spec["entry_window_seconds"] * 1000 + 1)):
+                     enter(db,st,spec,sig,tick)
+                 st["seen"][key] = sig["bar_end"]
+                 save(db, st)
+@@ -414,13 +419,14 @@ def cycle(db, feed, root, gate=None):
+         enrolled = st["enrolled"].get(key)
+         observation["enrollment_bar"] = enrolled is not None and observation["bar_end"] <= enrolled
+     policy = gate.policy() if gate else policy
+-    admission = ("blocked" if policy["intent"] == "pause" else
++    admission = ("signals_only" if not policy.get("paperEntries", True) else
++                 "blocked" if policy["intent"] == "pause" else
+                  "accepting" if selected(policy) and allows_entries(policy, end, campaign_end, research) and ready else "warming")
+     initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+-    return {"research_protocol":1, "applied_revision":policy["revision"], "admission_state":admission,
++    return {"research_protocol":1, "research_window_protocol":1, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+-            "decision_delay_ms": RULE_CONFIG["decision_delay_ms"], "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
++            "decision_delay_ms": research["entryWindowSeconds"] * 1000, "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
+             "equity_usdt":value,"pnl_usdt":value-float(initial_capital) if value is not None else None,"equity_history":history,
+             "trades":trades, "realized_pnl_usdt":None if pending - open_keys else float(marked_equity(st)-initial_capital-open_pnl),
+             "unrealized_pnl_usdt":float(open_pnl) if all(p["unrealized_pnl_usdt"] is not None for p in positions) else None,
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+index 9f1e13e..853078e 100644
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -76,12 +76,19 @@ def record(db, spec, signal, variants):
+         side = signal.get("side")
+         receipt = signal["receipts"].get(side, {})
+         at, end = receipt.get("available_at"), signal["bar_end"]
++        window = spec.get("entry_window_seconds")
++        if window is not None and (type(window) is not int or not 1 <= window <= 30):
++            raise ValueError("Invalid entry window for a Bybit receipt.")
++        deadline = end + (window if window is not None else 30) * 1000
++        expiry = receipt.get("valid_until", 0)
++        if window is not None:
++            expiry = min(expiry, deadline + 1)
+         if (
+             side in ("long", "short")
+             and receipt.get("outcome") == "PASS"
+-            and isinstance(at, int)
+-            and end <= at <= end + 30_000
+-            and receipt.get("valid_until", 0) > at
++            and type(at) is int
++            and end <= at <= deadline
++            and expiry > at
+             and signal.get("bybit_reference_price")
+         ):
+             event = {
+@@ -98,7 +105,8 @@ def record(db, spec, signal, variants):
+                 "perspective": "as_known",
+                 "side": side,
+                 "available_at_ms": at,
+-                "valid_until_ms": receipt["valid_until"],
++                "valid_until_ms": expiry,
++                **({"entry_window_seconds": window} if window is not None else {}),
+                 "eligible_strategies": variants,
+                 "bybit_reference_price": signal["bybit_reference_price"],
+                 "bybit_reference_at_ms": end,
+diff --git a/monitor/test_research_profile.py b/monitor/test_research_profile.py
+index 2ede8bd..55f2075 100644
+--- a/monitor/test_research_profile.py
++++ b/monitor/test_research_profile.py
+@@ -15,6 +15,55 @@ from test_shared_entries import CATALOG, END, Feed, spec
+
+
+ class VariableProfileMonitor(unittest.TestCase):
++    def test_live_only_publication_paper_lock_and_quote_deadline(self):
++        profile = dict(DEFAULT_PROFILE, oosDays=60, entryWindowSeconds=15)
++        ident = campaign_id(CATALOG, profile)
++        row = dict(spec(), campaign_id=ident)
++        policy = dict(DEFAULT, intent="start", researchProfile=profile)
++        class Gate:
++            lock = staticmethod(nullcontext)
++            def policy(self):
++                return dict(policy)
++        class ReferenceFeed(Feed):
++            def signals(self, strategy):
++                return {**super().signals(strategy), "bybit_reference_price": "100"}
++
++        for mode in ("live", "switch_during_quote", "on_time", "quote_late", "received_late"):
++            with self.subTest(mode=mode), TemporaryDirectory() as temp, sqlite3.connect(":memory:") as db:
++                root, gate, feed = Path(temp), Gate(), ReferenceFeed()
++                policy["paperEntries"] = mode != "live"
++                (root / "factory.json").write_text(json.dumps({
++                    "profile": {"rule_version": paper.RULE_ID, "catalog_id": CATALOG, "research_profile": profile},
++                    "campaign_id": ident, "approved": [row]}))
++                now = END + 500
++                feed.now = now
++                with patch.object(paper, "milliseconds", side_effect=lambda: now):
++                    paper.cycle(db, feed, root, gate)
++                    closed = END + STEP
++                    now = feed.now = closed + 10_000
++                    def quote(symbol):
++                        nonlocal now
++                        if mode == "switch_during_quote":
++                            policy["paperEntries"] = False
++                        now = closed + (15001 if mode == "quote_late" else 15000)
++                        received = closed + 15001 if mode == "received_late" else now
++                        return dict(at=received, event=received, last="100", mark="100", next_funding=closed+20*STEP)
++                    with patch.object(paper, "quote", side_effect=quote) as quotes:
++                        result = paper.cycle(db, feed, root, gate)
++                    self.assertFalse(result["errors"])
++                    self.assertEqual(result["decision_delay_ms"], 15_000)
++                    self.assertEqual(quotes.call_count, int(mode != "live"))
++                    self.assertEqual(len(result["fills"]), int(mode == "on_time"))
++                    if mode in ("live", "switch_during_quote"):
++                        self.assertEqual(result["admission_state"], "signals_only")
++                    rows = db.execute("SELECT payload FROM live_signals.live_signal_events").fetchall()
++                    self.assertEqual(len(rows), 1)
++                    self.assertEqual(json.loads(rows[0][0])["valid_until_ms"], closed+15001)
++                    if mode in ("quote_late", "received_late"):
++                        with patch.object(paper, "quote") as second_quote:
++                            paper.cycle(db, feed, root, gate)
++                        second_quote.assert_not_called()
++
+     def test_exact_approval_incremental_enrollment_and_same_day_switch(self):
+         profile = dict(DEFAULT_PROFILE, initialCapitalUsdt=2500, minProfitFactorExclusive=1.5, maxDrawdownPctInclusive=10)
+         ident = campaign_id(CATALOG, profile)
+diff --git a/ops/control.py b/ops/control.py
+index fe78690..53e898e 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from ops.control_state import ControlGate, active_lock, atomic_json, read_json
+ from ops.cpu_list import physical_cpus, select_cpus
+-from research_profile import DEFAULT_PROFILE, campaign_id, capabilities, normalize_profile
++from research_profile import DEFAULT_PROFILE, campaign_id, capabilities, normalize_profile, same_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -102,7 +102,7 @@ def snapshot_matches(policy, factory):
+         return False
+     profile = factory.get("profile", {})
+     selected = policy.get("researchProfile")
+-    if profile.get("research_profile", DEFAULT_PROFILE) != (selected or DEFAULT_PROFILE):
++    if not same_profile(profile.get("research_profile"), selected):
+         return False
+     if selected:
+         try:
+@@ -206,7 +206,7 @@ def projection(root, policy, unavailable=None):
+         admission = component("warming" if intent else "unknown", revision=paper_rev)
+     campaign_id = factory.get("campaign_id") if correct_period or not policy.get("researchProfile") else None
+     return dict(available=not unavailable, revision=rev, intent=intent, campaignId=campaign_id,
+-                researchProfile=policy.get("researchProfile"),
++                researchProfile=policy.get("researchProfile"), paperEntries=policy.get("paperEntries", True),
+                 lastCommand=policy["lastCommand"], periodEnd=target or period_of(factory) or None,
+                 factory=f, executor=p, admission=admission, error=unavailable or errors.get("supervisor"))
+
+@@ -233,7 +233,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, research_window_protocol=1, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -274,11 +274,17 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+     fields = {"requestId", "expectedRevision", "periodEnd" if verb == "period" else "action"}
+     if verb == "research":
+         fields = {"requestId", "expectedRevision", "periodEnd", "profile"}
++        if "paperEntries" in obj:
++            if type(obj["paperEntries"]) is not bool:
++                return 400, {"error": "paperEntries must be a boolean."}
++            fields.add("paperEntries")
+     if set(obj) != fields or type(obj["expectedRevision"]) is not int or obj["expectedRevision"] < 0:
+         return 400, {"error": "Invalid command fields."}
+     command = dict(obj)
+     if verb == "research":
+         command["action"] = "research"
++        if command.get("paperEntries") is True:
++            command.pop("paperEntries")
+         try:
+             command["profile"] = normalize_profile(obj["profile"])
+             end = date.fromisoformat(obj["periodEnd"])
+@@ -295,7 +301,7 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+     def same_research(old):
+         period = old["periodEnd"] or period_of(read_json(root / "factory.json"))
+         return (command["periodEnd"] == period and
+-                command["profile"] == (old.get("researchProfile") or DEFAULT_PROFILE))
++                same_profile(command["profile"], old.get("researchProfile")))
+
+     def validate(old):
+         if verb == "research":
+@@ -321,7 +327,12 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 ("control-supervisor.lock", "control-runtime.json", "controller"),
+                 ("monitor/monitor.lock", "monitor/status.json", "paper Monitor"),
+             ):
+-                if active_lock(root / lockfile) and read_json(root / heartbeat).get("research_protocol") != 1:
++                if not active_lock(root / lockfile):
++                    continue
++                info = read_json(root / heartbeat)
++                extended = (command.get("paperEntries", True) is False or
++                            any(command["profile"][k] != DEFAULT_PROFILE[k] for k in ("oosDays", "entryWindowSeconds")))
++                if info.get("research_protocol") != 1 or (extended and info.get("research_window_protocol") != 1):
+                     return 409, f"The running {name} has not published research profile support. Check its heartbeat or restart the updated service."
+         elif verb == "period":
+             if obj["periodEnd"] != datetime.now(timezone.utc).date().isoformat():
+@@ -329,7 +340,7 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+             factory = read_json(root / "factory.json")
+             if active_lock(root / "factory.lock"):
+                 return 409, "Wait for the Factory to finish or pause."
+-            if (old["periodEnd"] or period_of(factory)) == command["periodEnd"]:
++            if old.get("paperEntries", True) and (old["periodEnd"] or period_of(factory)) == command["periodEnd"]:
+                 return 409, "This period is already selected."
+     def ensure_controller():
+         if unavailable:
+diff --git a/ops/control_state.py b/ops/control_state.py
+index 22cad74..c1553ae 100644
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -7,7 +7,7 @@ from pathlib import Path
+ import sqlite3
+ import time
+
+-from research_profile import DEFAULT_PROFILE
++from research_profile import normalize_profile, same_profile
+
+ DEFAULT = dict(revision=0, intent=None, periodEnd=None, resumeAfterMs=0, lastCommand=None)
+
+@@ -57,7 +57,10 @@ class ControlGate:
+             row = db.execute("SELECT command, accepted FROM commands WHERE request_id=?",
+                              (command["requestId"],)).fetchone()
+             if row:
+-                if json.loads(row[0]) != command:
++                previous = json.loads(row[0])
++                if previous["action"] == "research":
++                    previous["profile"] = normalize_profile(previous["profile"])
++                if previous != command:
+                     return 409, dict(error="Request ID already used for a different command.")
+                 if repair:
+                     repair()
+@@ -81,10 +84,12 @@ class ControlGate:
+                 receipt["periodEnd"] = command["periodEnd"]
+             policy = dict(old, revision=rev, intent=intent, lastCommand=receipt)
+             if intent == "start" and (old["intent"] != "start" or action == "period" or
+-                                      (action == "research" and not same_research(old))):
++                                      (action == "research" and (not same_research(old) or
++                                       (not old.get("paperEntries", True) and command.get("paperEntries", True))))):
+                 policy["resumeAfterMs"] = at
+             if action in ("period", "research"):
+                 policy["periodEnd"] = command["periodEnd"]
++                policy["paperEntries"] = command.get("paperEntries", True)
+             if action == "research":
+                 policy["researchProfile"] = command["profile"]
+             elif action == "period":
+@@ -96,10 +101,9 @@ class ControlGate:
+
+
+ def allows_entries(policy, bar_end, campaign_end, research_profile=None):
+-    return (policy["intent"] != "pause" and bar_end > policy["resumeAfterMs"] and
++    return (policy.get("paperEntries", True) and policy["intent"] != "pause" and bar_end > policy["resumeAfterMs"] and
+             (not policy["periodEnd"] or campaign_end == policy["periodEnd"]) and
+-            (policy.get("researchProfile") or DEFAULT_PROFILE)
+-            == (DEFAULT_PROFILE if research_profile is None else research_profile))
++            same_profile(policy.get("researchProfile"), research_profile))
+
+
+ def active_lock(path):
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+index 2670b0b..f0feafe 100644
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -133,6 +133,38 @@ class ResearchControllerTests(unittest.TestCase):
+         self.assertEqual(self.request("research", command)[0], 202)
+         self.assertEqual(dispatch(self.root, "receipt", {"requestId": command["requestId"]}, manager=never)[0], 200)
+
++    def test_signal_only_research_reuses_factory_and_paper_reentry_waits_for_next_bar(self):
++        gate = ControlGate(self.root)
++        for bad in (0, 1, "false", None):
++            self.assertEqual(self.request("research", self.selection(paperEntries=bad))[0], 400)
++        with patch("ops.control_state.time.time_ns", return_value=100_000_000):
++            command = self.selection(paperEntries=False)
++            code, first = self.request("research", command)
++        self.assertEqual((code, first["paperEntries"]), (202, False))
++        self.assertEqual(self.request("receipt", {"requestId": command["requestId"]})[1], first)
++        self.assertFalse(allows_entries(gate.policy(), 200, self.today, self.profile))
++        with patch("ops.control_state.time.time_ns", return_value=300_000_000):
++            self.assertTrue(self.request("research", self.selection(1))[1]["paperEntries"])
++        policy = gate.policy()
++        self.assertFalse(allows_entries(policy, 300, self.today, self.profile))
++        self.assertTrue(allows_entries(policy, 301, self.today, self.profile))
++        self.assertEqual(self.request("research", self.selection(2, paperEntries=False))[0], 202)
++        period = self.selection(3)
++        del period["profile"]
++        self.assertTrue(self.request("period", period)[1]["paperEntries"])
++        self.assertNotIn("researchProfile", gate.policy())
++
++    def test_incompatible_active_worker_rejects_extended_policy_and_window(self):
++        monitor = self.root / "monitor"
++        monitor.mkdir()
++        with (monitor / "monitor.lock").open("a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            atomic_json(monitor / "status.json", {"research_protocol":1})
++            for change in ({"paperEntries": False}, {"profile": dict(self.profile, oosDays=60)}):
++                self.assertEqual(self.request("research", self.selection(**change))[0], 409)
++            atomic_json(monitor / "status.json", {"research_protocol":1, "research_window_protocol":1})
++            self.assertEqual(self.request("research", self.selection(paperEntries=False))[0], 202)
++
+     def test_refuses_unupgraded_paper_before_changing_policy(self):
+         monitor = self.root / "monitor"
+         monitor.mkdir()
+diff --git a/research_profile.py b/research_profile.py
+index a417fc4..927c31a 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -12,7 +12,7 @@ FIXED = {
+     "symbolUniverse": "listed_crypto_usdt_perpetuals",
+ }
+ DEFAULT_PROFILE = {
+-    **FIXED, "initialCapitalUsdt": 1000, "minProfitFactorExclusive": 1.2,
++    **FIXED, "oosDays": 30, "entryWindowSeconds": 30, "initialCapitalUsdt": 1000, "minProfitFactorExclusive": 1.2,
+     "maxDrawdownPctInclusive": 20, "factoryCpuCores": 3,
+ }
+ LIMITS = {
+@@ -23,6 +23,8 @@ LIMITS = {
+
+
+ def normalize_profile(raw):
++    if isinstance(raw, dict):
++        raw = {"oosDays": 30, "entryWindowSeconds": 30, **raw}
+     if not isinstance(raw, dict) or raw.keys() != DEFAULT_PROFILE.keys():
+         raise ValueError("Research profile fields must match the capability manifest.")
+     if any(raw[k] != v for k, v in FIXED.items()):
+@@ -39,9 +41,21 @@ def normalize_profile(raw):
+     cores = raw["factoryCpuCores"]
+     if type(cores) is not int or not 1 <= cores <= 8:
+         raise ValueError("factoryCpuCores requires an integer from 1 to 8.")
++    for name, maximum in (("oosDays", 365), ("entryWindowSeconds", 30)):
++        if type(raw[name]) is not int or not 1 <= raw[name] <= maximum:
++            raise ValueError(f"{name} requires an integer from 1 to {maximum}.")
++        result[name] = raw[name]
+     return {**result, "factoryCpuCores": cores}
+
+
++def same_profile(left, right):
++    try:
++        return normalize_profile(DEFAULT_PROFILE if left is None else left) == normalize_profile(
++            DEFAULT_PROFILE if right is None else right)
++    except (TypeError, ValueError):
++        return False
++
++
+ def campaign_id(catalog_id, profile):
+     if not isinstance(catalog_id, str) or not re.fullmatch("[0-9a-f]{64}", catalog_id):
+         raise ValueError("Invalid content hash of the pinned Bybit catalog.")
+@@ -49,13 +63,17 @@ def campaign_id(catalog_id, profile):
+     prefix = f"bybit-{catalog_id[:16]}-{PRESET}"
+     if normalized == DEFAULT_PROFILE:
+         return prefix + "-pf12"
++    # Retain the historical digest for all profiles with legacy window values.
++    for key in ("oosDays", "entryWindowSeconds"):
++        if normalized[key] == DEFAULT_PROFILE[key]:
++            del normalized[key]
+     wire = json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+     return prefix + "-p" + hashlib.sha256(wire).hexdigest()[:24]
+
+
+ def capabilities():
+     return {
+-        "version": 1,
++        "version": 1, "executionRoutingVersion": 1,
+         "defaults": dict(DEFAULT_PROFILE),
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": list(DEFAULT_PROFILE),
+@@ -63,6 +81,8 @@ def capabilities():
+                 **{k: {"type": "string", "const": v} for k, v in FIXED.items()},
+                 **{k: {"type": "number", "minimum": lo, "maximum": hi, "multipleOf": 0.000001}
+                    for k, (lo, hi) in LIMITS.items()},
++                "oosDays": {"type": "integer", "minimum": 1, "maximum": 365},
++                "entryWindowSeconds": {"type": "integer", "minimum": 1, "maximum": 30},
+                 "factoryCpuCores": {"type": "integer", "minimum": 1, "maximum": 8},
+             },
+         },
+@@ -72,8 +92,9 @@ def capabilities():
+         "zonePriority": "Priorizar número de pivôs sobrepostos; desempatar por distância à abertura do candle.",
+         "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "sinais personalizados"],
+         "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "fixedQuoteUsdt": 250,
+-                      "oosDays": 30, "warmupDays": 4, "feeBps": 5.5, "slippageBps": 2},
++                      "warmupDays": 4, "feeBps": 5.5, "slippageBps": 2},
+         "workers": "Núcleos físicos disponíveis e tamanho do pool do Factory seguem factoryCpuCores.",
+         "screen": "Capital inicial em USDT por backtest; PF líquido estritamente maior e drawdown percentual inclusivo.",
+-        "monitor": "Pesquisa e Monitor paper. A carteira mantém identidade, capital e posições. Contas live preservam sua autorização.",
++        "timing": "oosDays conta dias UTC completos. entryWindowSeconds limita a avaliação e a admissão da entrada desde o fechamento, inclusive. Expirado o prazo, descarte a barra.",
++        "monitor": "O Factory e o produtor de sinais usam a Bybit. A seleção de execução é do terminal; o capital inicial é por backtest. Em live o Monitor publica sinais e gerencia posições paper anteriores.",
+     }
+diff --git a/strategy_rules.py b/strategy_rules.py
+index c799d3f..db628a4 100644
+--- a/strategy_rules.py
++++ b/strategy_rules.py
+@@ -19,7 +19,7 @@ RULE_DESCRIPTION = (
+     "Em cada lado, prioriza a zona com mais pivôs confirmados sobrepostos e desempata pela "
+     "distância à abertura. Para compra, o pavio atravessa a zona inferior e o corpo retorna "
+     "acima dela. Para venda, o pavio atravessa a zona superior e o corpo retorna abaixo dela. "
+-    "A decisão pode ocorrer até 30 segundos após o fechamento."
++    "O prazo após o fechamento segue o perfil da campanha."
+ )
+ STEP = 900_000
+ RULE_HASH = canonical_hash(RULE_CONFIG)
+@@ -113,7 +113,7 @@ def _wick(event, close, zones, start, end):
+     return None
+
+
+-def evaluate_pair(tape, *, end_ms, decision_ms, close, perspective):
++def evaluate_pair(tape, *, end_ms, decision_ms, close, perspective, entry_window_seconds=None):
+     if end_ms % STEP or decision_ms < end_ms or tape.sweep_minutes != 15 or perspective not in ("as_known", "reconciled"):
+         raise ValueError("invalid 15m decision boundary or perspective")
+     close = Decimal(str(close))
+@@ -122,7 +122,9 @@ def evaluate_pair(tape, *, end_ms, decision_ms, close, perspective):
+     start = end_ms - STEP
+     source = required_source(tape.book.symbol)
+     missing, ids = [], []
+-    if decision_ms > end_ms + RULE_CONFIG["decision_delay_ms"]:
++    delay = RULE_CONFIG["decision_delay_ms"] if entry_window_seconds is None else 1000 * entry_window_seconds
++    deadline = end_ms + delay
++    if decision_ms > deadline:
+         missing.append("decision_deadline_missed")
+     cut = tape.cutoff(decision_ms, perspective=perspective)
+     zones = None
+@@ -181,8 +183,13 @@ def evaluate_pair(tape, *, end_ms, decision_ms, close, perspective):
+         else:
+             status, reasons = "PASS", ()
+         evidence = tuple(dict.fromkeys([*ids, *(event for event, _ in active)]))
+-        signature = canonical_hash((RULE_HASH, tape.book.book, perspective, cut.digest, end_ms, decision_ms,
++        signature_rule = RULE_HASH if entry_window_seconds is None else (RULE_HASH, entry_window_seconds)
++        signature = canonical_hash((signature_rule, tape.book.book, perspective, cut.digest, end_ms, decision_ms,
+                                     str(close), side, status, reasons, evidence, features))
+-        outputs[side] = Decision(status, reasons, signature, decision_ms, decision_ms + RULE_CONFIG["ttl_ms"],
++        expiry = decision_ms + RULE_CONFIG["ttl_ms"]
++        if entry_window_seconds is not None:
++            # All timestamps are UTC integer milliseconds. The requested last millisecond is usable.
++            expiry = min(expiry, deadline + 1)
++        outputs[side] = Decision(status, reasons, signature, decision_ms, expiry,
+                                  evidence, features)
+     return outputs
+diff --git a/test_strategy_rules.py b/test_strategy_rules.py
+index 509d5ea..410c4d0 100644
+--- a/test_strategy_rules.py
++++ b/test_strategy_rules.py
+@@ -112,6 +112,15 @@ class TestPolicy(unittest.TestCase):
+             self.assertEqual(decision.outcome, "FAIL")
+             self.assertEqual(decision.reasons, ("opposing_wick_rejections",))
+
++    def test_inclusive_configured_deadline(self):
++        tape = self.native_sweep("BTCUSDT", "long")
++        for latency, expected in ((14999, "PASS"), (15000, "PASS"), (15001, "UNAVAILABLE")):
++            with self.subTest(latency=latency):
++                decision = evaluate_pair(tape, end_ms=self.end, decision_ms=self.end+latency,
++                                         close=100, perspective="as_known", entry_window_seconds=15)["long"]
++                self.assertEqual(decision.outcome, expected)
++                self.assertEqual(decision.valid_until_ms, self.end + 15001)
++
+     def test_late_decision_and_missing_opening_evidence(self):
+         tape = self.native_sweep("BTCUSDT", "long")
+         self.assertEqual(self.assess(tape, 30000)["long"].outcome, "PASS")

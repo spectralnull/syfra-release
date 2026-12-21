@@ -1,0 +1,792 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index 4883894..99ddf49 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -90,6 +90,10 @@ def campaign_profile(snapshot, requested=None):
+                 initial_equity=effective["initialCapitalUsdt"], fixed_quote_usdt=effective["fixedQuoteUsdt"],
+                 fee_bps=FEE_BPS, slippage_bps=SLIPPAGE_BPS,
+                 **({"exit_mode": exit_mode} if exit_mode else {}),
++                **({"paper_execution":effective["paperExecution"],
++                    "paper_replay_model":"bybit_last_bid_minus_tick_ask_plus_tick_v1",
++                    **({"risk_multiple":effective.get("riskRewardMultiple", 3)} if exit_mode else {})}
++                   if "paperExecution" in effective else {}),
+                 holdings_bars=[] if exit_mode else [8,16], sweep_minutes=15, zone_sources=RULE_CONFIG["zone_sources"],
+                 rule_version=RULE_ID, entry_rule_parameters={**RULE_CONFIG, "decision_delay_ms":window * 1000,
+                                                           "entry_window_seconds":window},
+@@ -155,6 +159,7 @@ def run_symbol(state, symbol, profile, data_root):
+     training_days = plan["trainingDays"] if plan else 0
+     capture_start = beginning - (4 + training_days) * DAY
+     bracket = research.get("exitMode") == EXIT_MODE
++    paper = research.get("paperExecution")
+     if bracket and spec.launch_time_ms > beginning:
+         return dict(symbol=symbol, zone_source=source, status="unavailable",
+                     reason="insufficient_listing_history_for_full_oos", strategies=[])
+@@ -171,7 +176,16 @@ def run_symbol(state, symbol, profile, data_root):
+         return dict(symbol=symbol, zone_source=source, status="unavailable", reason="incomplete_contiguous_last_history", strategies=[])
+     prices = table(data["last"])
+     extrema = {ts: (Decimal(r.raw_payload[2]), Decimal(r.raw_payload[3]))
+-               for ts, r in zip(times, rows)} if bracket else {}
++               for ts, r in zip(times, rows)} if bracket or paper else {}
++    minutes = None
++    execution_evidence = {}
++    if paper and (any(paper[key] != "market" for key in ("entryMode", "exitMode"))
++                  or (bracket and paper.get("stopMode", "market") != "market")):
++        from market import capture_execution_minutes, execution_minute_file
++        start = max(raw_start, beginning - training_days * DAY)
++        minutes = capture_execution_minutes(data_root, symbol, start, end)
++        with execution_minute_file(data_root, symbol, start, end).open("rb") as stream:
++            execution_evidence["execution_1m_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+     marks = table(data["mark"])
+     rates = table(data["funding"], funding=True)
+     interval = next(int(row["fundingInterval"]) * 60_000 for p in wire["pages"]
+@@ -190,6 +204,10 @@ def run_symbol(state, symbol, profile, data_root):
+                 raise ValueError("research tape differs from captured Bybit listing")
+             frame, evidence, coverage = directional_frame(tape, bars, rows, beginning, profile.get("entry_window_seconds"))
+     def simulate_period(directions, hold, start, finish, *, input_issues=()):
++        if paper:
++            from paper_replay import simulate_paper
++            return simulate_paper((prices, marks, rates, interval), extrema, directions, spec, start, finish,
++                                  profile=research, hold=hold, minutes=minutes, input_issues=input_issues)
+         if bracket:
+             from bracket_ledger import simulate_bracket
+             return simulate_bracket((prices, marks, rates, interval), extrema, directions, spec, start, finish,
+@@ -206,17 +224,20 @@ def run_symbol(state, symbol, profile, data_root):
+     else:
+         trials = []
+         for hold in ([None] if bracket else profile["holdings_bars"]):
+-            strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"])
++            strategy = sweep_strategy(symbol, hold, profile["fixed_quote_usdt"], research.get("riskRewardMultiple", 3))
+             signals = evaluate_strategy(strategy, frame)
+             directions = {stamp: int(bool(long)) - int(bool(short)) for stamp, long, short in
+                           zip(times, signals["entry_long"], signals["entry_short"])}
+-            metadata = {"exit_mode": EXIT_MODE} if bracket else {}
++            metadata = ({"exit_mode": "sweep_wick_rr", "risk_multiple": research.get("riskRewardMultiple", 3)}
++                        if bracket and paper else {"exit_mode": EXIT_MODE} if bracket else {})
+             trials.append((strategy, hold, simulate_period(directions, hold, max(beginning, raw_start), end), metadata))
+     result, ledger = [], {}
+     for strategy, hold, verdict, metadata in trials:
+         key = strategy.name
+         ledger[key] = {f: verdict.pop(f) for f in ("equity","trade_ledger","funding_ledger")}
+-        if bracket:
++        if paper:
++            metadata["paper_execution"] = paper
++        if bracket or paper:
+             ledger[key]["position_at_last_mark"] = verdict.pop("position_at_last_mark")
+             ledger[key]["equity_through_ms"] = verdict["equity_through_ms"]
+         row = dict(id=key, strategy_id=key, campaign_id=profile["campaign_id"], symbol=symbol,
+@@ -230,7 +251,7 @@ def run_symbol(state, symbol, profile, data_root):
+     save(state / "campaigns" / profile["campaign_id"] / "evidence" / f"{symbol}.json.gz",
+          dict(campaign_id=profile["campaign_id"], rule_version=RULE_ID, analysis_at_ms=cut,
+          raw_sha256=hashlib.sha256((data_root / "public_data" / f"{symbol}.json.gz").read_bytes()).hexdigest(),
+-         first_bar_ms=times[0], oos_first_bar_ms=max(beginning,raw_start), bars=len(times),
++         first_bar_ms=times[0], oos_first_bar_ms=max(beginning,raw_start), bars=len(times), **execution_evidence,
+          decisions=evidence, accounting=ledger, **({"technical_search": search_details,
+              "sweep_baseline_accounting": baseline_ledgers} if plan else {})))
+     return dict(symbol=symbol, zone_source=source, status="evaluated", strategies=result, bars=len(rows), coverage=coverage,
+@@ -298,10 +319,13 @@ def publish_completed_policy(state):
+         seen = set()
+         for row in approved:
+             symbol, hold = row["symbol"], row["hold_bars"]
+-            correct_exit = (hold is None and row.get("exit_mode") == EXIT_MODE
++            paper = research.get("paperExecution")
++            expected_mode = "sweep_wick_rr" if paper else EXIT_MODE
++            correct_exit = (hold is None and row.get("exit_mode") == expected_mode
++                            and (not paper or row.get("risk_multiple") == research.get("riskRewardMultiple", 3))
+                             if research.get("exitMode") == EXIT_MODE
+                             else hold in profile["holdings_bars"] and row.get("exit_mode") is None)
+-            if (symbol not in symbols or not correct_exit or
++            if (symbol not in symbols or not correct_exit or row.get("paper_execution") != paper or
+                     row["campaign_id"] != ident or row["rule_version"] != RULE_ID or row["source"] != SOURCE or
+                     row["zone_source"] != required_source(symbol) or row["outcome"] != "PASS" or
+                     row["ledger_complete"] is not True or row["fixed_quote_usdt"] != research["fixedQuoteUsdt"] or
+@@ -312,7 +336,7 @@ def publish_completed_policy(state):
+                 rule = row.get("technical_rule")
+                 native = build_candidate(symbol, hold, research["fixedQuoteUsdt"], rule, research["technicalSearch"])
+             else:
+-                native = sweep_strategy(symbol, hold, research["fixedQuoteUsdt"])
++                native = sweep_strategy(symbol, hold, research["fixedQuoteUsdt"], research.get("riskRewardMultiple", 3))
+             if (native.name != row["strategy_id"] or native.name in seen or
+                     native.model_dump(mode="json") != row["strategy_def"]):
+                 raise ValueError("The recorded native strategy and risk model could not be reproduced.")
+diff --git a/factory/candidates.py b/factory/candidates.py
+index 5b283ab..c124815 100644
+--- a/factory/candidates.py
++++ b/factory/candidates.py
+@@ -7,12 +7,13 @@ def sweep_risk(fixed_quote, hold=None):
+     return RiskConfig(sizing="fixed_quote", fixed_quote=fixed_quote, exit_after_bars=hold)
+
+
+-def sweep_strategy(symbol, hold, fixed_quote):
++def sweep_strategy(symbol, hold, fixed_quote, risk_multiple=3):
+     from mm_engine.strategy.ast import StrategyDef, SeriesNode, cmp_gt, const
+     from strategy_rules import bind_entries
+
+     positive = cmp_gt(SeriesNode(field="close"), const(0))
+-    name = f"{symbol}:wick_sweep_3r" if hold is None else f"{symbol}:wick_sweep_t{hold}"
++    multiple = format(Decimal(str(risk_multiple)).normalize(), "f").replace(".", "p")
++    name = f"{symbol}:wick_sweep_{multiple}r" if hold is None else f"{symbol}:wick_sweep_t{hold}"
+     return bind_entries(StrategyDef(name=name, long_only=False, entry_long=positive, entry_short=positive,
+                                     risk=sweep_risk(fixed_quote, hold)))
+
+diff --git a/factory/market.py b/factory/market.py
+index e7b567c..d45933a 100644
+--- a/factory/market.py
++++ b/factory/market.py
+@@ -74,3 +74,32 @@ def capture(state, symbol, start, end):
+         doc["funding"].append(raw)
+     save(cache, doc)
+     return doc
++
++
++def execution_minute_file(state, symbol, start, end):
++    return state / "public_data" / f"{symbol}.execution-1m.{start}-{end}.json.gz"
++
++
++def capture_execution_minutes(state, symbol, start, end):
++    """Archive public one-minute LAST candles only for simulated resting-order execution."""
++    cache = execution_minute_file(state, symbol, start, end)
++    if cache.is_file():
++        pages = load(cache)
++    else:
++        pages = [page("kline", symbol=symbol, interval="1", start=first,
++                      end=min(first + 60_000_000, end)-1, limit=1000)
++                 for first in range(start, end, 60_000_000)]
++        save(cache, pages)
++    from decimal import Decimal
++    bars = {}
++    for doc in pages:
++        result = doc["response"]["result"]
++        if (doc["response"]["retCode"] != 0 or result["category"] != "linear" or result["symbol"] != symbol
++                or doc["received_at_ms"] < end):
++            raise ValueError("Invalid recorded execution kline response.")
++        for row in result["list"]:
++            ts = int(row[0])
++            if ts in bars or not start <= ts < end or ts % 60_000:
++                raise ValueError("Invalid or repeated execution candle timestamp.")
++            bars[ts] = tuple(Decimal(value) for value in row[1:5])
++    return bars
+diff --git a/factory/paper_replay.py b/factory/paper_replay.py
+new file mode 100644
+index 0000000..33e46dd
+--- /dev/null
++++ b/factory/paper_replay.py
+@@ -0,0 +1,232 @@
++"""Paper OOS execution from public LAST candles. A modeled two-tick spread is not observed BBO."""
++from decimal import Decimal as D, ROUND_FLOOR
++
++from ledger import FEE, campaign_screen, fill
++from market import STEP
++from sweep_bracket import exit_touch, paper_levels
++
++
++def reference_limit(last, tick, direction, bound):
++    # Passive buy at the modeled bid, passive sell at the modeled ask.
++    px = last - direction * tick
++    return px if bound is None else (min(px, bound) if direction > 0 else max(px, bound))
++
++
++def advance_order(order, stamp, last, tick):
++    direction, mode = order["direction"], order["mode"]
++    opposite = last + direction * tick
++    if opposite <= 0 or (last - tick) <= 0:
++        return None
++    if mode == "market":
++        price = fill(opposite, direction, tick)
++        return price if price > 0 else None
++    if stamp <= order.get("observed", -1):
++        return None
++    order["observed"] = stamp
++    current = order.get("limit")
++    if current is not None and direction * (opposite - current) <= 0:
++        return current
++    desired = reference_limit(last, tick, direction, order.get("bound"))
++    if current is None:
++        order["limit"] = desired
++    elif desired != current and (mode == "chase_continuous" or (mode == "chase_once" and not order.get("amended"))):
++        order.update(limit=desired, amended=True)
++    return None
++
++
++def quantity(cash, price, policy, profile, spec):
++    leverage = D(str(policy.get("leverage", 1)))
++    cost = 1 / leverage + FEE
++    if policy.get("positionSizing") == "margin_per_slot":
++        budget = cash / profile.get("maxPositions", 1)
++        nominal = budget / cost
++    else:
++        nominal = min(D(str(profile["fixedQuoteUsdt"])), cash / cost)
++    qty = (nominal / price / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
++    if qty < spec.minimum_quantity or qty * price < spec.minimum_notional or qty * price * cost > cash:
++        return D(0)
++    return qty
++
++
++def simulate_paper(markets, extrema, directions, spec, start, end, *, profile, hold, minutes=None, input_issues=()):
++    prices, marks, rates, interval = markets
++    policy = profile["paperExecution"]
++    multiple = profile.get("riskRewardMultiple", 3)
++    tick = spec.tick_size
++    step = 60_000 if minutes is not None else STEP
++    cash = D(str(profile["initialCapitalUsdt"]))
++    spread_limit = D(str(policy["maxSpreadBps"])) if "maxSpreadBps" in policy else None
++    equity, trades, funding, issues = [cash], [], [], set(input_issues)
++    entry = position = exit_order = last_mark = None
++    through = start
++
++    def close(px, stamp, trigger, reason):
++        nonlocal position, cash, exit_order
++        if px <= 0:
++            issues.add("nonpositive_exit_fill")
++            return
++        qty = position["qty"]
++        fee = abs(qty) * px * FEE
++        gain = qty * (px - position["entry"]) - fee
++        cash += gain
++        trades.append(dict(signal_bar_open_ms=position["signal"], entry_ms=position["time"],
++                           exit_ms=stamp, exit_bar_open_ms=(stamp // STEP)*STEP,
++                           signed_quantity=str(qty), entry=str(position["entry"]), exit=str(px),
++                           trigger=str(trigger), exit_reason=reason,
++                           exit_order_mode=exit_order["mode"],
++                           stop=str(position["stop"]) if position["stop"] is not None else None,
++                           target=str(position["target"]) if position["target"] is not None else None,
++                           entry_fee=str(position["fee"]), exit_fee=str(fee), funding=str(position["funding"]),
++                           net_usdt=str(gain - position["fee"] + position["funding"])))
++        position = exit_order = None
++
++    def admit(stamp, last):
++        nonlocal entry, position, cash
++        if not entry:
++            return
++        due = entry["signal"] + STEP + hold * STEP if hold is not None else None
++        if stamp > entry["expires"] or (due is not None and stamp >= due):
++            entry = None
++            return
++        if cash <= 0 or last <= tick:
++            return
++        if spread_limit is not None and 20_000 * tick > spread_limit * last:
++            return
++        previous = dict(entry)
++        px = advance_order(entry, stamp, last, tick)
++        price = px if px is not None else entry.get("limit")
++        if price is None:
++            return
++        direction, signal = entry["direction"], entry["signal"]
++        side = "long" if direction > 0 else "short"
++        stop = target = None
++        if hold is None:
++            wick = extrema[signal][1 if direction > 0 else 0]
++            try:
++                stop, target = paper_levels(side, price, wick, tick, multiple)
++            except ValueError:
++                # Keep the previous quote if an amendment would invalidate the bracket.
++                entry = previous if px is None and "limit" in previous else None
++                return
++        if "qty" not in entry or (px is None and price != previous.get("limit")):
++            capacity = quantity(cash, price, policy, profile, spec)
++            if capacity == 0:
++                entry = previous if px is None and "limit" in previous else None
++                return
++            entry["qty"] = min(entry.get("qty", capacity), capacity)
++        if px is None:
++            return
++        qty = entry["qty"]
++        entry = None
++        fee = qty * px * FEE
++        cash -= fee
++        position = dict(qty=direction*qty, side=side, stop=stop, target=target, time=stamp, signal=signal,
++                        entry=px, funding=D(0), fee=fee)
++
++    def exits(stamp, op, high, low, *, point):
++        nonlocal exit_order
++        if not position:
++            return
++        direction = -1 if position["qty"] > 0 else 1
++        event = None
++        # Once triggered, a resting stop owns this exit until filled. Its OCO target
++        # cannot execute, even if LAST subsequently moves back through the target.
++        stop_working = exit_order is not None and exit_order["reason"] == "stop_loss"
++        if position["stop"] is not None and not stop_working:
++            event = exit_touch(position["side"], op, high, low, position["stop"], position["target"])
++            if exit_order:
++                stop = position["stop"]
++                if position["qty"] > 0 and low <= stop:
++                    event = ("stop_loss", min(op, stop))
++                elif position["qty"] < 0 and high >= stop:
++                    event = ("stop_loss", max(op, stop))
++        if event and event[0] == "stop_loss":
++            # A working take profit stays suspended while the stop owns this position.
++            exit_order = None
++        if exit_order is None:
++            due = point and hold is not None and stamp >= position["signal"] + STEP + hold * STEP
++            if event is None and not due:
++                return
++            reason, trigger = event if event else ("time", op)
++            mode = policy.get("stopMode", "market") if reason == "stop_loss" else policy["exitMode"]
++            exit_order = dict(mode=mode, direction=direction, reason=reason, trigger=trigger,
++                              bound=position["target"] if reason == "take_profit" else None)
++            px = advance_order(exit_order, stamp, trigger, tick)
++        elif point:
++            px = advance_order(exit_order, stamp, op, tick)
++        else:
++            return
++        if px is not None:
++            close(px, stamp, exit_order["trigger"], exit_order["reason"])
++
++    for ts in range(start, end, step):
++        parent = ts // STEP * STEP
++        row, mark, bounds = prices.get(parent), marks.get(parent), extrema.get(parent)
++        if row is None or mark is None or bounds is None:
++            issues.add("missing_last_or_mark")
++            break
++        bar = minutes.get(ts) if minutes is not None else (row[0], *bounds, row[1])
++        if bar is None:
++            issues.add("missing_execution_minute")
++            break
++        op, high, low, last = bar
++        if not 0 < low <= min(op, last) <= max(op, last) <= high:
++            issues.add("invalid_last_ohlc")
++            break
++        if ts == parent and position and (ts in rates or ts % interval == 0):
++            if ts not in rates:
++                issues.add("missing_expected_settlement")
++            else:
++                paid = -position["qty"] * mark[0] * rates[ts]
++                position["funding"] += paid
++                cash += paid
++                funding.append(dict(settlement_ms=ts, mark=str(mark[0]), rate=str(rates[ts]),
++                                    signed_quantity=str(position["qty"]), usdt=str(paid)))
++
++        if entry and ts > entry["expires"]:
++            entry = None
++        if ts == parent and not entry and not position and ts > start and directions.get(ts - STEP):
++            entry = dict(mode=policy["entryMode"], signal=ts-STEP, direction=directions[ts-STEP],
++                         expires=ts + profile["entryWindowSeconds"] * 1000)
++        admit(ts, op)
++        exits(ts, op, op, op, point=True)
++        # Opening print precedes intrabar extremes. When both touch, use the stop first.
++        # Assign unresolved intrabar touches to the completed candle, never an invented second.
++        close_stamp = ts + step - 1
++        if position:
++            exits(close_stamp, op, high, low, point=False)
++            exits(close_stamp, last, last, last, point=True)
++        # Passive entries can also match against the next observed close. It cannot use
++        # earlier extremes to close a trade that was admitted only at this last print.
++        admit(close_stamp, last)
++        if position and position["time"] == close_stamp:
++            exits(close_stamp, last, last, last, point=True)
++        if ts + step == parent + STEP:
++            last_mark = mark[1]
++            equity.append(cash + (position["qty"] * (last_mark - position["entry"]) if position else 0))
++            through = ts + step
++        if issues:
++            break
++
++    complete = not issues and through == end
++    marked = None
++    if position and last_mark is not None:
++        unrealized = position["qty"] * (last_mark - position["entry"])
++        net = unrealized + position["funding"] - position["fee"]
++        marked = dict(side=position["side"], signal_bar_open_ms=position["signal"], entry_ms=position["time"],
++                      entry=str(position["entry"]), signed_quantity=str(position["qty"]), entry_fee=str(position["fee"]),
++                      stop=str(position["stop"]) if position["stop"] is not None else None,
++                      target=str(position["target"]) if position["target"] is not None else None,
++                      mark=str(last_mark), mark_as_of_ms=through, gross_unrealized_usdt=str(unrealized),
++                      posted_funding_usdt=str(position["funding"]), net_marked_usdt=str(net) if complete else None)
++        if exit_order:
++            marked["pending_exit"] = {"reason": exit_order["reason"], "mode": exit_order["mode"],
++                                      "trigger": str(exit_order["trigger"]),
++                                      "limit": str(exit_order["limit"]) if "limit" in exit_order else None}
++    verdict = campaign_screen([trade["net_usdt"] for trade in trades], equity, complete=complete, profile=profile)
++    return dict(**verdict, trades=len(trades), data_issues=sorted(issues), ledger_complete=complete,
++                final_equity=str(equity[-1]) if complete else None, equity_through_ms=through,
++                open_position_at_oos_end=(position is not None) if complete else None, position_at_last_mark=marked,
++                open_net_marked_usdt=(marked["net_marked_usdt"] if marked else "0") if complete else None,
++                net_funding_usdt=str(sum((D(r["usdt"]) for r in funding), D(0))),
++                trade_ledger=trades, funding_ledger=funding, equity=[str(e) for e in equity])
+diff --git a/factory/prepare_research.py b/factory/prepare_research.py
+index 5b0d96c..d9c860e 100644
+--- a/factory/prepare_research.py
++++ b/factory/prepare_research.py
+@@ -26,7 +26,7 @@ def prepare(profile):
+     for hold in ([None] if bracket else capabilities()["inherited"]["holdBars"]):
+         variants = [build_candidate("TEMPLATE", hold, nominal, rule, plan) for rule in rules]
+         if not plan or plan["compareSweep"]:
+-            variants.append(sweep_strategy("TEMPLATE", hold, nominal))
++            variants.append(sweep_strategy("TEMPLATE", hold, nominal, normalized.get("riskRewardMultiple", 3)))
+         for strategy in variants:
+             model = StrategyDef.model_validate(strategy.model_dump(mode="json"))
+             if (model.entry_long is None or model.entry_short is None
+@@ -52,6 +52,16 @@ def prepare(profile):
+         from sweep_bracket import exit_touch, levels
+         kernel = "\n".join(inspect.getsource(fn) for fn in (levels, exit_touch, simulate_bracket, fill, campaign_screen))
+         models = {"definitions": models, "exitMode": EXIT_MODE, "kernel": hashlib.sha256(kernel.encode()).hexdigest()}
++    if "paperExecution" in normalized:
++        import hashlib
++        import inspect
++        import paper_replay
++        from sweep_bracket import paper_levels
++        kernel = inspect.getsource(paper_replay) + inspect.getsource(paper_levels)
++        models = {"definitions": models, "paperExecution": normalized["paperExecution"],
++                  "riskRewardMultiple": normalized.get("riskRewardMultiple"),
++                  "maxPositions": normalized.get("maxPositions", 1),
++                  "kernel": hashlib.sha256(kernel.encode()).hexdigest()}
+     return {"profile": normalized, "model": {
+         "engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
+         "ruleHash": RULE_HASH, "modelsHash": canonical_hash(models),
+diff --git a/factory/test_paper_replay.py b/factory/test_paper_replay.py
+new file mode 100644
+index 0000000..79169aa
+--- /dev/null
++++ b/factory/test_paper_replay.py
+@@ -0,0 +1,126 @@
++import unittest
++from decimal import Decimal as D
++from types import SimpleNamespace
++
++from candidates import sweep_strategy
++from market import STEP
++from paper_replay import advance_order, simulate_paper
++from prepare_research import prepare
++from research_profile import DEFAULT_PROFILE, campaign_id, normalize_profile
++from sweep_bracket import EXIT_MODE
++
++POLICY = dict(entryMode="market", exitMode="market", positionSizing="margin_per_slot", leverage=10, maxSpreadBps=15)
++SPEC = SimpleNamespace(tick_size=D(".01"), quantity_step=D(".001"), minimum_quantity=D(".001"), minimum_notional=D(5))
++
++
++def replay(mode="market", exit_mode="market", reward=3, window=120, *, minutes=None, rising=True, **policy):
++    bars = [(100, 102, 98, 100), (100, 145 if rising else 102, 99, 100), (100, 101, 98, 99)]
++    prices = {i*STEP: (D(o), D(c)) for i, (o,h,l,c) in enumerate(bars)}
++    extrema = {i*STEP: (D(h), D(l)) for i, (o,h,l,c) in enumerate(bars)}
++    profile = dict(DEFAULT_PROFILE, paperExecution=dict(POLICY, entryMode=mode, exitMode=exit_mode, **policy),
++                   exitMode=EXIT_MODE, riskRewardMultiple=reward, maxPositions=20, entryWindowSeconds=window)
++    return simulate_paper((prices, prices, {}, 1000*STEP), extrema, {0:1}, SPEC, 0, 3*STEP,
++                          profile=profile, hold=None, minutes=minutes)
++
++
++class PaperReplay(unittest.TestCase):
++    def test_gap_beyond_wick_declines_entry_without_fees_or_incomplete_oos(self):
++        prices = {i*STEP:(D(100 if not i else 90),D(100 if not i else 90)) for i in range(3)}
++        bounds = {i*STEP:(D(101 if not i else 91),D(98 if not i else 89)) for i in range(3)}
++        profile = dict(DEFAULT_PROFILE, paperExecution=POLICY, exitMode=EXIT_MODE, maxPositions=20)
++        result = simulate_paper((prices,prices,{},1000*STEP), bounds, {0:1}, SPEC, 0, 3*STEP,
++                                profile=profile, hold=None)
++        self.assertEqual((result["ledger_complete"], result["trade_ledger"], result["position_at_last_mark"]),
++                         (True, [], None))
++        self.assertEqual(D(result["final_equity"]), D(profile["initialCapitalUsdt"]))
++
++    def test_native_profile_and_identity_include_the_requested_reward(self):
++        ids, hashes = set(), set()
++        for r, suffix in ((3,"3r"),(6,"6r"),(10,"10r"),(20,"20r"),(1.5,"1p5r")):
++            profile = dict(DEFAULT_PROFILE, paperExecution=POLICY, exitMode=EXIT_MODE, riskRewardMultiple=r)
++            self.assertEqual(normalize_profile(profile)["riskRewardMultiple"], r)
++            prepared = prepare(profile)
++            ids.add(campaign_id("a"*64, profile))
++            hashes.add(prepared["model"]["modelsHash"])
++            self.assertEqual(sweep_strategy("BTCUSDT", None, 250, r).name, "BTCUSDT:wick_sweep_"+suffix)
++        self.assertEqual((len(ids),len(hashes)), (5,5))
++        for extra in (dict(riskRewardMultiple=6), dict(paperExecution=dict(POLICY, exitMode="IOC")),
++                      dict(paperExecution=POLICY, exitMode=EXIT_MODE, riskRewardMultiple=False)):
++            with self.assertRaises(ValueError):
++                normalize_profile(dict(DEFAULT_PROFILE, **extra))
++
++    def test_stop_modes_survive_prepare_and_invalid_method_is_rejected(self):
++        ids = set()
++        for mode in ("market", "limit_gtc", "chase_once", "chase_continuous"):
++            profile = dict(DEFAULT_PROFILE, exitMode=EXIT_MODE, riskRewardMultiple=6, paperExecution=dict(POLICY, stopMode=mode))
++            self.assertEqual(prepare(profile)["profile"]["paperExecution"]["stopMode"], mode)
++            ids.add(campaign_id("a"*64, profile))
++        self.assertEqual(len(ids), 4)
++        with self.assertRaises(ValueError):
++            normalize_profile(dict(DEFAULT_PROFILE, exitMode=EXIT_MODE, paperExecution=dict(POLICY, stopMode="IOC")))
++
++    def test_market_profit_is_based_on_actual_simulated_fill_and_slot_margin(self):
++        for reward in (3,6,10,20):
++            trade, = replay(reward=reward)["trade_ledger"]
++            entry, stop, target = map(D, (trade["entry"],trade["stop"],trade["target"]))
++            self.assertEqual((stop, target), (D(98), entry + reward*(entry-stop)))
++            self.assertEqual(trade["exit_reason"], "take_profit")
++            nominal = D(trade["signed_quantity"]) * entry
++            self.assertTrue(490 < nominal <= 500)
++            self.assertLessEqual(nominal / 10 + D(trade["entry_fee"]), 50)
++        self.assertFalse(replay(maxSpreadBps=1)["trade_ledger"])
++
++    def test_limit_and_chase_only_fill_at_or_through_the_opposite_quote_after_posting(self):
++        for mode, expected in (("limit_gtc", 99), ("chase_once", 109), ("chase_continuous", 119)):
++            order = {"mode":mode, "direction":1}
++            for stamp, last in enumerate((100,110,120)):
++                self.assertIsNone(advance_order(order, stamp, D(last), D(1)))
++            self.assertEqual(order["limit"], D(expected))
++            self.assertIsNone(advance_order(order, 3, D(expected), D(1)))
++            # Commit a later marketable print at the most recently confirmed limit.
++            limit = order["limit"]
++            self.assertEqual(advance_order(order, 4, limit - 1, D(1)), limit)
++
++    def test_close_after_deadline_cannot_fill_passive_entry(self):
++        minute = {ts: (D(100), D(102), D(90), D(100)) for ts in range(0, STEP*3, 60_000)}
++        minute[STEP + 120_000] = (D(100),D(100),D(90),D(90))
++        result = replay(mode="limit_gtc", minutes=minute)
++        self.assertTrue(result["ledger_complete"])
++        self.assertFalse(result["trade_ledger"])
++        self.assertIsNone(result["position_at_last_mark"])
++        result = replay(mode="limit_gtc", minutes=minute, window=180)
++        self.assertEqual(result["trades"], 1)
++        trade, = result["trade_ledger"]
++        self.assertEqual(trade["exit_reason"], "stop_loss")
++
++    def test_take_profit_limit_is_protected_by_stop_and_cannot_double_close(self):
++        minute = {ts:(D(100),D(100),D(100),D(100)) for ts in range(0, STEP*3, 60_000)}
++        # First take-profit touch posts a passive order. There is no later fill at the target.
++        minute[STEP+60_000] = (D(100),D(110),D(99),D(100))
++        minute[STEP+120_000] = (D(100),D(101),D(95),D(96))
++        for mode in ("limit_gtc","chase_once","chase_continuous"):
++            trade, = replay(exit_mode=mode, minutes=minute)["trade_ledger"]
++            self.assertEqual(trade["exit_reason"], "stop_loss")
++
++    def test_passive_stop_supersedes_working_target_then_stays_armed_until_a_later_fill(self):
++        minute = {ts:(D(100),)*4 for ts in range(0, STEP*3, 60_000)}
++        minute[STEP+60_000] = (D(100),D(110),D(99),D(100))
++        # Gap through the stop. The sell order joins the ask at 96.01. LAST falls
++        # further, so there is no executable bid even though the stop triggered.
++        for ts in range(STEP+120_000, STEP*3, 60_000):
++            minute[ts] = (D(96),)*4
++        for mode in ("limit_gtc","chase_once","chase_continuous"):
++            pending = replay(exit_mode="limit_gtc", stopMode=mode, minutes=minute)
++            self.assertEqual((pending["trades"], pending["open_position_at_oos_end"]), (0, True))
++            active = pending["position_at_last_mark"]["pending_exit"]
++            self.assertEqual((active["reason"], active["mode"], D(active["limit"])), ("stop_loss", mode, D("96.01")))
++
++        minute[STEP+180_000] = (D(95),D(95),D(94),D(94))
++        minute[STEP+240_000] = (D(110),)*4
++        for mode, price in (("limit_gtc","96.01"),("chase_once","95.01"),("chase_continuous","94.01")):
++            trade, = replay(exit_mode="limit_gtc", stopMode=mode, minutes=minute)["trade_ledger"]
++            self.assertEqual((trade["exit_reason"], trade["exit_ms"], trade["exit_order_mode"], D(trade["exit"])),
++                             ("stop_loss", STEP+240_000, mode, D(price)))
++        default, = replay(exit_mode="limit_gtc", minutes=minute)["trade_ledger"]
++        explicit, = replay(exit_mode="limit_gtc", stopMode="market", minutes=minute)["trade_ledger"]
++        self.assertEqual((default["exit_reason"], default["exit_ms"], default), ("stop_loss",STEP+120_000,explicit))
+diff --git a/ops/control.py b/ops/control.py
+index b1ddae6..6e3423d 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -215,6 +215,7 @@ def projection(root, policy, unavailable=None):
+     return dict(available=not unavailable, revision=rev, intent=intent, campaignId=campaign_id,
+                 lastResetRevision=policy.get("lastResetRevision", 0),
+                 researchProfile=policy.get("researchProfile"), paperEntries=policy.get("paperEntries", True),
++                **({"paperWalletId":policy["paperWalletId"]} if "paperWalletId" in policy else {}),
+                 lastCommand=policy["lastCommand"], periodEnd=None if reset else target or period_of(factory) or None,
+                 factory=f, executor=p, admission=admission, error=unavailable or errors.get("supervisor"))
+
+@@ -248,7 +249,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -289,6 +290,13 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+     fields = {"requestId", "expectedRevision", "periodEnd" if verb == "period" else "action"}
+     if verb == "research":
+         fields = {"requestId", "expectedRevision", "periodEnd", "profile"}
++        if "paperWalletId" in obj:
++            from monitor.wallets import db_path
++            try:
++                db_path(root / "monitor", obj["paperWalletId"])
++            except ValueError as exc:
++                return 400, {"error": str(exc)}
++            fields.add("paperWalletId")
+         if "paperEntries" in obj:
+             if type(obj["paperEntries"]) is not bool:
+                 return 400, {"error": "paperEntries must be a boolean."}
+@@ -315,7 +323,7 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+
+     def same_research(old):
+         period = old["periodEnd"] or period_of(read_json(root / "factory.json"))
+-        return (command["periodEnd"] == period and
++        return (command["periodEnd"] == period and command.get("paperWalletId") == old.get("paperWalletId") and
+                 same_profile(command["profile"], old.get("researchProfile")))
+
+     def validate(old):
+@@ -329,7 +337,17 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+             period = command["periodEnd"]
+             same = same_research(old)
+             bracket = command["profile"].get("exitMode") == "sweep_wick_3r"
+-            if bracket and command.get("paperEntries", True):
++            paper = command["profile"].get("paperExecution")
++            wallet = command.get("paperWalletId")
++            if (paper or wallet) and not command.get("paperEntries", True):
++                return 400, "Paper execution requires a Paper destination."
++            if paper and not wallet:
++                return 400, "Select the destination Paper wallet."
++            if wallet:
++                from monitor.wallets import selection
++                if wallet not in selection(root / "monitor")[2]:
++                    return 409, "Selected Paper wallet is unavailable."
++            if bracket and command.get("paperEntries", True) and not paper:
+                 return 400, "Sweep wick 3R requires a live Bybit destination."
+             today = datetime.now(timezone.utc).date().isoformat()
+             if period > today:
+@@ -353,6 +371,8 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 if not active_lock(root / lockfile):
+                     continue
+                 info = read_json(root / heartbeat)
++                if (paper or wallet) and info.get("paper_execution_protocol") != 1:
++                    return 409, f"The running {name} must load Paper execution policies before starting."
+                 if bracket and info.get("sweep_bracket_protocol") != 1:
+                     return 409, f"The running {name} must load support for sweep wick 3R exits."
+                 if "runId" in command["profile"] and info.get("campaign_run_protocol") != 1:
+diff --git a/ops/control_state.py b/ops/control_state.py
+index 10e2cb4..2cf5f4d 100644
+--- a/ops/control_state.py
++++ b/ops/control_state.py
+@@ -87,6 +87,7 @@ class ControlGate:
+                 policy.update(intent="pause", periodEnd=None, paperEntries=False,
+                               resumeAfterMs=at, lastResetRevision=rev)
+                 policy.pop("researchProfile", None)
++                policy.pop("paperWalletId", None)
+             if intent == "start" and (old["intent"] != "start" or action == "period" or
+                                       (action == "research" and (not same_research(old) or
+                                        (not old.get("paperEntries", True) and command.get("paperEntries", True))))):
+@@ -94,6 +95,9 @@ class ControlGate:
+             if action in ("period", "research"):
+                 policy["periodEnd"] = command["periodEnd"]
+                 policy["paperEntries"] = command.get("paperEntries", True)
++                policy.pop("paperWalletId", None)
++                if "paperWalletId" in command:
++                    policy["paperWalletId"] = command["paperWalletId"]
+             if action == "research":
+                 policy["researchProfile"] = command["profile"]
+             elif action == "period":
+diff --git a/ops/test_research_control.py b/ops/test_research_control.py
+index 6d20046..6debfdc 100644
+--- a/ops/test_research_control.py
++++ b/ops/test_research_control.py
+@@ -29,6 +29,21 @@ class ResearchControllerTests(unittest.TestCase):
+         self.assertEqual((restored[0], restored[1]["factory"]["state"], restored[1]["campaignId"]),
+                          (202, "completed", original["campaign_id"]))
+
++
++    def test_paper_execution_pins_wallet_in_receipt_and_refuses_live(self):
++        profile = dict(self.profile, exitMode="sweep_wick_3r", riskRewardMultiple=6,
++                       paperExecution={"entryMode":"market","exitMode":"chase_once"})
++        selection = self.selection(profile=profile)
++        selection["paperWalletId"] = "00-paper-wallet"
++        self.assertEqual(self.request("research", dict(selection, paperEntries=False))[0], 400)
++        self.assertEqual(self.request("research", selection)[0], 409)
++        with patch("monitor.wallets.selection", return_value=(1, "other", ["00-paper-wallet","other"])):
++            code, receipt = self.request("research", selection)
++            self.assertEqual(code, 202, receipt)
++            self.assertEqual(receipt["paperWalletId"], "00-paper-wallet")
++            self.assertEqual(ControlGate(self.root).policy()["paperWalletId"], "00-paper-wallet")
++            self.assertEqual(self.request("research", dict(selection, paperWalletId="other"))[0], 409)
++
+     def setUp(self):
+         temp = TemporaryDirectory()
+         self.addCleanup(temp.cleanup)
+diff --git a/research_profile.py b/research_profile.py
+index 8fec21c..72be080 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -52,9 +52,51 @@ TECHNICAL_SCHEMA = {
+     },
+ }
+
++PAPER_MODES = ["market", "limit_gtc", "chase_once", "chase_continuous"]
++PAPER_SCHEMA = {
++    "type": "object", "additionalProperties": False, "required": ["entryMode", "exitMode"],
++    "properties": {
++        "entryMode": {"type": "string", "enum": PAPER_MODES},
++        "exitMode": {"type": "string", "enum": PAPER_MODES},
++        "stopMode": {"type": "string", "enum": PAPER_MODES,
++                     "description": "Execução após o gatilho de stop do sweep Paper. Padrão market."},
++        "positionSizing": {"type": "string", "enum": ["fixed_notional", "margin_per_slot"]},
++        "leverage": {"type": "number", "minimum": 1},
++        "maxSpreadBps": {"type": "number", "minimum": 0},
++    },
++}
++
++
++def checked_number(value, minimum, *, exclusive=False):
++    if type(value) not in (float, int) or not Decimal(str(value)).is_finite():
++        raise ValueError("Expected a finite JSON number.")
++    if value < minimum or (exclusive and value == minimum):
++        raise ValueError("Paper execution value outside its range.")
++    return int(value) if value == int(value) else value
++
++
++def paper_policy(policy):
++    if (not isinstance(policy, dict) or not set(PAPER_SCHEMA["required"]) <= policy.keys()
++            or not policy.keys() <= PAPER_SCHEMA["properties"].keys()):
++        raise ValueError("Invalid Paper order policy.")
++    result = dict(policy)
++    for key in ("entryMode", "exitMode", "stopMode", "positionSizing"):
++        if key in policy and policy[key] not in PAPER_SCHEMA["properties"][key]["enum"]:
++            raise ValueError(f"Unsupported Paper {key}.")
++    for key in ("leverage", "maxSpreadBps"):
++        if key in policy:
++            result[key] = checked_number(policy[key], PAPER_SCHEMA["properties"][key]["minimum"])
++    return result
++
+
+ def research_options(raw):
+     options = {}
++    if "paperExecution" in raw:
++        options["paperExecution"] = paper_policy(raw.pop("paperExecution"))
++    if "riskRewardMultiple" in raw:
++        if raw.get("exitMode") != EXIT_MODE or "paperExecution" not in options:
++            raise ValueError("A configurable reward multiple requires a Paper sweep bracket.")
++        options["riskRewardMultiple"] = checked_number(raw.pop("riskRewardMultiple"), 0, exclusive=True)
+     if "exitMode" in raw:
+         mode = raw.pop("exitMode")
+         if mode != EXIT_MODE or "technicalSearch" in raw:
+@@ -176,6 +218,7 @@ def capabilities():
+     defaults = {**DEFAULT_PROFILE, "livePolicyVersion": LIVE_POLICY_VERSION}
+     return {
+         "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1, "campaignRunVersion": 1,
++        "paperExecutionVersion": 1,
+         "defaults": defaults,
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": list(defaults),
+@@ -190,8 +233,11 @@ def capabilities():
+                                  "description": "Máximo de posições simultâneas na carteira paper ou conta live selecionada. Em live, o padrão é 1."},
+                 "drawdownComparison": {"type": "string", "enum": ["lt", "lte"]},
+                 "technicalSearch": TECHNICAL_SCHEMA,
++                "paperExecution": PAPER_SCHEMA,
++                "riskRewardMultiple": {"type": "number", "exclusiveMinimum": 0,
++                                       "description": "Múltiplo do risco até o alvo fixo do sweep em Paper."},
+                 "exitMode": {"type": "string", "const": EXIT_MODE,
+-                             "description": "Saída exclusiva por stop no pavio e alvo fixo de 3R a partir do fill. Usar somente com a entrada sweep."},
++                             "description": "Stop no pavio do sweep e alvo a partir do fill. Padrão 3R. Em Paper riskRewardMultiple escolhe o múltiplo."},
+                 "requireLeverage10x": {"type": "boolean"},
+                 "factoryCpuCores": {"type": "integer", "minimum": 1, "maximum": 8},
+             },
+diff --git a/sweep_bracket.py b/sweep_bracket.py
+index 7be669a..77b3131 100644
+--- a/sweep_bracket.py
++++ b/sweep_bracket.py
+@@ -42,3 +42,23 @@ def exit_touch(side, bar_open, high, low, stop, target):
+     if target_hit:
+         return "take_profit", target
+     return None
++
++
++def paper_levels(side, entry, wick, tick, multiple=3):
++    """Return fixed (stop, target) in tick units, rounding a fractional target away from entry."""
++    entry, wick, tick = (Decimal(str(x)) for x in (entry, wick, tick))
++    if (side not in ("long", "short") or not all(x.is_finite() and x > 0 for x in (entry, wick, tick))
++            or wick % tick != 0):
++        raise ValueError("Invalid sweep bracket side, price or tick.")
++    risk = entry - wick if side == "long" else wick - entry
++    if risk <= 0:
++        raise ValueError("The executed entry is on the wrong side of the sweep wick.")
++    multiple = Decimal(str(multiple))
++    if not multiple.is_finite() or multiple <= 0:
++        raise ValueError("Expected a positive reward multiple.")
++    target = entry + multiple * risk if side == "long" else entry - multiple * risk
++    rounding = ROUND_CEILING if side == "long" else ROUND_FLOOR
++    target = (target / tick).to_integral_value(rounding=rounding) * tick
++    if target <= 0:
++        raise ValueError("The target is outside the instrument's positive price range.")
++    return wick, target

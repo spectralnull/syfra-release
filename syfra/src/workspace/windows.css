@@ -1,0 +1,270 @@
+.sy-window-area {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #41484d #0b0e11;
+}
+.sy-window-canvas {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: clip;
+  isolation: isolate;
+}
+.sy-window {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid #30363b;
+  background: #101419;
+  color: #d8dee3;
+  container-type: inline-size;
+  container-name: syframe;
+}
+.sy-window[hidden] {
+  display: none;
+}
+.sy-window.sy-active {
+  border-color: #b97645;
+}
+.sy-window.sy-floating {
+  box-shadow: 0 7px 23px #0008;
+}
+.sy-window-chrome {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 0 0 35px;
+  min-width: 0;
+  padding: 0 10px 0 13px;
+  background: #171b20;
+  border-bottom: 1px solid #30363b;
+  user-select: none;
+  cursor: grab;
+  touch-action: none;
+}
+.sy-active .sy-window-chrome {
+  background: #1d1c1b;
+  border-bottom-color: #41352a;
+}
+.sy-window-chrome:active {
+  cursor: grabbing;
+}
+.sy-window-chrome h2 {
+  margin: 0;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  color: #e2e4e6;
+  white-space: nowrap;
+}
+.sy-tool-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: #a0aab2;
+}
+.sy-icon-factory {
+  color: #ec9a60;
+}
+.sy-icon-monitor {
+  color: #7fc2cb;
+}
+.sy-window-symbol {
+  color: #929aa2;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.sy-window-spacer {
+  flex: 1;
+}
+.sy-window-chrome button {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  font: inherit;
+  display: inline-flex;
+}
+.sy-tool-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  border-left: 1px solid #363b3e;
+}
+.sy-tool-actions button {
+  width: 22px;
+  height: 23px;
+  color: #919aa2;
+}
+.sy-tool-actions svg {
+  width: 13px;
+  height: 13px;
+}
+.sy-tool-actions button:hover {
+  background: #292e32;
+  color: #edb084;
+}
+.sy-tool-actions button:last-child:hover {
+  color: #ee8484;
+}
+.sy-tool-body {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.sy-divider {
+  position: absolute;
+  z-index: 2;
+  touch-action: none;
+}
+.sy-divider-x {
+  cursor: col-resize;
+}
+.sy-divider-y {
+  cursor: row-resize;
+}
+.sy-divider:after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: #333a40;
+  opacity: 0.55;
+}
+.sy-divider-x:after {
+  width: 2px;
+  height: 16px;
+}
+.sy-divider-y:after {
+  width: 16px;
+  height: 2px;
+}
+.sy-divider:hover:after,
+.sy-divider:focus-visible:after {
+  background: #ee9758;
+  opacity: 1;
+}
+.sy-resize-handle {
+  position: absolute;
+  z-index: 3;
+  bottom: 0;
+  right: 0;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-content: end;
+  padding: 2px;
+  color: #909ba2;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+.sy-resize-handle:hover {
+  color: #ed9858;
+}
+.sy-window[data-drag='moving'] {
+  border-style: dashed;
+  border-color: #e2ad80;
+}
+.sy-drop-indicator {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #111820e8;
+  color: #ed9858;
+  border: 1px dashed currentColor;
+  font-size: 14px;
+  pointer-events: none;
+}
+.sy-empty-workspace {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed #364048;
+  text-align: center;
+  color: #bbc3c8;
+}
+.sy-empty-workspace > svg {
+  color: #ed9858;
+  margin-bottom: 12px;
+}
+.sy-empty-workspace h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 500;
+}
+.sy-empty-workspace p {
+  margin: 10px;
+  font-size: 11px;
+  color: #939ea7;
+}
+.sy-empty-workspace > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.sy-empty-workspace button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  font-size: 11px;
+  border: 1px solid #393f45;
+  background: #181c20;
+  color: #d6dce1;
+  padding: 7px 10px;
+  cursor: pointer;
+}
+.sy-empty-workspace button:first-child {
+  border-color: #755239;
+  color: #ed9858;
+  background: #231d18;
+}
+@container syframe (max-width: 467px) {
+  .sy-window-chrome {
+    gap: 6px;
+    padding-left: 10px;
+    padding-right: 6px;
+  }
+  .sy-window-symbol {
+    font-size: 10px;
+  }
+  .sy-tool-actions {
+    padding-left: 4px;
+    gap: 1px;
+  }
+  .sy-tool-actions button {
+    width: 19px;
+  }
+}
+@container syframe (max-width: 355px) {
+  .sy-window-symbol {
+    display: none;
+  }
+}

@@ -1,0 +1,544 @@
+diff --git a/monitor/paper.py b/monitor/paper.py
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -1,6 +1,6 @@
+ """Forward-only public-market paper monitor. Runs with the same local Python as the Factory."""
+ import argparse
+-from contextlib import nullcontext
++from contextlib import closing, nullcontext
+ from datetime import datetime, timezone
+ from decimal import Decimal, ROUND_DOWN, ROUND_UP
+ import fcntl
+@@ -12,6 +12,7 @@
+ import sqlite3
+ import time
+ 
++from wallets import db_path, selection, selection_lock, wallet_data
+ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_record
+ from strategy_rules import RULE_ID, RULE_HASH, RULE_CONFIG, SOURCE, required_source
+ 
+@@ -248,11 +249,12 @@
+     return signal
+ 
+ 
+-def manage_positions(db, st, errors):
++def manage_positions(db, st, errors, price_for=None):
++    price_for = price_for or quote
+     for sym in list(st["positions"]):
+         try:
+             with db:
+-                update_position(db, st, st["positions"][sym], quote(sym))
++                update_position(db, st, st["positions"][sym], price_for(sym))
+                 save(db, st)
+         except Exception as e:
+             st = ledger(db)
+@@ -324,7 +326,7 @@
+                     raise
+             sig = signals[group]
+             decision_at = max(r["available_at"] for r in sig["receipts"].values())
+-            eligible = (sig["side"] and sig["bar_end"] > st["enrolled"][key] and
++            eligible = (sig["side"] and sig["bar_end"] > max(st["enrolled"][key], st.get("selected_after_ms", 0)) and
+                         spec["symbol"] not in st["positions"] and not st["funding"] and
+                         all(milliseconds() - p["mark_at_ms"] < 90_000 for p in st["positions"].values()) and
+                         milliseconds() - sig["bar_end"] <= 60_000)
+@@ -350,13 +352,7 @@
+             feed.warmup({spec["symbol"]:spec for spec in approved})
+         except Exception as error:
+             errors.append(f"Aquecimento dos pivôs: {str(error)[:180]}")
+-    at = milliseconds()
+-    complete = not st["funding"] and all(at - p["mark_at_ms"] < 90_000 for p in st["positions"].values())
+-    value = float(marked_equity(st)) if complete else None
+-    eq = {"time":iso(at), "equity":value}
+-    with db:
+-        save(db,st)
+-        db.execute("INSERT OR REPLACE INTO equity VALUES (?,?)", (at // 300_000, json.dumps(eq)))
++    at, complete, value = record_equity(db, st)
+     history = [json.loads(r[0]) for r in db.execute("SELECT value FROM equity ORDER BY slot DESC LIMIT 300")][::-1]
+     status = "degraded" if errors or not complete else "running" if approved or st["positions"] else "waiting_approval"
+     positions = []
+@@ -385,16 +381,53 @@
+     policy = gate.policy() if gate else policy
+     admission = ("blocked" if policy["intent"] == "pause" else
+                  "accepting" if allows_entries(policy, end, campaign_end) and ready else "warming")
++    initial_capital = D(st.get("initial_balance_usdt", str(CAPITAL)))
+     return {"applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":policy["resumeAfterMs"], "schema_version":2,"mode":"paper","venue":"Bybit Linear","status":status,
+             "rule_version":RULE_ID,"campaign_id":campaign_id,
+-            "decision_delay_ms": RULE_CONFIG["decision_delay_ms"], "heartbeat_at":iso(at),"initial_balance_usdt":1000,"cash_usdt":float(st["cash"]),
+-            "equity_usdt":value,"pnl_usdt":value-1000 if value is not None else None,"equity_history":history,
+-            "trades":trades, "realized_pnl_usdt":None if pending - open_keys else float(marked_equity(st)-CAPITAL-open_pnl),
++            "decision_delay_ms": RULE_CONFIG["decision_delay_ms"], "heartbeat_at":iso(at),"initial_balance_usdt":float(initial_capital),"cash_usdt":float(st["cash"]),
++            "equity_usdt":value,"pnl_usdt":value-float(initial_capital) if value is not None else None,"equity_history":history,
++            "trades":trades, "realized_pnl_usdt":None if pending - open_keys else float(marked_equity(st)-initial_capital-open_pnl),
+             "unrealized_pnl_usdt":float(open_pnl) if all(p["unrealized_pnl_usdt"] is not None for p in positions) else None,
+             "approved_count":len(approved),"positions":positions,"fills":recent(db,"fills",80),
+             "observations":observations,"pending_funding_count":len(st["funding"]),
+             "errors":errors[:15]}
++
++
++def record_equity(db, state):
++    at = milliseconds()
++    complete = not state["funding"] and all(at - p["mark_at_ms"] < 90_000 for p in state["positions"].values())
++    value = float(marked_equity(state)) if complete else None
++    point = {"time": iso(at), "equity": value}
++    with db:
++        save(db, state)
++        db.execute("INSERT OR REPLACE INTO equity VALUES (?,?)", (at // 300_000, json.dumps(point)))
++    return at, complete, value
++
++
++def manage_inactive_wallets(folder, inactive):
++    errors, ticks = [], {}
++
++    def price_for(symbol):
++        tick = ticks.get(symbol)
++        if tick is None or milliseconds() - tick["at"] >= 1000:
++            tick = ticks[symbol] = quote(symbol)
++        return tick
++
++    for name in inactive:
++        issues = []
++        try:
++            path = db_path(folder, name)
++            wallet, funding = wallet_data(path, name)
++            if not wallet["positions"] and not funding:
++                continue
++            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
++                state = manage_positions(db, ledger(db), issues, price_for)
++                record_equity(db, state)
++        except Exception as error:
++            issues.append(str(error)[:180])
++        errors.extend(f"Paper wallet {name}: {issue}" for issue in issues)
++    return errors
+ 
+ 
+ def main():
+@@ -405,16 +438,38 @@
+     config = args.parse_args()
+     dest = config.state_dir / "monitor"
+     dest.mkdir(parents=True, exist_ok=True)
+-    with (dest / "monitor.lock").open("a") as guard, sqlite3.connect(dest / "paper.sqlite3") as db:
+-        fcntl.flock(guard,fcntl.LOCK_EX | fcntl.LOCK_NB)
+-        feed = Feed(db)
++    with (dest / "monitor.lock").open("a") as guard, (dest / "wallet-protocol-v2.lock").open("a") as version:
++        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        fcntl.flock(version, fcntl.LOCK_EX | fcntl.LOCK_NB)
+         gate = ControlGate(config.state_dir)
++        wallet_id, db, feed_db, feed = None, None, None, None
+         try:
+             while True:
+-                status = cycle(db,feed,config.state_dir,gate=gate)
+-                tmp = dest / "status.json.tmp"
+-                tmp.write_text(json.dumps(status, ensure_ascii=False, allow_nan=False))
+-                os.replace(tmp,dest / "status.json")
++                with selection_lock(dest):
++                    _, selected, names = selection(dest)
++                    if selected != wallet_id:
++                        if db is not None:
++                            db.close()
++                        path = db_path(dest, selected)
++                        if selected != "default" and not path.is_file():
++                            raise RuntimeError("Selected paper ledger is missing.")
++                        db = sqlite3.connect(path)
++                        wallet_id = selected
++                    if feed is None:
++                        # Keep one public bar cache and its in-flight captures across selections.
++                        # Reuse the legacy ledger's observed_bars, or the first registered wallet's.
++                        cache = db_path(dest, names[0]) if names else path
++                        feed_db = sqlite3.connect(cache if cache.is_file() else path)
++                        feed = Feed(feed_db)
++                    status = cycle(db,feed,config.state_dir,gate=gate)
++                    issues = manage_inactive_wallets(dest, (name for name in names if name != selected))
++                    if issues:
++                        status["status"] = "degraded"
++                        status["errors"].extend(issues[:15])
++                    status["wallet_id"] = wallet_id
++                    tmp = dest / "status.json.tmp"
++                    tmp.write_text(json.dumps(status, ensure_ascii=False, allow_nan=False))
++                    os.replace(tmp,dest / "status.json")
+                 if config.once:
+                     return
+                 # Wake just after the UTC boundary to observe the close inside the QI decision deadline.
+@@ -422,7 +477,12 @@
+                 poll = 1 if feed.requests and STEP - remaining < RULE_CONFIG["decision_delay_ms"] else max(1, config.poll)
+                 time.sleep(min(poll, (remaining + 30) / 1000))
+         finally:
+-            feed.close()
++            if feed is not None:
++                feed.close()
++            if feed_db is not None:
++                feed_db.close()
++            if db is not None:
++                db.close()
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/monitor/wallets.py b/monitor/wallets.py
+new file mode 100644
+--- /dev/null
++++ b/monitor/wallets.py
+@@ -0,0 +1,196 @@
++"""Local paper wallet selection. No imports of trading code and no market requests."""
++import argparse
++from contextlib import closing, contextmanager
++from decimal import Decimal
++import fcntl
++import json
++import re
++from pathlib import Path
++import sqlite3
++import sys
++import time
++from uuid import UUID
++
++LEGACY = "default"
++NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
++MONEY = re.compile(r"(?:0|[1-9][0-9]{0,11})(?:\.[0-9]{1,8})?")
++
++
++class WalletError(ValueError):
++    def __init__(self, message, code=400):
++        super().__init__(message)
++        self.code = code
++
++
++def money(value):
++    if not isinstance(value, str) or not MONEY.fullmatch(value) or Decimal(value) <= 0:
++        raise WalletError("Enter positive USDT capital with up to eight decimals.")
++    return format(Decimal(value).normalize(), "f")
++
++
++def db_path(folder, name):
++    if not isinstance(name, str) or not NAME.fullmatch(name):
++        raise WalletError("Invalid paper wallet ID.")
++    return folder / "paper.sqlite3" if name == LEGACY else folder / "wallets" / (name + ".sqlite3")
++
++
++def readonly(path):
++    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
++
++
++def wallet_data(path, name):
++    if not path.is_file():
++        raise WalletError("Selected paper ledger is missing.", 409)
++    with closing(readonly(path)) as db:
++        row = db.execute("SELECT value FROM wallet WHERE id=1").fetchone()
++    if row:
++        data = json.loads(row[0])
++        if not isinstance(data.get("positions"), dict) or not isinstance(data.get("funding"), list):
++            raise WalletError("Paper ledger cannot be verified.", 409)
++        capital = data.get("initial_balance_usdt", "1000" if name == LEGACY else None)
++        if capital is None:
++            raise WalletError("Missing paper wallet capital.", 409)
++        return ({"id": name, "initialCapitalUsdt": str(capital), "cashUsdt": str(data["cash"]),
++                 "positions": len(data["positions"])}, bool(data["funding"]))
++    if name != LEGACY:
++        raise WalletError("Paper ledger has no balance record.", 409)
++    return {"id": name, "initialCapitalUsdt": "1000", "cashUsdt": "1000", "positions": 0}, False
++
++
++def selection(folder):
++    registry = folder / "wallet-registry.sqlite3"
++    revision, active, names = 0, LEGACY, []
++    if registry.is_file():
++        with closing(readonly(registry)) as db, db:
++            db.execute("BEGIN")
++            revision, active = db.execute("SELECT revision,active FROM selection WHERE id=1").fetchone()
++            names = [r[0] for r in db.execute("SELECT name FROM accounts ORDER BY rowid")]
++    if db_path(folder, LEGACY).is_file():
++        names.insert(0, LEGACY)
++    return revision, active, names
++
++
++def status(folder):
++    revision, active, names = selection(folder)
++    wallets = [wallet_data(db_path(folder, name), name)[0] for name in names]
++    return {"revision": revision, "activeWalletId": active if active in names else None, "wallets": wallets}
++
++
++@contextmanager
++def selection_lock(folder, *, command=False):
++    with (folder / "wallet-selection.lock").open("a") as lock:
++        try:
++            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB if command else fcntl.LOCK_SH)
++        except BlockingIOError as error:
++            raise WalletError("Paper worker is processing a cycle. Retry between cycles.", 409) from error
++        yield
++
++
++def held(path):
++    if not path.is_file():
++        return False
++    with path.open("r") as guard:
++        try:
++            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except BlockingIOError:
++            return True
++    return False
++
++
++def command(folder, request):
++    if not isinstance(request, dict):
++        raise WalletError("Invalid paper wallet command.")
++    action, name = request.get("action"), request.get("walletId")
++    required = {"action", "walletId", "requestId", "expectedRevision"}
++    if action == "paper-create":
++        required.add("initialCapitalUsdt")
++    if action not in ("paper-create", "paper-resume") or set(request) != required:
++        raise WalletError("Unknown or incomplete paper wallet command.")
++    path = db_path(folder, name)
++    try:
++        key = str(UUID(request["requestId"]))
++    except (ValueError, AttributeError, TypeError) as error:
++        raise WalletError("Invalid request ID.") from error
++    expected = request["expectedRevision"]
++    if type(expected) is not int or expected < 0:
++        raise WalletError("Invalid revision.")
++    capital = money(request["initialCapitalUsdt"]) if action == "paper-create" else None
++    if capital and name == LEGACY:
++        raise WalletError("This name is reserved for the legacy wallet.")
++    folder.mkdir(parents=True, exist_ok=True)
++    with selection_lock(folder, command=True):
++        # An older monitor holds monitor.lock but does not participate in selection locking.
++        if held(folder / "monitor.lock") and not held(folder / "wallet-protocol-v2.lock"):
++            raise WalletError("Restart the updated paper worker before changing wallets.", 409)
++        with closing(sqlite3.connect(folder / "wallet-registry.sqlite3")) as db:
++            db.executescript("""
++                CREATE TABLE IF NOT EXISTS selection (id INTEGER PRIMARY KEY CHECK (id=1), revision INTEGER NOT NULL, active TEXT NOT NULL);
++                INSERT OR IGNORE INTO selection VALUES (1,0,'default');
++                CREATE TABLE IF NOT EXISTS accounts (name TEXT PRIMARY KEY);
++                CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
++            """)
++            with db:
++                db.execute("BEGIN IMMEDIATE")
++                intent = json.dumps([action, name, capital, expected])
++                old = db.execute("SELECT payload FROM requests WHERE id=?", (key,)).fetchone()
++                if old:
++                    if old[0] != intent:
++                        raise WalletError("Request ID already used for another command.", 409)
++                    return status(folder)
++                revision, active = db.execute("SELECT revision,active FROM selection WHERE id=1").fetchone()
++                if revision != expected:
++                    raise WalletError("Paper wallet selection changed. Refresh and retry.", 409)
++                if capital:
++                    if path.is_symlink() or db.execute("SELECT 1 FROM accounts WHERE name=?", (name,)).fetchone():
++                        raise WalletError("A paper wallet already uses this name.", 409)
++                    # ATTACH can leave an empty file after a rollback. Retry against it
++                    # only when it contains no prior user data or tables.
++                    if path.exists():
++                        with closing(readonly(path)) as existing:
++                            if existing.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
++                                raise WalletError("An existing ledger uses this wallet name.", 409)
++                    path.parent.mkdir(exist_ok=True)
++                    db.execute("ATTACH DATABASE ? AS created", (str(path),))
++                    db.execute("CREATE TABLE created.wallet (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)")
++                    wallet = {"cash": capital, "initial_balance_usdt": capital, "positions": {},
++                              "funding": [], "seen": {}, "last_exit": {}, "enrolled": {}}
++                    db.execute("INSERT INTO created.wallet VALUES (1,?)", (json.dumps(wallet),))
++                    db.execute("INSERT INTO accounts VALUES (?)", (name,))
++                else:
++                    if name != LEGACY and not db.execute("SELECT 1 FROM accounts WHERE name=?", (name,)).fetchone():
++                        raise WalletError("Unknown paper wallet.")
++                    wallet_data(path, name)
++                    if active != name:
++                        # A close observed while this wallet was inactive cannot open a position on resume.
++                        # Commit the admission boundary and the selection in the same transaction.
++                        db.execute("ATTACH DATABASE ? AS resumed", (str(path),))
++                        saved = db.execute("SELECT value FROM resumed.wallet WHERE id=1").fetchone()
++                        if saved:
++                            state = json.loads(saved[0])
++                            state["selected_after_ms"] = time.time_ns() // 1_000_000
++                            db.execute("UPDATE resumed.wallet SET value=? WHERE id=1", (json.dumps(state),))
++                db.execute("UPDATE selection SET active=?, revision=revision+1 WHERE id=1", (name,))
++                db.execute("INSERT INTO requests VALUES (?,?)", (key, intent))
++        return status(folder)
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("--state-dir", type=Path, required=True)
++    p.add_argument("operation", choices=["status", "command"])
++    args = p.parse_args()
++    folder = args.state_dir / "monitor"
++    try:
++        result = status(folder) if args.operation == "status" else command(folder, json.load(sys.stdin))
++    except WalletError as error:
++        print(json.dumps({"error": str(error), "code": error.code}))
++        return 1
++    except (ValueError, OSError, sqlite3.Error, TypeError, KeyError):
++        print(json.dumps({"error": "Could not read or update the paper wallet ledger.", "code": 503}))
++        return 1
++    print(json.dumps(result, allow_nan=False))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/monitor/test_wallets.py b/monitor/test_wallets.py
+new file mode 100644
+--- /dev/null
++++ b/monitor/test_wallets.py
+@@ -0,0 +1,163 @@
++from contextlib import closing
++from decimal import Decimal
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from uuid import uuid4
++import json
++import sqlite3
++import unittest
++from unittest.mock import patch
++import wallets
++
++
++def request(action, name, rev, **options):
++    return {"action": action, "walletId": name, "requestId": str(uuid4()), "expectedRevision": rev, **options}
++
++
++class WalletTests(unittest.TestCase):
++    def test_create_resume_and_preserve_legacy_cash_positions_and_funding(self):
++        with TemporaryDirectory() as tmp:
++            folder = Path(tmp)
++            legacy = wallets.db_path(folder, "default")
++            with closing(sqlite3.connect(legacy)) as db, db:
++                db.execute("CREATE TABLE wallet(id INTEGER PRIMARY KEY,value TEXT)")
++                old = {"cash":"985.00", "positions":{"BTCUSDT":{}}, "funding":[{"id":"pending"}]}
++                db.execute("INSERT INTO wallet VALUES (1,?)", (json.dumps(old),))
++            self.assertEqual(wallets.status(folder)["wallets"][0]["initialCapitalUsdt"], "1000")
++            req = request("paper-create", "swing", 0, initialCapitalUsdt="2450.25")
++            created = wallets.command(folder, req)
++            self.assertEqual(created["activeWalletId"], "swing")
++            self.assertEqual(wallets.command(folder, req), created)
++            self.assertEqual(created["wallets"][1]["cashUsdt"], "2450.25")
++            with self.assertRaisesRegex(wallets.WalletError, "selection changed"):
++                wallets.command(folder, request("paper-resume","default",0))
++            resumed = wallets.command(folder, request("paper-resume","default",1))
++            self.assertEqual(resumed["wallets"][0]["cashUsdt"], "985.00")
++            with closing(wallets.readonly(legacy)) as db:
++                saved = json.loads(db.execute("SELECT value FROM wallet WHERE id=1").fetchone()[0])
++            self.assertGreater(saved.pop("selected_after_ms"), 0)
++            self.assertEqual(saved, old)
++            with self.assertRaisesRegex(wallets.WalletError, "Unknown or incomplete"):
++                wallets.command(folder, request("paper-resume","swing",2,initialCapitalUsdt="200"))
++            with self.assertRaisesRegex(wallets.WalletError, "already uses"):
++                wallets.command(folder, request("paper-create","swing",2,initialCapitalUsdt="9999"))
++
++    def test_first_creation_and_input_validation(self):
++        with TemporaryDirectory() as tmp:
++            folder = Path(tmp)
++            self.assertEqual(wallets.status(folder)["wallets"], [])
++            for amount in ["0","1e3","-2","NaN","0.000000001"]:
++                with self.assertRaises(wallets.WalletError):
++                    wallets.command(folder,request("paper-create","one",0,initialCapitalUsdt=amount))
++            # SQLite may have created the attached DB file before a rolled-back create.
++            (folder/"wallets").mkdir(exist_ok=True)
++            (folder/"wallets/alpha.sqlite3").touch()
++            self.assertEqual(wallets.command(folder,request("paper-create","alpha",0,initialCapitalUsdt="2000"))["wallets"][0]["initialCapitalUsdt"], "2000")
++            with self.assertRaises(wallets.WalletError):
++                wallets.command(folder,request("paper-create","../escape",1,initialCapitalUsdt="2000"))
++
++    def test_inactive_wallet_manages_position_then_unsettled_funding_with_one_feed(self):
++        import market
++        import paper
++
++        with TemporaryDirectory() as tmp:
++            folder = Path(tmp) / "monitor"
++            wallets.command(folder, request("paper-create", "alpha", 0, initialCapitalUsdt="2500"))
++            alpha = wallets.db_path(folder, "alpha")
++            spec = dict(strategy_id="test-t8", symbol="BTCUSDT", slippage_bps=0, fee_bps=0, tick_size=".01",
++                        hold_bars=8, quantity_step="1", fixed_quote_usdt=200, minimum_quantity=1, minimum_notional_usdt=1)
++            signal = {"side":"long", "bar_end":0, "receipts":{"long":{"id":"test", "available_at":1, "valid_until":500}}}
++            settlement = 4 * market.STEP
++            tick = dict(at=100, event=100, mark="100", last="100", next_funding=settlement)
++            with closing(sqlite3.connect(alpha)) as db, db:
++                state = paper.ledger(db)
++                self.assertTrue(paper.enter(db, state, spec, signal, tick))
++                paper.save(db, state)
++            wallets.command(folder, request("paper-create", "beta", 1, initialCapitalUsdt="3700"))
++            now, snapshots = 200, []
++
++            def price(symbol):
++                self.assertEqual(symbol, "BTCUSDT")
++                return dict(tick, at=now, event=now, mark="105", last="105",
++                            next_funding=settlement if now < settlement else settlement * 4)
++
++            def between_cycles(_):
++                nonlocal now
++                view = json.loads((folder / "status.json").read_text())
++                snapshots.append(view)
++                if len(snapshots) == 1:
++                    self.assertEqual(view["positions"], [])
++                    resumed = wallets.command(folder, request("paper-resume", "alpha", 2))
++                    self.assertEqual(resumed["wallets"][0]["positions"], 1)
++                    now += 100
++                elif len(snapshots) == 2:
++                    self.assertEqual(view["positions"][0]["quantity"], "2")
++                    self.assertEqual(view["equity_usdt"], 2510)
++                    wallets.command(folder, request("paper-resume", "beta", 3))
++                    now = market.STEP * 8 + 10
++                elif len(snapshots) == 3:
++                    with closing(sqlite3.connect(alpha)) as db:
++                        state = paper.ledger(db)
++                        self.assertEqual(state["positions"], {})
++                        self.assertEqual(len(state["funding"]), 1)
++                    self.assertIn("Paper wallet alpha", view["errors"][0])
++                    wallets.command(folder, request("paper-resume", "alpha", 4))
++                    wallets.command(folder, request("paper-resume", "beta", 5))
++                    now += 100
++                elif len(snapshots) == 4:
++                    self.assertEqual(view["errors"], [])
++                    self.assertEqual(view["cash_usdt"], 3700)
++                    self.assertEqual(view["fills"], [])
++                    wallets.command(folder, request("paper-resume", "alpha", 6))
++                    now += 100
++                else:
++                    raise StopIteration
++
++            settlements = [({"list": []}, None, None, None),
++                           ({"list": [{"symbol": "BTCUSDT", "fundingRateTimestamp": str(settlement)}]}, None, None, None)]
++            with patch("sys.argv", ["paper.py", "--state-dir", tmp]), patch.object(paper, "milliseconds", side_effect=lambda: now), \
++                    patch.object(paper.time, "sleep", side_effect=between_cycles), patch.object(paper, "Feed", wraps=paper.Feed) as feed, \
++                    patch.object(paper, "quote", side_effect=price) as quotes, patch.object(market, "public", side_effect=settlements) as history, \
++                    patch.object(paper, "funding_record", return_value=(Decimal(".01"), Decimal("100"))) as rate:
++                with self.assertRaises(StopIteration):
++                    paper.main()
++            self.assertEqual([view["wallet_id"] for view in snapshots], ["beta","alpha","beta","beta","alpha"])
++            self.assertEqual(feed.call_count, 1)
++            self.assertEqual(quotes.call_count, 3)
++            self.assertEqual(history.call_count, 2)
++            rate.assert_called_once_with("BTCUSDT", settlement)
++            final = snapshots[-1]
++            self.assertEqual(final["cash_usdt"], 2508)
++            self.assertEqual(final["pnl_usdt"], 8)
++            self.assertEqual(final["pending_funding_count"], 0)
++            self.assertEqual([fill["action"] for fill in final["fills"]], ["funding", "close", "open"])
++            self.assertEqual(final["trades"][0]["pnl"], 8)
++
++    def test_resumed_wallet_admits_only_closes_after_selection(self):
++        from test_shared_entries import CATALOG, CAMPAIGN, END, Feed, spec
++        import paper
++
++        with TemporaryDirectory() as tmp:
++            root, folder = Path(tmp), Path(tmp) / "monitor"
++            profile = {"rule_version": paper.RULE_ID, "catalog_id": CATALOG}
++            (root / "factory.json").write_text(json.dumps({"campaign_id": CAMPAIGN, "profile": profile, "approved": [spec()]}))
++            wallets.command(folder, request("paper-create", "alpha", 0, initialCapitalUsdt="1500"))
++            source = Feed()
++
++            def selected_cycle(at):
++                _, active, _ = wallets.selection(folder)
++                source.now = at
++                quote = {"at":at, "event":at, "mark":"100", "last":"100", "next_funding":at + paper.STEP * 16}
++                with closing(sqlite3.connect(wallets.db_path(folder, active))) as db, \
++                        patch.object(paper, "milliseconds", return_value=at), patch.object(paper,"quote",return_value=quote):
++                    return paper.cycle(db, source, root)
++
++            self.assertEqual(selected_cycle(END + 100)["fills"], [])
++            wallets.command(folder, request("paper-create", "beta", 1, initialCapitalUsdt="2500"))
++            self.assertEqual(selected_cycle(END + 200)["fills"], [])
++            current = END + paper.STEP
++            self.assertEqual(len(selected_cycle(current + 500)["fills"]), 1)
++            with patch.object(wallets.time, "time_ns", return_value=(current + 750) * 1_000_000):
++                wallets.command(folder, request("paper-resume", "alpha", 2))
++            self.assertEqual(selected_cycle(current + 900)["fills"], [])
++            self.assertEqual(len(selected_cycle(current + paper.STEP + 500)["fills"]), 1)

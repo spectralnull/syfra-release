@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "kind": "synthetic",
+  "base": {
+    "databank": {
+      "version": "synthetic-rpc-v1",
+      "compiled": {
+        "interval": "5m",
+        "category": "linear",
+        "definitionHash": "fixture-v1"
+      },
+      "data": {
+        "coverage": {
+          "req_start": 0,
+          "req_end": 899999,
+          "first_ts": 0,
+          "last_ts": 600000,
+          "bars": 3,
+          "partial": false
+        },
+        "metrics": {
+          "total_trades": 2,
+          "profit_factor": 1.83,
+          "max_drawdown_pct": -3.1
+        },
+        "stats": {
+          "net_profit": 27.25
+        },
+        "intrabar": {
+          "pedido": "ohlc",
+          "usado": "ohlc"
+        }
+      }
+    }
+  },
+  "candidate": {
+    "databank": {
+      "version": "synthetic-rpc-v1",
+      "compiled": {
+        "interval": "5m",
+        "category": "linear",
+        "definitionHash": "fixture-v1"
+      },
+      "data": {
+        "coverage": {
+          "req_start": 0,
+          "req_end": 899999,
+          "first_ts": 0,
+          "last_ts": 600000,
+          "bars": 2,
+          "partial": false
+        },
+        "metrics": {
+          "total_trades": 2,
+          "profit_factor": 1.83,
+          "max_drawdown_pct": -3.1
+        },
+        "stats": {
+          "net_profit": 27.25
+        },
+        "intrabar": {
+          "pedido": "ohlc",
+          "usado": "ohlc"
+        }
+      }
+    }
+  }
+}

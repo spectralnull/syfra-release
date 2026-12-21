@@ -1,0 +1,623 @@
+{
+  "assetClass": "stock_perpetuals",
+  "assumptions": {
+    "account": "temporary synthetic Paper wallet",
+    "calendar": "simulated Bybit continuity, bounded BingX public schedule",
+    "catalog": "public REST 2026-12-18 02:16 UTC",
+    "crossVenueEquivalence": "simulated",
+    "data": "historical reconciled, not contemporaneous",
+    "historyDepth": "unavailable",
+    "orderTransport": "simulated only"
+  },
+  "authorization": "none",
+  "bingxTradfi": {
+    "aliasSelectionHash": "843bf397fbb2d62012e11d84a0e16c55381ebc9c4a3e87c07c72d3bc154837a3",
+    "aliases": {
+      "AMDUSDT": "NCSKAMD2USD-USDT",
+      "CLUSDT": "NCCO1OILWTI2USD-USDT",
+      "XAUUSDT": "NCCOGOLD2USD-USDT"
+    },
+    "assetClass": "tradfi_perpetuals",
+    "authorization": "none",
+    "availableApiPermissions": {
+      "both": 321
+    },
+    "catalog": "1991a219591b2c7d414ac22fbfdb27f62e94055e714a3fe6d7aa76a1df74ba95",
+    "classified": {
+      "commodity": 27,
+      "etf": 163,
+      "forex": 44,
+      "index": 10,
+      "stock": 465,
+      "stock_unclassified": 58
+    },
+    "engine": "0.0.219",
+    "listed": 1365,
+    "nativeCosts": {
+      "feeBps": 5,
+      "slippageBps": 2
+    },
+    "observedAtMs": 1797564294366,
+    "operationalApproval": false,
+    "planHash": "e1a8417248d45c21e0318b3216c3967f033e14fd9f0de13319fbd91a5b5c605e",
+    "records": {
+      "NCCO1OILWTI2USD-USDT": {
+        "approved180Days": null,
+        "displayName": "Oil WTI-USDT",
+        "finalEquity": "200",
+        "fundingIntervalMs": 14400000,
+        "issuer": "Oil WTI-USDT",
+        "lastAndMarkClosed15m": 45,
+        "ledgerHash": "4fff1347e36152bd004428b0ae1f2dfd68257ff0d3698cbf19b2ded9878e614b",
+        "listingId": "102399",
+        "marketClass": "commodity",
+        "minNotional": "2",
+        "minQty": "0.02476",
+        "nativeSize": "0.00001",
+        "qtyStep": "0.00001",
+        "regularFromMs": 1773052200000,
+        "revision": "3eaa01db5c62d8f191652e48c9e2f4409472e54d275fd041ae2e42196730f6f7",
+        "signalHash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "signals": 0,
+        "status180Days": "insufficient_coverage",
+        "tickSize": "0.01",
+        "trades": 0,
+        "validBars": 32,
+        "warmupBars": 16
+      },
+      "NCCOGOLD2USD-USDT": {
+        "approved180Days": null,
+        "displayName": "GOLD(XAU)-USDT",
+        "finalEquity": "200",
+        "fundingIntervalMs": 14400000,
+        "issuer": "GOLD(XAU)-USDT",
+        "lastAndMarkClosed15m": 45,
+        "ledgerHash": "4fff1347e36152bd004428b0ae1f2dfd68257ff0d3698cbf19b2ded9878e614b",
+        "listingId": "101773",
+        "marketClass": "commodity",
+        "minNotional": "2",
+        "minQty": "0.0006",
+        "nativeSize": "0.0001",
+        "qtyStep": "0.0001",
+        "regularFromMs": 1760424900000,
+        "revision": "30cc80a0eccfe5c4145e2f8afe178f18bfa43d4bc860d2bdc29465db625623a4",
+        "signalHash": "e75386a53659470df3697267b3791d601240c02345ec2626c91e83399338ad0e",
+        "signals": 1,
+        "status180Days": "insufficient_coverage",
+        "tickSize": "0.01",
+        "trades": 0,
+        "validBars": 32,
+        "warmupBars": 16
+      },
+      "NCSKAMD2USD-USDT": {
+        "approved180Days": null,
+        "displayName": "AMDUS-USDT",
+        "finalEquity": "200",
+        "fundingIntervalMs": 28800000,
+        "issuer": "Advanced Micro Devices, Inc. - Common Stock",
+        "lastAndMarkClosed15m": 45,
+        "ledgerHash": "4fff1347e36152bd004428b0ae1f2dfd68257ff0d3698cbf19b2ded9878e614b",
+        "listingId": "102497",
+        "marketClass": "stock",
+        "minNotional": "2",
+        "minQty": "0.00406",
+        "nativeSize": "0.00001",
+        "qtyStep": "0.00001",
+        "regularFromMs": 1797523200000,
+        "revision": "5bd5c00dd44a966fe4c083a0f8edc2b42a4e1f21556bdd55078d3e5c47a4894b",
+        "signalHash": "b289fcb0fc90805c7b32fa78a760729940e7dac600f7559adccd2e25e28aff0a",
+        "signals": 1,
+        "status180Days": "insufficient_coverage",
+        "tickSize": "0.01",
+        "trades": 0,
+        "validBars": 32,
+        "warmupBars": 16
+      }
+    },
+    "schedule": 767,
+    "selectionHash": "57ae5128f07c67751c6fc2b183fce182f00f8cec2c74a16452faa12685ec9daa",
+    "sessions": {
+      "closed": 389,
+      "open": 378
+    },
+    "strategy": "EMA(5) + RSI(7), reconciled, no historical depth",
+    "strictCatalog": "33058029f57200b350497b20edafa03086dbccc5d875757cd3dd1365b3064da4",
+    "strictEligible": 465,
+    "studyHash": "1dc508659f5b5f523d1de2439e00c0409500b48b85b4165cb04130ee6c3b3ec4",
+    "utc": "2026-12-18T03:24:54.366000+00:00",
+    "window": [
+      1797523200000,
+      1797552000000
+    ]
+  },
+  "fullCatalog": {
+    "bingx": {
+      "closed": 380,
+      "nonCryptoStock": 686,
+      "simulatedReviewEligible": 3,
+      "total": 1365
+    },
+    "bybit": {
+      "candidates": 254,
+      "removedFromStock": {
+        "AMZUUSDT": "ETF",
+        "AVGOUSDT": "ambiguous derivatives",
+        "YINNUSDT": "ETF"
+      },
+      "stock": 257,
+      "total": 950
+    }
+  },
+  "hashes": {
+    "bingx_contracts_20261218.json.gz": "178caf0c6a4ca417c334611bbceae874447a6f102c473206aafeedcd8b6e57de",
+    "bingx_schedule_20261218.json.gz": "4a21134474187feacc62b0d89120b4e1e394b797dce54167f07c39d5833fba56",
+    "bingx_tradfi.json.gz": "e0525f840f5f8c5580c171dcef59e6aa3d53bf9bae9e0eeeda03e2063372fb20",
+    "bingx_tradfi_20261218.json.gz": "f5c191dcb06746d21e643e004e7e892d6e92f16fb61a2ac44b7dc8387c68303c",
+    "bybit_linear_20261218.json.gz": "cd13e6d46c9b24ee0163a10bc01736544d4411481ae6115f63ccbe23200a0d61",
+    "stock_history.json.gz": "7654cfaec93c9f90f0e56e159adc624ba08c4787336faa206b68ad7f7a07d153",
+    "stock_native_plan.json": "ebd5c35df2b14025e0b7ac60ebaae99d1c2c59ec364c8dba07f5e99246512c37",
+    "stock_perpetuals.json": "6fc632d45f9f79b9b7337710ade275a4fa99b41647154311d3593506b36b3096",
+    "stock_reference.json": "e011ea660f43f13580eed6966cc1ae974dd72383772581e290bfe5a384b9b20e"
+  },
+  "legacyParity": {
+    "factory": "536e2b23bf005430ed9ea9796293052317640197ea0dd8d58327fda8497d80b7",
+    "firstDivergence": null,
+    "fixture": "synthetic, same archived input per pair",
+    "monitor": "71c29846694db5debfb6e8b7c97e0840c282c8907de94938a0fd7ba0f28d7418",
+    "rules": "42650c6d86ce50e3d67d839ab65ca47acc6bb901741c216e431ae1e050762726",
+    "smaLedger": "4fb1c2cfbfda1b9348fe76a070a0a900b933f03082f5f560bde4de7b2e7fd703",
+    "sweeps": "64d91e73bd3d36e37cde963ac210821a35633d7d60c066e5ccc9040fa2d84ca2",
+    "symbol": "XRPUSDT"
+  },
+  "native": [
+    {
+      "planHash": "e1a8417248d45c21e0318b3216c3967f033e14fd9f0de13319fbd91a5b5c605e",
+      "receipt": "9a6c449e71dbd51cea2fe5b59933becab84c12e13c23681113e860334aafc6ab",
+      "records": {
+        "ANTAUSDT": {
+          "coverage": null,
+          "finalEquity": null,
+          "signals": null,
+          "status": "stock_missing_history",
+          "trades": null
+        },
+        "ANTUSDT": {
+          "coverage": {
+            "availableStartMs": 1797523200000,
+            "daysRequested": 0.3333333333333333,
+            "expectedBars": 32,
+            "gapOpenMs": [],
+            "regularFromMs": 1795109400000,
+            "regularUntilMs": null,
+            "rejectedOpenMs": [],
+            "resetOpenMs": [],
+            "sessions": 1,
+            "status": "ok",
+            "unknownOpenMs": [],
+            "usableBars": 16,
+            "validBars": 32,
+            "warmup": 16,
+            "warmupBars": 16
+          },
+          "finalEquity": "196.7359329050",
+          "signals": 6,
+          "status": "evaluated",
+          "trades": 2
+        },
+        "NVDAUSDT": {
+          "coverage": {
+            "availableStartMs": 1797523200000,
+            "daysRequested": 0.3333333333333333,
+            "expectedBars": 32,
+            "gapOpenMs": [],
+            "regularFromMs": 1778056269000,
+            "regularUntilMs": null,
+            "rejectedOpenMs": [],
+            "resetOpenMs": [],
+            "sessions": 1,
+            "status": "ok",
+            "unknownOpenMs": [],
+            "usableBars": 16,
+            "validBars": 32,
+            "warmup": 16,
+            "warmupBars": 16
+          },
+          "finalEquity": "196.628449520",
+          "signals": 3,
+          "status": "evaluated",
+          "trades": 1
+        }
+      },
+      "source": "bybit",
+      "studyId": "29ececaa7053c6d49f906aa9f1ff6da3a255f9762ac613aeef33a11a2d20cc1b"
+    },
+    {
+      "planHash": "e1a8417248d45c21e0318b3216c3967f033e14fd9f0de13319fbd91a5b5c605e",
+      "receipt": "2bc6c189fd1c356c069760803004ee7c8a3b037707613be8ac0bb5bfcdc19941",
+      "records": {
+        "NCSKAAPL2USD-USDT": {
+          "coverage": null,
+          "finalEquity": null,
+          "signals": null,
+          "status": "stock_missing_history",
+          "trades": null
+        },
+        "NCSKANTHROPIC2USD-USDT": {
+          "coverage": null,
+          "finalEquity": null,
+          "signals": null,
+          "status": "stock_missing_history",
+          "trades": null
+        },
+        "NCSKNVDA2USD-USDT": {
+          "coverage": {
+            "availableStartMs": 1797523200000,
+            "daysRequested": 0.3333333333333333,
+            "expectedBars": 32,
+            "gapOpenMs": [],
+            "regularFromMs": 1763024400000,
+            "regularUntilMs": null,
+            "rejectedOpenMs": [],
+            "resetOpenMs": [],
+            "sessions": 1,
+            "status": "ok",
+            "unknownOpenMs": [],
+            "usableBars": 16,
+            "validBars": 32,
+            "warmup": 16,
+            "warmupBars": 16
+          },
+          "finalEquity": "196.761230015",
+          "signals": 3,
+          "status": "evaluated",
+          "trades": 1
+        }
+      },
+      "source": "bingx",
+      "studyId": "d70f3dc3cc06474bef9e7e7faac6fa70f686c92e50ea5110436018ef32189555"
+    }
+  ],
+  "operationalApproval": false,
+  "reference": {
+    "lite": "8495c31d1770833c771190f38408b0079cd4fdd0",
+    "quantinsight": "083e3fc14e47ee3d573ae8e965d4c1673671f9cf",
+    "syfra": "e15fc59991e75cf40dec8d4d4c99dc1816d2f44e",
+    "zustmme": "4f0e63a7c98094020fb1d70803eab8ca20513589"
+  },
+  "sample": {
+    "asOfMs": 1797560220000,
+    "bingxRevision": "48d8efb4fbfbfb2c4c8d19d0056c3432b8d2da3907ae98b921f5d405a75882c5",
+    "bybitExcluded": {
+      "AMZUUSDT": "ambiguous_or_non_share:Direxion Daily AMZN Bull 2X ETF",
+      "BTCUSDT": "not_stock:crypto_or_unknown",
+      "SPYUSDT": "not_stock:ETF",
+      "XAUUSDT": "not_stock:commodity"
+    },
+    "bybitRevision": "8df2aeb549c3303114e45f2e0b932db3faff790fccaafbbac0cc871d6c70e19d",
+    "corporateEvents": [
+      {
+        "continuity": false,
+        "effectiveAtMs": 1794808800000,
+        "environment": "mainnet",
+        "exchange": "bybit",
+        "factor": "13.116",
+        "id": "bybit:ANT:split:202611",
+        "kind": "split",
+        "listingId": "2755",
+        "publicationPrecision": "day",
+        "publishedAtMs": 1794614399000,
+        "source": "https://announcements.bybit.com/en/article/important-anthropicusdt-split-and-rename-nov-16--artfe526916e960/",
+        "treatment": "indicative"
+      },
+      {
+        "continuity": false,
+        "effectiveAtMs": 1794808800000,
+        "environment": "mainnet",
+        "exchange": "bybit",
+        "id": "bybit:ANT:rename:202611",
+        "kind": "rename",
+        "listingId": "2755",
+        "previousSymbol": "ANTHROPICUSDT",
+        "publicationPrecision": "day",
+        "publishedAtMs": 1794614399000,
+        "source": "https://announcements.bybit.com/en/article/important-anthropicusdt-split-and-rename-nov-16--artfe526916e960/",
+        "symbol": "ANTUSDT"
+      },
+      {
+        "continuity": false,
+        "effectiveAtMs": 1795109400000,
+        "environment": "mainnet",
+        "exchange": "bybit",
+        "id": "bybit:ANT:regular:202611",
+        "kind": "regular",
+        "listingId": "2755",
+        "publicationPrecision": "day",
+        "publishedAtMs": 1795109400000,
+        "source": "https://announcements.bybit.com/en/article/bybit-to-convert-antusdt-pre-market-perpetual-contract-to-standard-perpetual-contract--art2b5b655d2b6d/"
+      },
+      {
+        "continuity": false,
+        "effectiveAtMs": 1794904200000,
+        "environment": "mainnet",
+        "exchange": "bingx",
+        "factor": "13.116",
+        "id": "bingx:ANT:split:202611",
+        "kind": "split",
+        "listingId": "102766",
+        "publishedAtMs": 1794797160000,
+        "source": "https://bingx.com/en/support/articles/18397397995791",
+        "suspendedUntilMs": 1794913800000,
+        "treatment": "mark_divide_units_multiply"
+      },
+      {
+        "continuity": false,
+        "displayName": "ANTUS(ANTHROPIC)",
+        "effectiveAtMs": 1794904200000,
+        "environment": "mainnet",
+        "exchange": "bingx",
+        "id": "bingx:ANT:rename:202611",
+        "kind": "rename",
+        "listingId": "102766",
+        "publishedAtMs": 1794797160000,
+        "source": "https://bingx.com/en/support/articles/18397397995791"
+      }
+    ],
+    "destination": {
+      "ANTUSDT": {
+        "canClose": true,
+        "canOpen": true,
+        "displayName": "ANTUS(ANTHROPIC)-USDT",
+        "environment": "mainnet",
+        "exchange": "bingx",
+        "issuer": "Anthropic",
+        "listingId": "102766",
+        "minNotional": "2",
+        "minQty": "0.014516",
+        "nativeSize": "0.000001",
+        "priceFactor": "1",
+        "qtyStep": "0.000001",
+        "referenceMarket": "XNAS",
+        "regularFromMs": 1796227620000,
+        "reviewed": true,
+        "revision": "952d3c99b98ec9f76ff11f8b8d2aa5428c0e200af9d3c75543137a4e202d99db",
+        "session": {
+          "nextOpenMs": null,
+          "reason": "open",
+          "state": "open"
+        },
+        "shareClass": "A",
+        "simulated": true,
+        "symbol": "NCSKANTHROPIC2USD-USDT",
+        "tickSize": "0.01",
+        "underlyingId": "example:XNAS:ANT",
+        "unitsPerContract": "1"
+      },
+      "NVDAUSDT": {
+        "canClose": true,
+        "canOpen": true,
+        "displayName": "NVDA-USDT",
+        "environment": "mainnet",
+        "exchange": "bingx",
+        "issuer": "NVIDIA",
+        "listingId": "101963",
+        "minNotional": "2",
+        "minQty": "0.015",
+        "nativeSize": "0.001",
+        "priceFactor": "1",
+        "qtyStep": "0.001",
+        "referenceMarket": "XNAS",
+        "regularFromMs": 1763024400000,
+        "reviewed": true,
+        "revision": "e6d52cb7448c08eab6405576dcb9c3914dd628ebdf0ea7932ed52dff299bee50",
+        "session": {
+          "nextOpenMs": null,
+          "reason": "open",
+          "state": "open"
+        },
+        "shareClass": "common",
+        "simulated": true,
+        "symbol": "NCSKNVDA2USD-USDT",
+        "tickSize": "0.01",
+        "underlyingId": "example:XNAS:NVDA",
+        "unitsPerContract": "1"
+      }
+    },
+    "selectionHash": "bf854f45033b5f87417291862669809b6002223e8d34e0add68ed647265637cb",
+    "source": {
+      "ANTAUSDT": {
+        "canClose": true,
+        "canOpen": true,
+        "displayName": "ANTAUSDT",
+        "environment": "mainnet",
+        "exchange": "bybit",
+        "issuer": "Antalpha Platform Holding Co",
+        "listingId": "3005",
+        "minNotional": "5",
+        "minQty": "0.1",
+        "priceFactor": "1",
+        "qtyStep": "0.1",
+        "referenceMarket": "XNAS",
+        "regularFromMs": 1794915258000,
+        "reviewed": true,
+        "revision": "75875858d42750350a83012a6e48dbc1744cdb342a7031fa2adfefc4bd076ece",
+        "session": {
+          "nextOpenMs": null,
+          "reason": "open",
+          "state": "open"
+        },
+        "shareClass": "common",
+        "simulated": true,
+        "symbol": "ANTAUSDT",
+        "tickSize": "0.001",
+        "underlyingId": "example:XNAS:ANTA",
+        "unitsPerContract": "1"
+      },
+      "ANTUSDT": {
+        "canClose": true,
+        "canOpen": true,
+        "displayName": "ANTUSDT",
+        "environment": "mainnet",
+        "exchange": "bybit",
+        "issuer": "Anthropic",
+        "listingId": "2755",
+        "minNotional": "5",
+        "minQty": "0.001",
+        "priceFactor": "1",
+        "qtyStep": "0.001",
+        "referenceMarket": "XNAS",
+        "regularFromMs": 1795109400000,
+        "reviewed": true,
+        "revision": "3679619f6579ad7692a580c76181842e53da94be6f01e1c8f9573c92f3c36d77",
+        "session": {
+          "nextOpenMs": null,
+          "reason": "open",
+          "state": "open"
+        },
+        "shareClass": "A",
+        "simulated": true,
+        "symbol": "ANTUSDT",
+        "tickSize": "0.01",
+        "underlyingId": "example:XNAS:ANT",
+        "unitsPerContract": "1"
+      },
+      "NVDAUSDT": {
+        "canClose": true,
+        "canOpen": true,
+        "displayName": "NVDAUSDT",
+        "environment": "mainnet",
+        "exchange": "bybit",
+        "issuer": "NVIDIA",
+        "listingId": "2626",
+        "minNotional": "5",
+        "minQty": "0.01",
+        "priceFactor": "1",
+        "qtyStep": "0.01",
+        "referenceMarket": "XNAS",
+        "regularFromMs": 1778056269000,
+        "reviewed": true,
+        "revision": "efc4dcc57bad860e01500537c0d23d24a5f21597a4f420650d14525b3bd76755",
+        "session": {
+          "nextOpenMs": null,
+          "reason": "open",
+          "state": "open"
+        },
+        "shareClass": "common",
+        "simulated": true,
+        "symbol": "NVDAUSDT",
+        "tickSize": "0.01",
+        "underlyingId": "example:XNAS:NVDA",
+        "unitsPerContract": "1"
+      }
+    },
+    "unmapped": {
+      "ANTAUSDT": "missing_destination_listing"
+    },
+    "workerHash": "596463de688c7ea34fe8748ccc30224514e1eaf281658c9b25fd59eea8de22e1"
+  },
+  "schema": 1,
+  "sweep": {
+    "clockMs": 900000,
+    "detector": "QuantInsight Lite",
+    "engine": "AlgoMaker 0.0.219",
+    "executionPrices": "bybit",
+    "feeBps": 5.5,
+    "initialCapitalUsdt": 200,
+    "leverage": 1,
+    "replayBingx": "unverified",
+    "slippageBps": 2,
+    "source": "bybit",
+    "symbols": {
+      "ANTUSDT": {
+        "coverage": {
+          "availableStartMs": 1795109400000,
+          "endMs": 1797552000000,
+          "expectedBars": 2714,
+          "gapOpenMs": [],
+          "regularStartMs": 1795109400000,
+          "requestedDays": 180,
+          "requestedWarmupBars": 384,
+          "resetOpenMs": [],
+          "sessions": 1,
+          "startMs": 1782000000000,
+          "status": "insufficient_sample",
+          "trainingBars": 0,
+          "unknownOpenMs": [],
+          "validBars": 2714,
+          "warmupBars": 0
+        },
+        "reason": "stock_insufficient_sample",
+        "status": "unavailable",
+        "strategies": []
+      },
+      "NVDAUSDT": {
+        "clock": "simulated_close_reconciled",
+        "coverage": {
+          "availableStartMs": 1782000000000,
+          "endMs": 1797552000000,
+          "expectedBars": 17280,
+          "gapOpenMs": [],
+          "regularStartMs": 1778056269000,
+          "requestedDays": 180,
+          "requestedWarmupBars": 384,
+          "resetOpenMs": [],
+          "sessions": 1,
+          "startMs": 1782000000000,
+          "status": "ok",
+          "trainingBars": 0,
+          "unknownOpenMs": [],
+          "validBars": 17280,
+          "warmupBars": 384
+        },
+        "decisionHash": "49d6559e3604a01d80500d6c133955fdc7306e518856b65107d7e85d69f1c399",
+        "ledgerHash": "e57c38e9498a9f066947aab763d19d7fd66a6180c75b3e64f8cb6d94572893ab",
+        "reason": null,
+        "signals": 25,
+        "status": "evaluated",
+        "strategies": [
+          {
+            "final_equity": "185.18829272100",
+            "hold_bars": 8,
+            "ledger_complete": true,
+            "max_drawdown_pct": "9.157895177424630682564592818",
+            "net_funding_usdt": "-0.02874236400",
+            "outcome": "FAIL",
+            "profit_factor": "0.4046287393964249513238822225",
+            "reasons": [
+              "profit_factor_not_above_1.2"
+            ],
+            "roi_statistics": {
+              "ambiguousBars": 0,
+              "closedNetUsdt": "-14.81170727900",
+              "executionCostUsdt": "2.5504",
+              "expectancyUsdt": "-0.6171544699583333333333333333",
+              "feesUsdt": "5.056064915",
+              "meanDurationMs": 7200000.0,
+              "takeProfits": 0,
+              "timers": 24,
+              "winRatePct": "25"
+            },
+            "trades": 24
+          },
+          {
+            "final_equity": "195.594818927030",
+            "hold_bars": 16,
+            "ledger_complete": true,
+            "max_drawdown_pct": "7.321270488709351085737008633",
+            "net_funding_usdt": "-0.049813077970",
+            "outcome": "FAIL",
+            "profit_factor": "0.7698238432391024367467692938",
+            "reasons": [
+              "profit_factor_not_above_1.2"
+            ],
+            "trades": 23
+          }
+        ]
+      }
+    },
+    "t8GrossRoiTpLastPct": 15,
+    "timerBars": [
+      8,
+      16
+    ]
+  }
+}

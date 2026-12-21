@@ -1,0 +1,17 @@
+{
+  "schema": 1, "kind": "synthetic",
+  "base": {"diagnostics": {"version": "counter.v1"}},
+  "candidate": {"diagnostics": {"version": "counter.v2", "review": {
+    "owner": "diagnostics", "cadence": 60, "minimumIntervals": 3, "persistence": 2,
+    "minimumOpportunities": 3, "maximumLatency": 5, "tolerance": 1
+  }}},
+  "observations": [
+    {"component": "diagnostics", "version": "counter.v2", "at": 60, "service": true, "data": true, "auditor": true, "shift": false, "opportunities": 4,
+     "latency": 1, "planned": 3, "simulated": 3, "actual": 3, "expectedNet": 2, "observedNet": 2},
+    {"component": "diagnostics", "version": "counter.v2", "at": 120, "service": true, "data": true, "auditor": true, "shift": false, "opportunities": 2,
+     "latency": 1, "planned": 1, "simulated": 1, "actual": 1, "expectedNet": 2, "observedNet": 0},
+    {"component": "diagnostics", "version": "counter.v2", "at": 180, "service": true, "data": true, "auditor": true, "shift": false, "opportunities": 1,
+     "latency": 1, "planned": 1, "simulated": 1, "actual": 1, "expectedNet": 2, "observedNet": 0},
+    {"component": "diagnostics", "version": "counter.v2", "at": 240, "service": true, "data": false, "auditor": true, "shift": false, "opportunities": 0}
+  ]
+}

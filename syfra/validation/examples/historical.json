@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "kind": "snapshot",
+  "base": {"factory-history": {
+    "version": "matched.v1", "compiled": {"selector": "uniform"},
+    "data": "83d4ec0f57cdad7c501792aa2f3339335026deafee1e9a35cec32e869eca6a55",
+    "model": "v6a", "destination": "archived-paper", "policy": "flat-at-cut"
+  }},
+  "candidate": {"factory-history": {
+    "version": "frozen.v1", "compiled": {"selector": "factory-pass"},
+    "data": "83d4ec0f57cdad7c501792aa2f3339335026deafee1e9a35cec32e869eca6a55",
+    "model": "v6a", "destination": "archived-paper", "policy": "flat-at-cut"
+  }},
+  "protocol": {
+    "hypothesis": "factory-pass-vs-uniform",
+    "source": "sweep-archive.v1",
+    "phase": "exploration",
+    "explored": true,
+    "reference": "matched.v1",
+    "metric": "mean-paired-net",
+    "unit": "strategy-period",
+    "currency": "USDT",
+    "strata": ["window", "exit"],
+    "costs": "worker-fills-fees-funding-open-mark",
+    "missing": "inconclusive",
+    "minimumEffect": 0,
+    "seed": 7331,
+    "draws": 1000,
+    "sensitivityMinTrades": [10,20,30],
+    "comparisons": 5,
+    "rounds": [1,2,3],
+    "requireAllWindows": true,
+    "familyAlpha": 0.05,
+    "priorSearchCount": null,
+    "stop": "all-frozen-rows",
+    "monitor": {"base": "PF", "candidate": "3R", "clock": "ideal", "sizing": "fixed"}
+  }
+}

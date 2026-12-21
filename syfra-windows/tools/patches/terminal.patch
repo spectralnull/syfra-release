@@ -1,0 +1,2124 @@
+diff --git a/src/execution/ExecutionOrders.tsx b/src/execution/ExecutionOrders.tsx
+index 27bf111..76e779d 100644
+--- a/src/execution/ExecutionOrders.tsx
++++ b/src/execution/ExecutionOrders.tsx
+@@ -211,7 +211,7 @@ export function ExecutionOrders({ account, execution }: { account: LiveAccount;
+           <td>{orderTerms(order, ticket)}</td>
+           <td>{orderStatus(row)}{ticket?.chase?.active && ticket.chase.current && ' · Chase ativo'}
+             {ticket?.chase?.amendPending && ' · Aguardando reajuste da Bybit'}</td>
+-          <td>{ticket && <div className="order-actions">
++          <td>{!execution.readOnly && ticket && <div className="order-actions">
+             {chaseCandidate(row) &&
+               <button className="st-action" disabled={execution.busy || !chaseReady}
+                 title={!account.manualChaseSupported ? 'Disponível após a atualização do executor' :
+diff --git a/src/execution/ExecutionTable.tsx b/src/execution/ExecutionTable.tsx
+new file mode 100644
+index 0000000..7f52f7b
+--- /dev/null
++++ b/src/execution/ExecutionTable.tsx
+@@ -0,0 +1,18 @@
++import type { ReactNode } from 'react'
++
++export function ExecutionTable({ headers, empty, children }: {
++  headers: readonly string[]
++  empty?: string
++  children: ReactNode
++}) {
++  return (
++    <div className="execution-table">
++      {empty ? <p className="pp-empty">{empty}</p> : (
++        <table>
++          <thead><tr>{headers.map((header) => <th key={header} scope="col">{header}</th>)}</tr></thead>
++          <tbody>{children}</tbody>
++        </table>
++      )}
++    </div>
++  )
++}
+diff --git a/src/execution/FlowPanel.test.tsx b/src/execution/FlowPanel.test.tsx
+index 0978b0e..ab7067b 100644
+--- a/src/execution/FlowPanel.test.tsx
++++ b/src/execution/FlowPanel.test.tsx
+@@ -27,6 +27,10 @@ const paper = {
+       { symbol: 'PAPER-FILL', action: 'open' },
+       { symbol: 'FUNDING-POSTING', action: 'funding' },
+     ],
++    observations: [
++      { symbol: 'SIGNAL-ONLY', strategy_id: 'sweep', campaign_id: 'test', time: 10_000, side: 'long' },
++    ],
++    trades: [{ symbol: 'FINISHED-TRADE', opened_ms: 10_000, closed_at: 20_000, pnl: '2.31' }],
+   }),
+ }
+ 
+@@ -115,6 +119,9 @@ describe('Flow account ledgers', () => {
+     expect(page).toContain('Limite · GTC')
+     expect(page).toContain('Mercado')
+     expect(page).toContain('value="0.0016"')
++    const readOnly = render('positions', { account, view, readOnly: true })
++    expect(readOnly).toContain('BTC-USDT')
++    expect(readOnly).not.toContain('Fechar posição')
+     const absent = render('positions', { account: { ...account, positions: [{ ...account.positions[0], closeRef: null }] }, view })
+     expect(absent).not.toContain('Fechar posição')
+     const held = render('positions', { account: {
+@@ -147,7 +154,15 @@ describe('Flow account ledgers', () => {
+     expect(orders).toContain('Reajustes')
+     expect(orders).toContain('13.25 USDT')
+     expect(orders).not.toContain('PAPER-FILL')
+-    expect(render('Activity', execution)).toContain('PAPER-FILL')
++    const activity = render('Activity', execution)
++    expect(activity).toContain('aria-pressed="true">Activity')
++    expect(activity).toContain('paper-gtc-42')
++    expect(activity).toContain('PAPER-FILL')
++    expect(activity).not.toContain('SIGNAL-ONLY')
++    expect(activity).not.toContain('FUNDING-POSTING')
++    expect(activity).toContain('<summary>Closed trades · 1</summary>')
++    expect(activity).toContain('FINISHED-TRADE')
++    expect(activity).toContain('2.31 USDT')
+   })
+ 
+   it.each(['bybit', 'bingx'] as const)('shows the selected %s account orders in Executions', (venue) => {
+@@ -214,9 +229,10 @@ describe('Flow account ledgers', () => {
+     } else {
+       expect(activity).not.toContain('Spread · bps')
+     }
+-    const fallback = render('Trades', execution)
+-    expect(fallback).toContain('aria-pressed="true">Fills')
+-    expect(fallback).not.toContain('live-client-id')
++    const tabLabels = (html: string) => [...html.matchAll(/aria-pressed="(?:true|false)">([^<]+)<\/button>/g)]
++      .map((match) => match[1])
++    expect(tabLabels(activity)).toEqual(['Fills', 'Orders', 'Funding', 'Activity'])
++    expect(tabLabels(render('Activity', { view: { venue: 'paper', accountId: '' } }))).toEqual(tabLabels(activity))
+   })
+ 
+   it('shows missing live account state without falling back to the paper wallet', () => {
+diff --git a/src/execution/FlowPanel.tsx b/src/execution/FlowPanel.tsx
+index 7e44799..9b62200 100644
+--- a/src/execution/FlowPanel.tsx
++++ b/src/execution/FlowPanel.tsx
+@@ -1,7 +1,7 @@
+ import { PortfolioPanel } from '../strategies/PaperPortfolio'
+ import type { PaperFeed } from '../strategies/data/usePaperPortfolio'
+ import { LivePortfolio } from './LivePortfolio'
+-import { liveExecutionTabs, paperExecutionTabs, type ExecutionTab } from './tabs'
++import { executionTabs, type ExecutionTab } from './tabs'
+ import type { ExecutionFeed } from './useExecution'
+ 
+ export function FlowPanel({
+@@ -15,43 +15,24 @@ export function FlowPanel({
+   onTabChange: (tab: ExecutionTab) => void
+   execution: ExecutionFeed
+   paper: PaperFeed
+-  onSettings: () => void
++  onSettings?: () => void
+ }) {
+   const isPaper = execution.view.venue === 'paper'
+ 
+-  function navigation(options: readonly ExecutionTab[], active: ExecutionTab) {
+-    return (
+-      <div
+-        className="pp-tabs"
+-        role="group"
+-        aria-label={(isPaper ? 'Paper' : 'Live') + ' executions views'}
+-      >
+-        {options.map((name) => (
+-          <button
+-            key={name}
+-            type="button"
+-            aria-pressed={active === name}
+-            onClick={() => onTabChange(name)}
+-          >
+-            {name}
+-          </button>
+-        ))}
+-      </div>
+-    )
+-  }
+-
+-  if (isPaper) {
+-    const active = paperExecutionTabs.find((name) => name === tab) ?? 'Fills'
+-    return (
+-      <PortfolioPanel paper={paper} active={active}>
+-        {navigation(paperExecutionTabs, active)}
+-      </PortfolioPanel>
+-    )
+-  }
+-  const active = liveExecutionTabs.find((name) => name === tab) ?? 'Fills'
+-  return (
+-    <LivePortfolio execution={execution} active={active} onSettings={onSettings}>
+-      {navigation(liveExecutionTabs, active)}
++  const navigation = (
++    <div className="pp-tabs" role="group" aria-label={(isPaper ? 'Paper' : 'Live') + ' executions views'}>
++      {executionTabs.map((name) => (
++        <button key={name} type="button" aria-pressed={tab === name} onClick={() => onTabChange(name)}>
++          {name}
++        </button>
++      ))}
++    </div>
++  )
++  return isPaper ? (
++    <PortfolioPanel paper={paper} active={tab}>{navigation}</PortfolioPanel>
++  ) : (
++    <LivePortfolio execution={execution} active={tab} onSettings={onSettings}>
++      {navigation}
+     </LivePortfolio>
+   )
+ }
+diff --git a/src/execution/LivePortfolio.tsx b/src/execution/LivePortfolio.tsx
+index a03ecbb..24df8f9 100644
+--- a/src/execution/LivePortfolio.tsx
++++ b/src/execution/LivePortfolio.tsx
+@@ -1,12 +1,13 @@
+ import type { ReactNode } from 'react'
+ import type { LiveAccount } from './contracts'
+-import type { LiveExecutionTab } from './tabs'
++import type { ExecutionTab } from './tabs'
+ import type { ExecutionFeed } from './useExecution'
+ import { entryHoldMessage, formatSpreadBps, utcTime, venueName } from './presentation'
+ import { ExecutionOrders } from './ExecutionOrders'
++import { ExecutionTable } from './ExecutionTable'
+ import { originLabel } from './allocation'
+ 
+-type LedgerTab = Exclude<LiveExecutionTab, 'Orders'>
++type LedgerTab = Exclude<ExecutionTab, 'Orders'>
+ 
+ function ledger(
+   a: LiveAccount,
+@@ -84,35 +85,15 @@ function ledger(
+ 
+ function LedgerTable({ account, tab }: { account: LiveAccount; tab: LedgerTab }) {
+   const { headers, rows } = ledger(account, tab)
++  const empty = account.lastReconciledMs
++    ? 'No ' + tab.toLowerCase() + ' in the latest ledger.'
++    : 'Awaiting account reconciliation.'
+   return (
+-    <div className="execution-table">
+-      {rows.length === 0 ? (
+-        <p className="pp-empty">
+-          {account.lastReconciledMs
+-            ? 'No ' + tab.toLowerCase() + ' in the latest ledger.'
+-            : 'Awaiting account reconciliation.'}
+-        </p>
+-      ) : (
+-        <table>
+-          <thead>
+-            <tr>
+-              {headers.map((h) => (
+-                <th key={h}>{h}</th>
+-              ))}
+-            </tr>
+-          </thead>
+-          <tbody>
+-            {rows.map((r, i) => (
+-              <tr key={i}>
+-                {r.map((v, j) => (
+-                  <td key={j}>{v ?? '—'}</td>
+-                ))}
+-              </tr>
+-            ))}
+-          </tbody>
+-        </table>
+-      )}
+-    </div>
++    <ExecutionTable headers={headers} empty={rows.length ? undefined : empty}>
++      {rows.map((row, i) => (
++        <tr key={i}>{row.map((cell, j) => <td key={j}>{cell ?? '—'}</td>)}</tr>
++      ))}
++    </ExecutionTable>
+   )
+ }
+ 
+@@ -123,9 +104,9 @@ export function LivePortfolio({
+   onSettings,
+ }: {
+   execution: ExecutionFeed
+-  active: LiveExecutionTab
++  active: ExecutionTab
+   children: ReactNode
+-  onSettings: () => void
++  onSettings?: () => void
+ }) {
+   const a = e.account
+   const readError = e.readError || e.status?.liveError
+@@ -137,11 +118,11 @@ export function LivePortfolio({
+           <p className="pp-empty" role="status">
+             {readError || (!e.status
+               ? 'Reading execution accounts…'
+-              : 'Select a live execution account in Settings.')}
++              : e.readOnly ? 'Aguardando o registro local da conta selecionada.' : 'Select a live execution account in Settings.')}
+           </p>
+-          <button type="button" className="st-action" onClick={onSettings}>
++          {onSettings && <button type="button" className="st-action" onClick={onSettings}>
+             Open Settings
+-          </button>
++          </button>}
+         </div>
+       </div>
+     )
+diff --git a/src/execution/paperOrderModes.ts b/src/execution/paperOrderModes.ts
+index 4869968..cf4103a 100644
+--- a/src/execution/paperOrderModes.ts
++++ b/src/execution/paperOrderModes.ts
+@@ -8,6 +8,7 @@ export const paperOrderLabels = {
+ } as const satisfies Record<PaperOrderMode, string>
+ 
+ export function paperOrderLabel(mode: string | null) {
++  if (mode === 'ioc') return 'IOC'
+   return mode && Object.hasOwn(paperOrderLabels, mode)
+     ? paperOrderLabels[mode as PaperOrderMode]
+     : mode ?? '—'
+diff --git a/src/execution/readStatus.ts b/src/execution/readStatus.ts
+index 1c703ce..414dbb4 100644
+--- a/src/execution/readStatus.ts
++++ b/src/execution/readStatus.ts
+@@ -14,13 +14,13 @@ export class ExecutionReadError extends Error {
+   }
+ }
+ 
+-async function getStatus(includePaper: boolean, signal: AbortSignal): Promise<ExecutionStatus> {
++async function getStatus(includePaper: boolean, signal: AbortSignal, request: (path: string, init: RequestInit) => Promise<Response>): Promise<ExecutionStatus> {
+   signal.throwIfAborted()
+   // The local bridge gives the Python status readers 10 s and runs them in parallel.
+   const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)])
+   const invalid = () => new ExecutionReadError('execution_status', 'Invalid execution status response.', false)
+   try {
+-    const response = await fetch(includePaper ? '/api/execution' : '/api/execution?scope=live', {
++    const response = await request(includePaper ? '/api/execution' : '/api/execution?scope=live', {
+       credentials: 'same-origin',
+       cache: 'no-store',
+       signal: deadline,
+@@ -45,9 +45,10 @@ async function getStatus(includePaper: boolean, signal: AbortSignal): Promise<Ex
+ 
+ export async function readExecutionStatus(
+   includePaper: boolean, signal: AbortSignal, onRetry: (error: ExecutionReadError) => void,
++  request: (path: string, init: RequestInit) => Promise<Response> = fetch,
+ ) {
+   try {
+-    return await getStatus(includePaper, signal)
++    return await getStatus(includePaper, signal, request)
+   } catch (error) {
+     signal.throwIfAborted()
+     if (!(error instanceof ExecutionReadError) || !error.retryable) throw error
+@@ -65,5 +66,5 @@ export async function readExecutionStatus(
+     }, 500)
+     signal.addEventListener('abort', cancel, { once: true })
+   })
+-  return getStatus(includePaper, signal)
++  return getStatus(includePaper, signal, request)
+ }
+diff --git a/src/execution/tabs.ts b/src/execution/tabs.ts
+index a3d4952..7b6f1e1 100644
+--- a/src/execution/tabs.ts
++++ b/src/execution/tabs.ts
+@@ -1,13 +1,6 @@
+-export const paperExecutionTabs = ['Fills', 'Orders', 'Trades', 'Funding', 'Signals'] as const
+-export const liveExecutionTabs = ['Fills', 'Orders', 'Funding', 'Activity'] as const
+-
+-export type PaperExecutionTab = (typeof paperExecutionTabs)[number]
+-export type LiveExecutionTab = (typeof liveExecutionTabs)[number]
+-export type ExecutionTab = PaperExecutionTab | LiveExecutionTab
++export const executionTabs = ['Fills', 'Orders', 'Funding', 'Activity'] as const
++export type ExecutionTab = (typeof executionTabs)[number]
+ 
+ export function isExecutionTab(value: unknown): value is ExecutionTab {
+-  return (
+-    paperExecutionTabs.some((tab) => tab === value) ||
+-    liveExecutionTabs.some((tab) => tab === value)
+-  )
++  return executionTabs.some((tab) => tab === value)
+ }
+diff --git a/src/execution/useExecution.ts b/src/execution/useExecution.ts
+index 6049297..c44aa48 100644
+--- a/src/execution/useExecution.ts
++++ b/src/execution/useExecution.ts
+@@ -72,8 +72,12 @@ function savedView(): ExecutionView {
+   }
+   return { venue: 'paper', accountId: '' }
+ }
+-export function useExecution() {
+-  const [view, setView] = useState(savedView)
++interface ReadOnlySession {
++  view: ExecutionView
++  read: typeof readExecutionStatus
++}
++export function useExecution(session?: ReadOnlySession) {
++  const [view, setView] = useState(() => session?.view ?? savedView())
+   const currentView = useRef(view)
+   const [status, setStatus] = useState<ExecutionStatus | null>(null)
+   const [readError, setReadError] = useState('')
+@@ -90,7 +94,7 @@ export function useExecution() {
+     reading.current = ctl
+     let retryReason: ExecutionReadError['detail'] | undefined
+     try {
+-      const data = await readExecutionStatus(includePaper, ctl.signal, (error) => {
++      const data = await (session?.read ?? readExecutionStatus)(includePaper, ctl.signal, (error) => {
+         retryReason = error.detail
+         setReadError('Retrying execution status. Showing the last received state.')
+       })
+@@ -110,7 +114,7 @@ export function useExecution() {
+     } finally {
+       if (reading.current === ctl) reading.current = null
+     }
+-  }, [])
++  }, [session])
+   const poll = useCallback((includePaper: boolean) => {
+     paperRequested.current = includePaper
+     void read()
+@@ -125,7 +129,7 @@ export function useExecution() {
+   }, [read])
+   useEffect(() => () => writing.current?.abort(), [])
+   function select(venue: ExecutionView['venue'], accountId = '', expectedView?: ExecutionView) {
+-    if (expectedView && currentView.current !== expectedView) return
++    if (session || (expectedView && currentView.current !== expectedView)) return
+     const next = { venue, accountId }
+     currentView.current = next
+     setView(next)
+@@ -137,7 +141,7 @@ export function useExecution() {
+     }
+   }
+   async function send(action: ExecutionAction, token: string | null) {
+-    if (writing.current) return false
++    if (session || writing.current) return false
+     const submittedView = currentView.current
+     const revision = action.action.startsWith('paper-')
+       ? status?.paper?.revision
+@@ -209,6 +213,7 @@ export function useExecution() {
+   const liveStale = unavailable || accountFreshness(heartbeat, account) !== 'current'
+   const snapshotStale = unavailable || !accountSnapshotCurrent(heartbeat, account)
+   return {
++    readOnly: Boolean(session),
+     view,
+     select,
+     status,
+diff --git a/src/flow/flowLayout.test.ts b/src/flow/flowLayout.test.ts
+index c115469..b140cf3 100644
+--- a/src/flow/flowLayout.test.ts
++++ b/src/flow/flowLayout.test.ts
+@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
+ import { flowIds, restoreFlowLayout } from './flowLayout'
+ import { tileGeometry, gap } from '../workspace/geometry'
+ 
++const savedTabs = [['Orders', 'Orders'], ['Signals', 'Activity'], ['Trades', 'Activity']] as const
++
+ describe('Flow layout', () => {
+   it('opens the Wallet next to Positions with Signals and Manual trading below', () => {
+     const old = JSON.stringify({ version: 1, active: 'cvd', order: ['oi', 'cvd', 'funding'] })
+@@ -89,26 +91,27 @@ describe('Flow layout', () => {
+     expect(inactive.zOrder).toEqual(['wallet', 'manual', 'executions', 'positions', 'signals'])
+   })
+ 
+-  it('keeps the user’s visible v3 panels, focus and active ledger tab during upgrade', () => {
++  it.each(savedTabs)('restores v3 with %s mapped to %s while preserving the layout', (tab, expected) => {
+     const { positions, signals, executions } = restoreFlowLayout(null).windows
+-    const previous = { version: 3, active: 'executions', focus: 'executions', executionTab: 'Orders',
++    const previous = { version: 3, active: 'executions', focus: 'executions', executionTab: tab,
+       order: ['signals', 'positions', 'executions'], zOrder: ['positions', 'signals', 'executions'],
+       splitX: 0.7, splitY: 0.6, windows: { positions, signals, executions: { ...executions, open: true } } }
+     const restored = restoreFlowLayout(JSON.stringify(previous))
+-    expect(restored).toMatchObject({ ...previous, version: 5,
++    expect(restored).toMatchObject({ ...previous, version: 5, executionTab: expected,
+       windows: { ...previous.windows, manual: { open: false }, wallet: { open: true } },
+       order: ['signals', 'positions', 'wallet', 'executions', 'manual'], zOrder: ['wallet', 'manual', ...previous.zOrder] })
+   })
+-  it('adds Wallet to a saved v4 layout without altering floating bounds, focus, tab or order of existing windows', () => {
++  it.each(savedTabs)('restores v4 with %s mapped to %s while adding Wallet', (tab, expected) => {
+     const { positions, signals, executions, manual } = restoreFlowLayout(null).windows
+     const previous = {
+-      version: 4, active: 'positions', focus: 'positions', executionTab: 'Orders', splitX: 0.65, splitY: 0.46,
++      version: 4, active: 'positions', focus: 'positions', executionTab: tab, splitX: 0.65, splitY: 0.46,
+       order: ['executions', 'manual', 'positions', 'signals'], zOrder: ['signals', 'manual', 'executions', 'positions'],
+       windows: { positions: { ...positions, floating: true, rect: { x: 0.15, y: 0.05, width: 0.65, height: 0.8 } },
+         signals: { ...signals, open: false }, executions: { ...executions, open: true }, manual },
+     }
+     const saved = restoreFlowLayout(JSON.stringify(previous))
+-    expect(saved).toMatchObject({ ...previous, version: 5, windows: { ...previous.windows, wallet: { open: true, floating: true } },
++    expect(saved).toMatchObject({ ...previous, version: 5, executionTab: expected,
++      windows: { ...previous.windows, wallet: { open: true, floating: true } },
+       order: ['executions', 'manual', 'positions', 'wallet', 'signals'], zOrder: ['wallet', ...previous.zOrder] })
+     saved.windows.wallet.open = false
+     expect(restoreFlowLayout(JSON.stringify(saved))).toEqual(saved)
+@@ -164,6 +167,11 @@ describe('Flow layout', () => {
+     saved.windows.positions.open = false
+     saved.order.reverse()
+     expect(restoreFlowLayout(JSON.stringify(saved))).toEqual(saved)
++    for (const [executionTab, expected] of savedTabs) {
++      expect(restoreFlowLayout(JSON.stringify({ ...saved, executionTab }))).toEqual({
++        ...saved, executionTab: expected,
++      })
++    }
+     expect(restoreFlowLayout(JSON.stringify({ ...saved, executionTab: 'unknown' }))).toEqual(
+       restoreFlowLayout(null),
+     )
+diff --git a/src/flow/flowLayout.ts b/src/flow/flowLayout.ts
+index 341af63..2b2465c 100644
+--- a/src/flow/flowLayout.ts
++++ b/src/flow/flowLayout.ts
+@@ -90,6 +90,10 @@ function mergeOrders(saved: WindowLayoutState<PreviousPanel>): V4State {
+ export function restoreFlowLayout(serialized: string | null): FlowState {
+   try {
+     const saved: unknown = JSON.parse(serialized ?? 'null')
++    if (saved && typeof saved === 'object' && 'executionTab' in saved &&
++        (saved.executionTab === 'Signals' || saved.executionTab === 'Trades')) {
++      saved.executionTab = 'Activity'
++    }
+     if (
+       validWindowLayout(saved, flowIds) &&
+       'version' in saved && saved.version === 5 &&
+@@ -127,11 +131,28 @@ export function restoreFlowLayout(serialized: string | null): FlowState {
+   return defaultFlowLayout()
+ }
+ 
+-export function useFlowLayout() {
++/** The authenticated Windows desk has no order ticket. Keep its layout separate. */
++export function useFlowLayout(readOnly = false) {
++  const key = readOnly ? 'syfra.windows.flow-layout.v1' : storageKey
++  function defaults() {
++    const layout = defaultFlowLayout()
++    if (readOnly) {
++      layout.windows.manual.open = false
++      layout.windows.executions.open = true
++      layout.executionTab = 'Activity'
++    }
++    return layout
++  }
+   const { setState, ...layout } = useWindowLayout<FlowPanel, FlowState>(
+-    storageKey,
++    key,
+     () => {
+       try {
++        if (readOnly) {
++          const saved = JSON.parse(localStorage.getItem(key) ?? 'null')
++          return validWindowLayout(saved, flowIds) && !saved.windows.manual.open &&
++            'version' in saved && saved.version === 5 && 'executionTab' in saved && isExecutionTab(saved.executionTab)
++              ? { ...saved, version: 5, executionTab: saved.executionTab } : defaults()
++        }
+         return restoreFlowLayout(
+           localStorage.getItem(storageKey) ??
+             localStorage.getItem('syfra.flow-layout.v4') ??
+@@ -140,10 +161,10 @@ export function useFlowLayout() {
+             localStorage.getItem('syfra.flow-layout.v1'),
+         )
+       } catch {
+-        return defaultFlowLayout()
++        return defaults()
+       }
+     },
+-    defaultFlowLayout,
++    defaults,
+   )
+   return {
+     ...layout,
+diff --git a/src/flow/positions/PositionDetail.tsx b/src/flow/positions/PositionDetail.tsx
+index 1a0b26a..21d7da4 100644
+--- a/src/flow/positions/PositionDetail.tsx
++++ b/src/flow/positions/PositionDetail.tsx
+@@ -40,7 +40,7 @@ export function PositionDetail({
+ }) {
+   const open = p?.status === 'open'
+   const pnl = p ? (open ? p.unrealizedPnl : p.netPnl) : null
+-  const account = execution.account
++  const account = execution.readOnly ? undefined : execution.account
+   const manual = open && projection.mode === 'live' && p.kind === 'strategy' && p.origin === 'manual'
+     ? account?.positionField?.records.find((row) => row.entryId === p.nativeId && row.manualEntryId === row.entryId
+       && row.origin === 'manual' && row.closedAt === null)
+diff --git a/src/flow/signals/server.ts b/src/flow/signals/server.ts
+index 676816f..6f2b4d9 100644
+--- a/src/flow/signals/server.ts
++++ b/src/flow/signals/server.ts
+@@ -108,6 +108,10 @@ interface Cache {
+ }
+ 
+ export function signalTapeReader(root: string, liveDir = resolve(root, 'live')) {
++  return createSignalTapeReader((query) => fromLedger<Page>(root, liveDir, query))
++}
++
++export function createSignalTapeReader(readPage: (query: ListRequest & { checkpoint?: unknown }) => Promise<Page>) {
+   // Each view and historical boundary has its own checkpoint. Keep the two heads
+   // and a bounded number of archive pages across local clients.
+   const heads: Record<SignalListView, Cache> = { detected: { events: [] }, evaluations: { events: [] } }
+@@ -115,7 +119,7 @@ export function signalTapeReader(root: string, liveDir = resolve(root, 'live'))
+   async function read(query: ListRequest, cache: Cache): Promise<SignalTapeSnapshot> {
+     let page: Page
+     try {
+-      page = await fromLedger<Page>(root, liveDir, { ...query, checkpoint: cache.checkpoint })
++      page = await readPage({ ...query, checkpoint: cache.checkpoint })
+     } catch {
+       page = { status: 'unavailable', campaignId: null, heartbeatAt: null, events: [] }
+     }
+diff --git a/src/flow/signals/useSignalTape.ts b/src/flow/signals/useSignalTape.ts
+index 7edba7a..cf4707a 100644
+--- a/src/flow/signals/useSignalTape.ts
++++ b/src/flow/signals/useSignalTape.ts
+@@ -1,5 +1,5 @@
+-import { useEffect, useState } from 'react'
+-import { campaignFetch, useCampaignScope, selectAccountMessage } from '../../research/campaignScope'
++import { useContext, useEffect, useState } from 'react'
++import { campaignFetch, CampaignRequestContext, useCampaignScope, selectAccountMessage } from '../../research/campaignScope'
+ import { setDiagnosticCondition } from '../../diagnostics/client'
+ import type {
+   SignalDestination, SignalDetail, SignalEvent, SignalListView, SignalTapeFeed, SignalTapeSnapshot,
+@@ -12,12 +12,12 @@ const initial: SignalTapeFeed = { snapshot: null, loading: true, error: null }
+ 
+ type ReadResult = { status: number; body: unknown; failure: unknown }
+ 
+-const inFlight = new Map<string, Promise<ReadResult>>()
++const readers = new WeakMap<typeof campaignFetch, Map<string, Promise<ReadResult>>>()
+ 
+-async function fetchSignalData(path: string, scope: string): Promise<ReadResult> {
++async function fetchSignalData(path: string, scope: string, read: typeof campaignFetch): Promise<ReadResult> {
+   let status = 0
+   try {
+-    const response = await campaignFetch(scope, path, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
++    const response = await read(scope, path, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
+     status = response.status
+     return { status, body: await response.json(), failure: response.ok ? null : status }
+   } catch (reason) {
+@@ -26,16 +26,21 @@ async function fetchSignalData(path: string, scope: string): Promise<ReadResult>
+ }
+ 
+ // A reopened window can join the same GET until its body has finished loading.
+-function readSignalData(path: string, scope: string) {
++function readSignalData(path: string, scope: string, read: typeof campaignFetch) {
++  let inFlight = readers.get(read)
++  if (!inFlight) {
++    inFlight = new Map()
++    readers.set(read, inFlight)
++  }
+   const key = scope + ':' + path
+   const existing = inFlight.get(key)
+   if (existing) return existing
+-  const request = fetchSignalData(path, scope).finally(() => inFlight.delete(key))
++  const request = fetchSignalData(path, scope, read).finally(() => inFlight.delete(key))
+   inFlight.set(key, request)
+   return request
+ }
+ 
+-export function pollSignals(path: string, receive: (result: ReadResult) => void, scope = 'paper') {
++export function pollSignals(path: string, receive: (result: ReadResult) => void, scope = 'paper', request: typeof campaignFetch = campaignFetch) {
+   let subscribed = true
+   let timer: number | undefined
+   let pending = false
+@@ -44,7 +49,7 @@ export function pollSignals(path: string, receive: (result: ReadResult) => void,
+     window.clearTimeout(timer)
+     if (pending || document.hidden || !subscribed) return
+     pending = true
+-    const result = await readSignalData(path, scope)
++    const result = await readSignalData(path, scope, request)
+     pending = false
+     if (!subscribed) return
+     receive(result)
+@@ -79,6 +84,7 @@ export function useSignalTape(
+   campaignId: string | null = null,
+ ): SignalTapeFeed {
+   const scope = useCampaignScope()
++  const request = useContext(CampaignRequestContext)
+   const params = new URLSearchParams({ view })
+   if (cursor) {
+     params.set('cursor', cursor)
+@@ -95,8 +101,8 @@ export function useSignalTape(
+         path,
+         feed: applySignalSnapshot(old.path === path ? old.feed : initial, page),
+       }))
+-    }, scope)
+-  }, [visible, path, scope])
++    }, scope, request)
++  }, [visible, path, request, scope])
+   if (!scope) return { snapshot: null, loading: false, error: selectAccountMessage }
+   return state.path === path ? state.feed : initial
+ }
+@@ -116,6 +122,7 @@ export function useSignalDetail(
+   destination: SignalDestination,
+ ): DetailFeed {
+   const scope = useCampaignScope()
++  const request = useContext(CampaignRequestContext)
+   const params = row && campaignId && destination.id ? new URLSearchParams({
+     campaign: campaignId, symbol: row.symbol, barEnd: String(row.barEnd), entryKey: row.entryKey,
+     id: row.id, venue: destination.venue, account: destination.id,
+@@ -145,8 +152,8 @@ export function useSignalDetail(
+               error: missing ? 'A avaliação já não está disponível nesta campanha.' : 'Falha ao consultar o resultado da execução.',
+             },
+       }))
+-    }, scope)
+-  }, [visible, path, scope, campaignId, receipt, id])
++    }, scope, request)
++  }, [visible, path, request, scope, campaignId, receipt, id])
+ 
+   if (!scope || !path) return { detail: null, loading: false, error: null }
+   return state.path === path ? state.feed : initialDetail
+diff --git a/src/flow/wallet/Wallet.tsx b/src/flow/wallet/Wallet.tsx
+index c262853..6cc0ada 100644
+--- a/src/flow/wallet/Wallet.tsx
++++ b/src/flow/wallet/Wallet.tsx
+@@ -12,10 +12,19 @@ type Props = {
+   telemetry: WalletTelemetry
+   impacts: readonly WalletImpact[]
+   active: boolean
++  showPaper?: boolean
+ }
+ 
+ const layoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect
+ const emptyImpacts: readonly WalletImpact[] = []
++const paperMetricTitles: Record<keyof Omit<WalletTelemetry, 'equity'>, string> = {
++  available: 'Available margin reported by the Paper wallet.',
++  margin: 'Margin reserved in the Paper wallet.',
++  pnlTotal: 'Cumulative realized PnL in the Paper ledger.',
++  pnl24h: 'Equity change since the recorded wallet balance 24 hours before this snapshot (5-minute samples).',
++  pnlMonitor: 'The Paper wallet does not publish this daily breakdown.',
++  pnlManual: 'The Paper wallet does not publish this daily breakdown.',
++}
+ const metrics = [
+   ['available', 'Available', 'Available balance reported by the selected exchange account.'],
+   ['margin', 'Margin', 'Initial margin of open positions, counted once per net venue position.'],
+@@ -26,7 +35,7 @@ const metrics = [
+ ] as const
+ 
+ export const Wallet = memo(function Wallet(props: Props) {
+-  if (props.projection.mode !== 'live') {
++  if (props.projection.mode !== 'live' && !props.showPaper) {
+     return <section className="wt-window wt-empty" aria-label="Wallet net telemetry">
+       Select a live account to view wallet telemetry.
+     </section>
+@@ -40,7 +49,7 @@ function LiveWallet({ projection, telemetry, impacts, active }: Props) {
+   const renderer = useRef<WalletRenderer | null>(null)
+   const [canvasFailed, setCanvasFailed] = useState(false)
+   const stale = projection.sync !== 'ready'
+-  const status = { ready: 'Live', stale: 'Stale', disconnected: 'Offline', loading: 'Syncing' }[projection.sync]
++  const status = { ready: projection.mode === 'paper' ? 'Paper' : 'Live', stale: 'Stale', disconnected: 'Offline', loading: 'Syncing' }[projection.sync]
+   // The renderer owns this text between snapshots, including during the brief settlement tween.
+   const initial = useRef(walletAmount(telemetry.equity))
+ 
+@@ -85,10 +94,10 @@ function LiveWallet({ projection, telemetry, impacts, active }: Props) {
+           {canvasFailed && <span className="wt-canvas-error">Wallet visualization unavailable</span>}
+         </div>
+       </div>
+-      <dl className="wt-metrics" aria-label="Wallet balances and realized PnL, USDT">
++      <dl className="wt-metrics" aria-label="Wallet balances and PnL, USDT">
+         {metrics.map(([key, label, title]) => {
+           const pnl = key.startsWith('pnl')
+-          return <div key={key} title={title}><dt>{label}</dt>
++          return <div key={key} title={projection.mode === 'live' ? title : paperMetricTitles[key]}><dt>{label}</dt>
+             <dd data-direction={pnl ? direction(telemetry[key]) : undefined}>
+               {pnl ? signedPnl(telemetry[key]) : walletAmount(telemetry[key])}
+             </dd></div>
+diff --git a/src/flow/wallet/WalletPane.tsx b/src/flow/wallet/WalletPane.tsx
+index b269e14..841357a 100644
+--- a/src/flow/wallet/WalletPane.tsx
++++ b/src/flow/wallet/WalletPane.tsx
+@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+ import type { LiveAccount } from '../../execution/contracts'
+ import type { PositionObservation } from '../positions/observation'
+ import type { PositionNodeSource } from '../positions/visual/fieldRenderer'
++import type { WalletTelemetry } from './telemetry'
+ import { projectWallet } from './telemetry'
+ import { newWalletClosures, WALLET_FLIGHT_MS } from './impacts'
+ import { WalletTransfers, type Transfer } from './WalletTransfers'
+@@ -14,14 +15,15 @@ interface Props {
+   account: LiveAccount | undefined
+   active: boolean
+   nodeSource: PositionNodeSource
++  paperTelemetry?: WalletTelemetry
+ }
+ 
+ /** Mounted per account. Operational snapshots keep updating in the shell when
+  * either window closes. Only the short-lived visual transfers belong here. */
+-export function WalletPane({ observation, account, active, nodeSource }: Props) {
++export function WalletPane({ observation, account, active, nodeSource, paperTelemetry }: Props) {
+   const { projection, closes, baseline, seen } = observation
+   const observed = useMemo(() => ({ projection, closes, baseline, seen }), [projection, closes, baseline, seen])
+-  const telemetry = useMemo(() => projectWallet(account, projection), [account, projection])
++  const telemetry = useMemo(() => paperTelemetry ?? projectWallet(account, projection), [paperTelemetry, account, projection])
+   const host = useRef<HTMLDivElement>(null)
+   const prior = useRef<typeof observed | null>(null)
+   const [frame, setFrame] = useState(() => ({ projection, telemetry, transfers: [] as Transfer[] }))
+@@ -32,7 +34,7 @@ export function WalletPane({ observation, account, active, nodeSource }: Props)
+     const visible = active && !document.hidden && projection.sync === 'ready'
+     const previous = prior.current
+     prior.current = visible ? observed : null
+-    const canTravel = visible && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
++    const canTravel = visible && (projection.mode === 'live' || !!paperTelemetry) && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+     const closures = canTravel ? newWalletClosures(previous, observed) : []
+     const box = closures.length ? target.current?.getBoundingClientRect() : null
+     const spacing = Math.min(160, 480 / Math.max(1, closures.length - 1))
+@@ -49,7 +51,7 @@ export function WalletPane({ observation, account, active, nodeSource }: Props)
+       if (old.projection === projection && old.telemetry === telemetry && old.transfers === transfers) return old
+       return { projection, telemetry, transfers }
+     })
+-  }, [observed, projection, telemetry, active, nodeSource])
++  }, [observed, projection, telemetry, paperTelemetry, active, nodeSource])
+ 
+   useLayoutEffect(() => {
+     function suspend() {
+@@ -73,8 +75,8 @@ export function WalletPane({ observation, account, active, nodeSource }: Props)
+   }, [frame.transfers])
+ 
+   return <div ref={host} style={{ display: 'contents' }}>
+-    <Wallet projection={frame.projection} telemetry={frame.telemetry} impacts={frame.transfers} active={active} />
+-    {active && projection.mode === 'live' && projection.positions.some(p => p.status === 'open') &&
++    <Wallet showPaper={Boolean(paperTelemetry)} projection={frame.projection} telemetry={frame.telemetry} impacts={frame.transfers} active={active} />
++    {active && (projection.mode === 'live' || paperTelemetry) && projection.positions.some(p => p.status === 'open') &&
+       <WalletMagnet host={host} nodeSource={nodeSource} positions={projection.positions} stale={projection.sync !== 'ready'} />}
+     {active && target.current && frame.transfers.length > 0 && <WalletTransfers transfers={frame.transfers} target={target.current} />}
+   </div>
+diff --git a/src/flow/wallet/impacts.ts b/src/flow/wallet/impacts.ts
+index f4351d3..106793a 100644
+--- a/src/flow/wallet/impacts.ts
++++ b/src/flow/wallet/impacts.ts
+@@ -17,7 +17,7 @@ type ObservedBook = Omit<PositionObservation, 'notices'>
+  * mount/reconnect is a baseline, even if it already contains closed positions. */
+ export function newWalletClosures(previous: ObservedBook | null, current: ObservedBook) {
+   const { projection } = current
+-  if (!previous || projection.mode !== 'live' || projection.sync !== 'ready' ||
++  if (!previous || projection.sync !== 'ready' ||
+       previous.baseline === null || current.baseline === null ||
+       previous.projection.scope !== projection.scope || !current.closes.length || current.closes === previous.closes) return []
+ 
+diff --git a/src/flow/wallet/telemetry.test.ts b/src/flow/wallet/telemetry.test.ts
+index a694e81..d63d393 100644
+--- a/src/flow/wallet/telemetry.test.ts
++++ b/src/flow/wallet/telemetry.test.ts
+@@ -3,7 +3,8 @@ import type { LiveAccount } from '../../execution/contracts'
+ import type { ExecutionFeed } from '../../execution/useExecution'
+ import type { PaperFeed } from '../../strategies/data/usePaperPortfolio'
+ import { projectPositions } from '../positions/projection'
+-import { projectWallet } from './telemetry'
++import { normalizePortfolio } from '../../strategies/data/portfolio'
++import { projectPaperWallet, projectWallet } from './telemetry'
+ 
+ const account: LiveAccount = {
+   venue: 'bybit', id: 'desk', environment: 'testnet', alias: 'Desk', mode: 'observe',
+@@ -41,3 +42,22 @@ describe('wallet telemetry', () => {
+     expect(projectWallet(account, { ...positions, mode: 'paper' }).equity).toBeNull()
+   })
+ })
++
++it('uses only a covered 24h Paper equity baseline and preserves unavailable origin metrics', () => {
++  const p = normalizePortfolio({
++    mode: 'paper', wallet_id: 'one', heartbeat_at: '2026-12-03T16:03:00Z', equity_usdt: 105,
++    realized_pnl_usdt: 1.3, available_margin_usdt: 83, reserved_margin_usdt: 22,
++    equity_history: [
++      {time: '2026-12-02T15:55:00Z', equity: 110},
++      {time: '2026-12-02T16:00:00Z', equity: 100},
++      {time: '2026-12-02T16:05:00Z', equity: 104},
++    ],
++  })
++  expect(projectPaperWallet(p)).toEqual({
++    equity: 105, available: 83, margin: 22, pnlTotal: 1.3, pnl24h: 5, pnlMonitor: null, pnlManual: null,
++  })
++  expect(projectPaperWallet({...p, equity: 100}).pnl24h).toBe(0)
++  expect(projectPaperWallet({...p, history: p.history!.slice(0, 1)}).pnl24h).toBeNull()
++  expect(projectPaperWallet({...p, history: p.history!.slice(-1)}).pnl24h).toBeNull()
++  expect(projectPaperWallet(null).equity).toBeNull()
++})
+diff --git a/src/flow/wallet/telemetry.ts b/src/flow/wallet/telemetry.ts
+index 77b7e38..ed6b38e 100644
+--- a/src/flow/wallet/telemetry.ts
++++ b/src/flow/wallet/telemetry.ts
+@@ -1,4 +1,5 @@
+ import type { LiveAccount } from '../../execution/contracts'
++import type { PaperPortfolio } from '../../strategies/data/portfolio'
+ import { metric } from '../../strategies/data/values'
+ import type { PositionProjection } from '../positions/types'
+ 
+@@ -40,3 +41,27 @@ export function projectWallet(account: LiveAccount | undefined, positions: Posit
+     pnlManual: metric(account.walletDay?.manual),
+   }
+ }
++
++/** The Paper snapshot's history is recorded on a five-minute cadence within this wallet. */
++export function projectPaperWallet(portfolio: PaperPortfolio | null): WalletTelemetry {
++  if (!portfolio?.heartbeatAt) return unavailable
++  const dayStart = Date.parse(portfolio.heartbeatAt) - 86400_000
++  let baseline: number | null = null
++  let closest = -Infinity
++  for (const point of portfolio.history ?? []) {
++    const time = Date.parse(point.time)
++    if (point.equity !== null && time <= dayStart && time >= dayStart - 300_000 && time >= closest) {
++      baseline = point.equity
++      closest = time
++    }
++  }
++  return {
++    equity: portfolio.equity,
++    available: portfolio.availableMargin,
++    margin: portfolio.reservedMargin,
++    pnlTotal: portfolio.realized,
++    pnl24h: baseline !== null && portfolio.equity !== null ? metric(portfolio.equity - baseline) : null,
++    pnlMonitor: null,
++    pnlManual: null,
++  }
++}
+diff --git a/src/research/ResearchEditor.tsx b/src/research/ResearchEditor.tsx
+index b606ecb..1cabbc3 100644
+--- a/src/research/ResearchEditor.tsx
++++ b/src/research/ResearchEditor.tsx
+@@ -64,7 +64,9 @@ export function ResearchEditor({
+       ? 'Destino do pedido'
+       : 'Seleção original'
+   const answer = !writing && !saved && record?.status === 'clarification' && !s.ticket?.unconfirmed
+-  const example = target?.venue === 'paper' ? paperResearchExample(target.accountId) : researchExample
++  const [exampleTimeframe, setExampleTimeframe] = useState<'15m' | '2h'>('15m')
++  const paper = target?.venue === 'paper'
++  const example = paper ? paperResearchExample(target.accountId, exampleTimeframe) : researchExample
+   const retry =
+     !writing &&
+     (s.ticket?.unconfirmed || canRetryResearch(record?.status))
+@@ -275,7 +277,17 @@ export function ResearchEditor({
+             </button>
+           )}
+           {editing && <small>Enter envia · Shift+Enter quebra linha</small>}
+-          {writing && !s.draft && (
++          {writing && paper && (
++            <label>
++              Candles do exemplo{' '}
++              <select value={exampleTimeframe}
++                onChange={event => setExampleTimeframe(event.currentTarget.value === '2h' ? '2h' : '15m')}>
++                <option value="15m">15m</option>
++                <option value="2h">2h</option>
++              </select>
++            </label>
++          )}
++          {writing && (paper || !s.draft) && (
+             <button
+               type="button"
+               className="worker-link"
+@@ -284,7 +296,7 @@ export function ResearchEditor({
+                 area.current?.focus()
+               }}
+             >
+-              Usar exemplo
++              {s.draft ? 'Substituir pelo exemplo' : 'Usar exemplo'}
+             </button>
+           )}
+         </div>
+diff --git a/src/research/ResearchReceipt.tsx b/src/research/ResearchReceipt.tsx
+index 1ff058f..ae93b7d 100644
+--- a/src/research/ResearchReceipt.tsx
++++ b/src/research/ResearchReceipt.tsx
+@@ -35,7 +35,7 @@ function Profile({ record }: { record: ResearchRequest }) {
+     ] : []),
+     ...(p.maxPositions !== undefined ? [['maxPositions', 'Posições simultâneas', String(p.maxPositions)]] : []),
+     ['zoneSource', 'Fonte', 'Pivôs de preço'],
+-    ['timeframe', 'Série', '15m · LAST'],
++    ['timeframe', 'Série', (p.timeframe ?? '15m') + ' · LAST'],
+     [
+       'entryRule',
+       'Entrada',
+diff --git a/src/research/campaignScope.ts b/src/research/campaignScope.ts
+index 56b927f..5e35130 100644
+--- a/src/research/campaignScope.ts
++++ b/src/research/campaignScope.ts
+@@ -8,6 +8,7 @@ export function campaignScope(target: ResearchTarget): string | null {
+   return [target.venue, target.environment, target.accountId].join('/')
+ }
+ 
++export const CampaignRequestContext = createContext<typeof campaignFetch>(campaignFetch)
+ export const CampaignScopeContext = createContext<string | null>('paper')
+ export const useCampaignScope = () => useContext(CampaignScopeContext)
+ export const selectAccountMessage = 'Selecione uma conta live em Settings para consultar sua campanha.'
+diff --git a/src/research/contract.ts b/src/research/contract.ts
+index beab419..cdca67c 100644
+--- a/src/research/contract.ts
++++ b/src/research/contract.ts
+@@ -16,6 +16,7 @@ export interface PaperExecution {
+ }
+ 
+ export interface ResearchProfile {
++  timeframe?: '15m' | '2h'
+   intent: 'start_research_and_paper'
+   preset: 'zustmme.bybit.pivot_sweep.v5'
+   venue: 'bybit_linear'
+diff --git a/src/research/example.test.ts b/src/research/example.test.ts
+new file mode 100644
+index 0000000..d874cce
+--- /dev/null
++++ b/src/research/example.test.ts
+@@ -0,0 +1,13 @@
++import { expect, it } from 'vitest'
++import { paperResearchExample } from './example'
++
++it('changes only the signal candle duration in the selected Paper wallet example', () => {
++  const legacy = paperResearchExample('00-paper-wallet')
++  const twoHours = paperResearchExample('00-paper-wallet', '2h')
++  expect(legacy).toBe(paperResearchExample('00-paper-wallet', '15m'))
++  expect(twoHours).toContain('candles fechados de 2 horas')
++  expect(twoHours).not.toContain('15 minutos')
++  expect(twoHours).toContain('até 120 segundos após o fechamento')
++  expect(twoHours).toContain('carteira paper 00-paper-wallet')
++  expect(twoHours.replace('2 horas', '15 minutos')).toBe(legacy)
++})
+diff --git a/src/research/example.ts b/src/research/example.ts
+index ae58c73..38b24b0 100644
+--- a/src/research/example.ts
++++ b/src/research/example.ts
+@@ -1,3 +1,5 @@
++import type { ResearchProfile } from './contract'
++
+ export const researchExample = `Use 1.000 USDT de capital inicial.
+ Use periodo de 60 dias.
+ Teste todos os perpétuos cripto da Bybit Linear liquidados em USDT.
+@@ -13,8 +15,9 @@ Aprove para o Monitor as estratégias com profit factor líquido > 1,20 e drawdo
+ 
+ Use 3 núcleos de CPU no Factory.`
+ 
+-export function paperResearchExample(walletId: string | null) {
+-  return `Use o motor do AlgoMaker com o Liquidity Sweep da QuantInsight como único sinal de entrada. Analise candles fechados de 15 minutos de todos os perpétuos cripto da Bybit Linear liquidados em USDT.
++export function paperResearchExample(walletId: string | null, timeframe: ResearchProfile['timeframe'] = '15m') {
++  const duration = timeframe === '2h' ? '2 horas' : '15 minutos'
++  return `Use o motor do AlgoMaker com o Liquidity Sweep da QuantInsight como único sinal de entrada. Analise candles fechados de ${duration} de todos os perpétuos cripto da Bybit Linear liquidados em USDT.
+ 
+ Para compra, exija mínima abaixo da borda inferior e fechamento acima da borda superior da mesma zona. Para venda, exija máxima acima da borda superior e fechamento abaixo da borda inferior.
+ 
+diff --git a/src/research/session.test.ts b/src/research/session.test.ts
+index a2f1498..6d29ba7 100644
+--- a/src/research/session.test.ts
++++ b/src/research/session.test.ts
+@@ -205,6 +205,12 @@ describe('console research request', () => {
+       paperExecution: { entryMode: 'chase_once', exitMode: 'chase_continuous', leverage: 10, maxSpreadBps: 15 } }
+     const target = { venue: 'paper', accountId: '00-paper-wallet' }
+     expect(isRecord({ ...record, target, profile: paper })).toBe(true)
++    const twoHour = { ...record, target, profile: { ...paper, timeframe: '2h' }, explicitFields: ['timeframe'] }
++    expect(isRecord(twoHour)).toBe(true)
++    expect(isRecord({ ...twoHour, profile: { ...paper, timeframe: '2m' } })).toBe(false)
++    const session = { ticket: { ...saved, record: twoHour }, execution: {} } as unknown as ResearchSession
++    expect(renderToStaticMarkup(createElement(ResearchReceipt, { session, workers: {} as WorkerControls, paper: null })))
++      .toContain('2h · LAST')
+     for (const stopMode of ['market', 'limit_gtc', 'chase_once', 'chase_continuous']) {
+       expect(isRecord({ ...record, target, profile: { ...paper, paperExecution: { ...paper.paperExecution, stopMode } } })).toBe(true)
+     }
+diff --git a/src/research/session.ts b/src/research/session.ts
+index f8d56de..bac249b 100644
+--- a/src/research/session.ts
++++ b/src/research/session.ts
+@@ -130,6 +130,7 @@ export function isRecord(value: unknown): value is ResearchRequest {
+         r.profile.maxDrawdownPctInclusive,
+       ].every(Number.isFinite) ||
+       (r.profile.drawdownComparison !== undefined && !['lt', 'lte'].includes(r.profile.drawdownComparison)) ||
++      (r.profile.timeframe !== undefined && !['15m', '2h'].includes(r.profile.timeframe)) ||
+       (r.profile.exitMode !== undefined && r.profile.exitMode !== 'sweep_wick_3r') ||
+       (r.profile.paperExecution !== undefined &&
+         (r.target?.venue !== 'paper' || !validPaperExecution(r.profile.paperExecution))) ||
+diff --git a/src/shell/App.tsx b/src/shell/App.tsx
+index 29212e1..fc5f8e6 100644
+--- a/src/shell/App.tsx
++++ b/src/shell/App.tsx
+@@ -73,6 +73,7 @@ function AccountWorkspace({ execution, utility, setUtility, transferredDraft, sw
+ }) {
+   const { desktop, navigate, openResearchActions, setOpenResearchActions } = useDesktopNavigation()
+   const market = useWorkspace('market')
++  const operatorMode = typeof document === 'undefined' ? null : document.querySelector<HTMLMetaElement>('meta[name="syfra-windows-research"]')?.content
+   const flow = useFlowLayout()
+   const macro = useWorkspace('macro')
+   const system = useWorkspace('system')
+@@ -349,6 +350,11 @@ function AccountWorkspace({ execution, utility, setUtility, transferredDraft, sw
+         </main>
+       ) : inFlow ? (
+         <main className="desk" aria-label={desktopTitles.flow}>
++          {operatorMode && <aside className="windows-flow-access">
++            {operatorMode === 'installed'
++              ? <a href="syfra-windows://flow">Abrir 3:flow da conta selecionada</a>
++              : <span>Para ver a campanha, selecione <b>Abrir 3:flow</b> no syfra.exe.</span>}
++          </aside>}
+           <FlowWindows layout={flow} onLauncher={openLauncher}
+             manualDestination={manualDestination(execution.view.venue, execution.account)}>
+             {(id) =>
+diff --git a/src/shell/CommandBar.tsx b/src/shell/CommandBar.tsx
+index 076593f..0016c10 100644
+--- a/src/shell/CommandBar.tsx
++++ b/src/shell/CommandBar.tsx
+@@ -108,7 +108,30 @@ export function CommandBar({
+   function searchHistory() {
+     showSuggestions('', true)
+   }
++  const desktopResearch = typeof document === 'undefined' ? undefined : document.querySelector<HTMLMetaElement>('meta[name="syfra-windows-research"]')?.content
++  const desktopDraft = desktopResearch ? researchText(value) : null
++  async function copyDesktopDraft() {
++    if (!desktopDraft) return
++    try {
++      await navigator.clipboard.writeText(desktopDraft)
++      setFeedback('Tese copiada. Cole no editor de /pesquisa.')
++    } catch {
++      inputRef.current?.focus()
++      inputRef.current?.setSelectionRange(value.length - desktopDraft.length, value.length)
++      setFeedback('Tese selecionada. Use Ctrl+C.')
++    }
++  }
+   function openResearch(body: string) {
++    if (desktopResearch) {
++      setSearching(false)
++      setDismissed(true)
++      setValue(body ? '/pesquisa ' + body : '')
++      if (desktopResearch === 'installed') window.location.assign('syfra-windows://pesquisa')
++      setFeedback(desktopResearch === 'installed'
++        ? 'Abrindo /pesquisa no syfra.exe.'
++        : 'Abra /pesquisa no syfra.exe para escrever ou colar a tese.')
++      return
++    }
+     setFeedback('')
+     setSearching(false)
+     setDismissed(true)
+@@ -279,13 +302,16 @@ export function CommandBar({
+             )
+             if (body !== null) {
+               event.preventDefault()
+-              openResearch(body)
++              if (desktopResearch) {
++                setValue(body ? '/pesquisa ' + body : '/pesquisa')
++                setDismissed(true)
++              } else openResearch(body)
+             }
+           }}
+           onChange={(e) => {
+             const command = e.target.value
+             const body = researchText(command)
+-            if (body !== null && command.trimStart().length > '/pesquisa'.length) {
++            if (!desktopResearch && body !== null && command.trimStart().length > '/pesquisa'.length) {
+               openResearch(body)
+               return
+             }
+@@ -332,7 +358,12 @@ export function CommandBar({
+             }
+           }}
+         />
+-        <span className="sr-only" role="status">
++        {desktopDraft && (
++          <button type="button" className="launcher-trigger" onClick={() => void copyDesktopDraft()}>
++            Copiar tese
++          </button>
++        )}
++        <span className={desktopResearch && desktopDraft && feedback ? 'desktop-command-feedback' : 'sr-only'} role="status">
+           {feedback}
+         </span>
+         {(matches.length > 0 || searching) && focused && (
+diff --git a/src/strategies/PaperPortfolio.tsx b/src/strategies/PaperPortfolio.tsx
+index 4c9f6df..3d3d887 100644
+--- a/src/strategies/PaperPortfolio.tsx
++++ b/src/strategies/PaperPortfolio.tsx
+@@ -1,6 +1,8 @@
+ import type { ReactNode } from 'react'
+ import { FiClock } from 'react-icons/fi'
+-import type { PaperExecutionTab } from '../execution/tabs'
++import type { ExecutionTab } from '../execution/tabs'
++import { ExecutionTable } from '../execution/ExecutionTable'
++import { paperActivity } from './data/paperActivity'
+ import { paperOrderLabel } from '../execution/paperOrderModes'
+ import type { PaperPortfolio, PaperSignal, SignalReceipt } from './data/portfolio'
+ import type { PaperFeed } from './data/usePaperPortfolio'
+@@ -112,13 +114,61 @@ function RecordRow({
+     </details>
+   )
+ }
++function PaperActivity({ p }: { p: PaperPortfolio }) {
++  const rows = paperActivity(p)
++  const empty = rows === null ? 'Activity unavailable.' : 'No activity in the published snapshot.'
++  return (
++    <>
++      <ExecutionTable headers={['UTC', 'Contract', 'Result', 'Strategy', 'Order / receipt']}
++        empty={rows?.length ? undefined : empty}>
++        {rows?.map((row) => (
++          <tr key={row.id}>
++            <td>{when(row.time)}</td><td>{row.symbol ?? '—'}</td><td>{row.result}</td>
++            <td>{row.strategyId ?? '—'}</td><td>{row.reference ?? '—'}</td>
++          </tr>
++        ))}
++      </ExecutionTable>
++      {!!p.trades?.length && (
++        <details className="pp-trade-history">
++          <summary>Closed trades · {p.trades.length}</summary>
++          {p.trades.map((r) => (
++            <RecordRow
++              key={JSON.stringify([r.campaignId, r.strategyId, r.symbol, r.openedAt])}
++              row={r}
++              tag={value(r.pnl, 'USDT')}
++            >
++              <DataList
++                fields={[
++                  ['Opened', when(r.openedAt)],
++                  ['Closed', when(r.closedAt)],
++                  ['Quantity', value(r.quantity)],
++                  ['Entry price', value(r.entryPrice, 'USDT')],
++                  ['Exit price', value(r.exitPrice, 'USDT')],
++                  ['Fees', value(r.fees, 'USDT')],
++                  ['Funding', value(r.funding, 'USDT')],
++                  [
++                    'Funding pending',
++                    r.fundingPending === null ? null : r.fundingPending ? 'Yes' : 'No',
++                  ],
++                  ['Net P&L', value(r.pnl, 'USDT')],
++                ]}
++              />
++            </RecordRow>
++          ))}
++        </details>
++      )}
++    </>
++  )
++}
++
+ function Records({
+   p,
+   active,
+ }: {
+   p: PaperPortfolio
+-  active: PaperExecutionTab
++  active: ExecutionTab
+ }) {
++  if (active === 'Activity') return <PaperActivity p={p} />
+   // The Monitor stores funding postings alongside simulated trade fills in its ledger.
+   const fills =
+     active === 'Fills' || active === 'Funding'
+@@ -128,8 +178,6 @@ function Records({
+     Orders: p.orders,
+     Fills: fills,
+     Funding: fills,
+-    Trades: p.trades,
+-    Signals: p.signals,
+   }[active]
+   if (!rows?.length)
+     return (
+@@ -149,6 +197,7 @@ function Records({
+             ['Created', when(order.createdAt)],
+             ['Updated', when(order.updatedAt)],
+             ['Quantity', value(order.quantity)],
++            ...(order.filledQuantity != null ? [['Filled quantity', value(order.filledQuantity)] as [string, string]] : []),
+             ['Trigger', value(order.triggerPrice, 'USDT')],
+             ['Limit', value(order.limitPrice, 'USDT')],
+             ['Fill', value(order.fillPrice, 'USDT')],
+@@ -177,41 +226,6 @@ function Records({
+           />
+         </RecordRow>
+       ))
+-    case 'Trades':
+-      return p.trades?.map((r) => (
+-        <RecordRow
+-          key={JSON.stringify([r.campaignId, r.strategyId, r.symbol, r.openedAt])}
+-          row={r}
+-          tag={value(r.pnl, 'USDT')}
+-        >
+-          <DataList
+-            fields={[
+-              ['Opened', when(r.openedAt)],
+-              ['Closed', when(r.closedAt)],
+-              ['Quantity', value(r.quantity)],
+-              ['Entry price', value(r.entryPrice, 'USDT')],
+-              ['Exit price', value(r.exitPrice, 'USDT')],
+-              ['Fees', value(r.fees, 'USDT')],
+-              ['Funding', value(r.funding, 'USDT')],
+-              [
+-                'Funding pending',
+-                r.fundingPending === null ? null : r.fundingPending ? 'Yes' : 'No',
+-              ],
+-              ['Net P&L', value(r.pnl, 'USDT')],
+-            ]}
+-          />
+-        </RecordRow>
+-      ))
+-    case 'Signals':
+-      return p.signals?.map((r) => (
+-        <RecordRow
+-          key={JSON.stringify([r.campaignId, r.strategyId, r.symbol, r.time, r.entryReceiptId])}
+-          row={r}
+-          tag={r.side ?? 'No signal'}
+-        >
+-          <SignalDetail signal={r} />
+-        </RecordRow>
+-      ))
+   }
+ }
+ 
+@@ -221,7 +235,7 @@ export function PortfolioPanel({
+   children,
+ }: {
+   paper: PaperFeed
+-  active: PaperExecutionTab
++  active: ExecutionTab
+   children: ReactNode
+ }) {
+   const p = paper.portfolio
+@@ -251,7 +265,7 @@ export function PortfolioPanel({
+           <span>Available · {value(p.availableMargin, 'USDT')}</span>
+           <span>Committed margin · {value(p.reservedMargin, 'USDT')}</span>
+         </div>}
+-      <div className="pp-content">
++      <div className={active === 'Activity' ? undefined : 'pp-content'}>
+         {paper.error && (
+           <p className="pp-error" role="status">
+             {paper.error}
+diff --git a/src/strategies/control/CampaignActions.tsx b/src/strategies/control/CampaignActions.tsx
+index b185476..204bb3f 100644
+--- a/src/strategies/control/CampaignActions.tsx
++++ b/src/strategies/control/CampaignActions.tsx
+@@ -7,6 +7,7 @@ import type { PaperPortfolio } from '../data/portfolio'
+ import type { PaperWallets } from '../../execution/contracts'
+ import { venueName } from '../../execution/presentation'
+ import { campaignStart } from './campaignStart'
++import { MonitorControls } from './MonitorControls'
+ import { workerSummary } from './workerSummary'
+ import './control.css'
+ 
+@@ -73,6 +74,9 @@ function WorkerControls({ workers, research }: { workers: WorkerState; research:
+           <FiRotateCcw /> Reset Factory
+         </button>
+       </div>
++      {!reset && status?.campaignId && <MonitorControls
++        key={[venue, execution.account?.id, status.campaignId, status.revision].join('/')}
++        workers={workers} disabled={disabled} selectedWallet={live ? undefined : execution.status?.paper?.activeWalletId ?? null} />}
+       {status && confirmResetAt === status.revision && (
+         <div className="worker-period" role="group" aria-label="Confirmar reset do Factory">
+           <p>Encerrar a mineração e as novas entradas desta campanha? O histórico e a gestão das posições abertas serão preservados.</p>
+diff --git a/src/strategies/control/MonitorControls.tsx b/src/strategies/control/MonitorControls.tsx
+new file mode 100644
+index 0000000..6d3aff6
+--- /dev/null
++++ b/src/strategies/control/MonitorControls.tsx
+@@ -0,0 +1,107 @@
++import { useState } from 'react'
++import { FiPause, FiPlay, FiSliders } from 'react-icons/fi'
++import type { WorkerControls } from '../../research/useResearch'
++import { describeLeg, isMonitorLeg, monitorOrderLabels, type MonitorLeg, type MonitorOrderMode } from './monitorMethods'
++
++type LegDraft = { mode: MonitorOrderMode | ''; expiry: string; attempts: string }
++
++function draftOf(leg?: MonitorLeg): LegDraft {
++  return {
++    mode: leg?.mode ?? '',
++    expiry: leg && 'expirySeconds' in leg ? String(leg.expirySeconds) : '',
++    attempts: leg && 'maxAttempts' in leg ? String(leg.maxAttempts) : '',
++  }
++}
++
++function readLeg({ mode, expiry, attempts }: LegDraft): MonitorLeg | null {
++  let leg
++  if (mode === 'chase_continuous')
++    leg = { mode, expirySeconds: Number(expiry), maxAttempts: Number(attempts) }
++  else if (mode === 'chase_once') leg = { mode, expirySeconds: Number(expiry) }
++  else leg = { mode }
++  return isMonitorLeg(leg) ? leg : null
++}
++
++function LegFields({ name, leg, onChange, disableMarket }: {
++  disableMarket?: boolean
++  name: string
++  leg: LegDraft
++  onChange: (leg: LegDraft) => void
++}) {
++  const chase = leg.mode === 'chase_once' || leg.mode === 'chase_continuous'
++  return <fieldset className="monitor-leg">
++    <legend>{name}</legend>
++    <label>Método
++      <select value={leg.mode} onChange={event => onChange({ ...leg, mode: event.target.value as LegDraft['mode'] })}>
++        <option value="">Selecionar método…</option>
++        {Object.entries(monitorOrderLabels).map(([mode, label]) => <option key={mode} value={mode} disabled={disableMarket && mode === 'market'}>{label}</option>)}
++      </select>
++    </label>
++    {leg.mode === 'chase_continuous' && <label>Máximo de reajustes
++      <input required type="number" min="1" step="1" value={leg.attempts}
++        onChange={event => onChange({ ...leg, attempts: event.target.value })} />
++    </label>}
++    {chase && <label>Espera após o último reajuste (s)
++      <input required type="number" min="1" step="1" value={leg.expiry}
++        onChange={event => onChange({ ...leg, expiry: event.target.value })} />
++    </label>}
++  </fieldset>
++}
++
++export function MonitorControls({ workers, disabled, selectedWallet }: {
++  workers: WorkerControls
++  disabled: boolean
++  selectedWallet?: string | null
++}) {
++  const { status, request } = workers
++  const [edit, setEdit] = useState(false)
++  const policy = status?.monitorExecution
++  const [entry, setEntry] = useState(() => draftOf(policy?.entry))
++  const [exit, setExit] = useState(() => draftOf(policy?.exit))
++  if (!status?.campaignId || !status.available) return null
++  const campaignId = status.campaignId
++  const paused = status.monitorPaused === true
++  const walletMatches = selectedWallet === undefined ||
++    Boolean(status.paperWalletId && status.paperWalletId === selectedWallet)
++  const supported = status.monitorControlSupported === true && walletMatches
++  const bybitBracket = status.liveService?.bybitBracket === true
++  const entryLeg = readLeg(entry)
++  const exitLeg = readLeg(exit)
++  return <section className="monitor-controls" aria-label="Monitor da campanha">
++    <div className="st-playback">
++      <button className="st-action" disabled={disabled || !supported || edit}
++        onClick={() => request({ action: paused ? 'resume-monitor' : 'pause-monitor', campaignId })}>
++        {paused ? <FiPlay /> : <FiPause />} {paused ? 'Retomar Monitor' : 'Pausar Monitor'}
++      </button>
++      {supported && paused && !edit && <button className="st-action" disabled={disabled} onClick={() => {
++        setEntry(draftOf(policy?.entry))
++        setExit(draftOf(policy?.exit))
++        setEdit(true)
++      }}><FiSliders /> Alterar entrada e saída</button>}
++      {supported && policy && !edit && <span className="st-source-note">
++        Entrada · {describeLeg(policy.entry)} / Saída · {describeLeg(policy.exit)}
++      </span>}
++    </div>
++    {!supported && <p className="st-source-note">{!walletMatches && status.paperWalletId
++      ? 'Selecione a carteira Paper da campanha · ' + status.paperWalletId
++      : 'Pausa indisponível. Confira o destino da campanha e o heartbeat dos workers atualizados.'}</p>}
++    {paused && status.intent === 'pause' && <p className="st-source-note">A campanha também está pausada. Retome-a para admitir novas entradas.</p>}
++    {supported && paused && edit && <form className="monitor-editor" onSubmit={e => {
++      e.preventDefault()
++      if (entryLeg && exitLeg && !disabled)
++        request({ action: 'configure-monitor', campaignId, monitorExecution: { entry: entryLeg, exit: exitLeg } })
++    }}>
++      <LegFields name="Entrada" disableMarket={bybitBracket} leg={entry} onChange={setEntry} />
++      <LegFields name="Saída por tempo ou alvo" leg={exit} onChange={setExit} />
++      {bybitBracket && <p className="st-source-note">Bybit 3R exige entrada limite para combinar stop anexado e teto de slippage.</p>}
++      {(entry.mode.startsWith('chase_') || exit.mode.startsWith('chase_')) && <p className="st-source-note">
++        A espera começa no envio e renova a cada reajuste. A entrada também respeita o prazo do sinal.
++      </p>}
++      <p className="st-source-note">Válido para novas posições após a retomada. O stop de proteção segue a regra da campanha.</p>
++      <div className="st-playback">
++        <button className="st-action st-action-accent" disabled={disabled || !entryLeg || !exitLeg || (bybitBracket && entry.mode === 'market')}>Salvar métodos</button>
++        <button className="st-action" type="button" disabled={disabled} onClick={() => setEdit(false)}>Voltar</button>
++      </div>
++    </form>}
++  </section>
++}
+diff --git a/src/strategies/control/contract.ts b/src/strategies/control/contract.ts
+index 8d2b6ee..bafec19 100644
+--- a/src/strategies/control/contract.ts
++++ b/src/strategies/control/contract.ts
+@@ -1,4 +1,10 @@
+-export type WorkerAction = 'start' | 'pause' | 'reset'
++import { isMonitorExecution, type MonitorExecution } from './monitorMethods'
++
++export type MonitorAction = 'pause-monitor' | 'resume-monitor' | 'configure-monitor'
++export type WorkerAction = 'start' | 'pause' | 'reset' | MonitorAction
++export function isMonitorAction(value: unknown): value is MonitorAction {
++  return value === 'pause-monitor' || value === 'resume-monitor' || value === 'configure-monitor'
++}
+ export interface LiveStartTarget {
+   venue: 'bingx' | 'bybit'
+   environment: 'mainnet' | 'vst' | 'testnet'
+@@ -8,6 +14,8 @@ const serviceStates = [
+   'active', 'activating', 'inactive', 'deactivating', 'failed', 'unknown', 'missing',
+ ] as const
+ export interface LiveService {
++  monitorCampaignId?: string | null
++  bybitBracket?: boolean
+   state: (typeof serviceStates)[number]
+ }
+ export function isLiveService(value: unknown): value is LiveService {
+@@ -19,6 +27,9 @@ export interface WorkerCommand {
+   expectedRevision: number
+   requestId: string
+   executionTarget?: LiveStartTarget
++  campaignId?: string
++  paperWalletId?: string
++  monitorExecution?: MonitorExecution
+ }
+ export interface PeriodCommand {
+   expectedRevision: number
+@@ -45,6 +56,10 @@ export interface WorkerControl {
+     requestedAt: string
+   } | null
+   periodEnd?: string | null
++  monitorControlSupported?: boolean
++  monitorPaused?: boolean
++  monitorExecution?: MonitorExecution | null
++  paperWalletId?: string
+   paperEntries?: boolean
+   researchProfile?: { oosDays?: number } | null
+   factory: ComponentState
+@@ -66,7 +81,16 @@ function commandEnvelope(data: Record<string, unknown>) {
+ export function isWorkerCommand(value: unknown): value is WorkerCommand {
+   if (!value || typeof value !== 'object') return false
+   const data = value as Record<string, unknown>
+-  if (!commandEnvelope(data) || (data.action !== 'start' && data.action !== 'pause' && data.action !== 'reset')) return false
++  if (!commandEnvelope(data)) return false
++  if (isMonitorAction(data.action)) {
++    if (typeof data.campaignId !== 'string' || !/^[a-zA-Z0-9._-]{1,256}$/.test(data.campaignId)) return false
++    const wallet = Object.hasOwn(data, 'paperWalletId')
++    if (wallet && (typeof data.paperWalletId !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(data.paperWalletId))) return false
++    if (data.action === 'configure-monitor')
++      return Object.keys(data).length === (wallet ? 6 : 5) && isMonitorExecution(data.monitorExecution)
++    return Object.keys(data).length === (wallet ? 5 : 4)
++  }
++  if (data.action !== 'start' && data.action !== 'pause' && data.action !== 'reset') return false
+   if (!Object.hasOwn(data, 'executionTarget')) return Object.keys(data).length === 3
+   const target = data.executionTarget as Partial<LiveStartTarget> | null
+   if (data.action !== 'start' || Object.keys(data).length !== 4 || !target) return false
+@@ -108,6 +132,10 @@ export function isWorkerControl(value: unknown): value is WorkerControl {
+     (state.lastResetRevision === undefined ||
+       (Number.isSafeInteger(state.lastResetRevision) && state.lastResetRevision >= 0 &&
+         state.lastResetRevision <= state.revision)) &&
++    (state.monitorControlSupported === undefined || typeof state.monitorControlSupported === 'boolean') &&
++    (state.monitorPaused === undefined || typeof state.monitorPaused === 'boolean') &&
++    (state.monitorExecution == null || isMonitorExecution(state.monitorExecution)) &&
++    (state.paperWalletId == null || typeof state.paperWalletId === 'string') &&
+     (state.paperEntries === undefined || typeof state.paperEntries === 'boolean') &&
+     (profile == null || (typeof profile === 'object' && !Array.isArray(profile))) &&
+     (days === undefined || (Number.isSafeInteger(days) && days > 0 && days <= 365)) &&
+@@ -116,7 +144,7 @@ export function isWorkerControl(value: unknown): value is WorkerControl {
+     (last === null ||
+       (last &&
+         typeof last.requestId === 'string' &&
+-        ['start', 'pause', 'reset', 'period', 'research'].includes(last.action) &&
++        (['start', 'pause', 'reset', 'period', 'research'].includes(last.action) || isMonitorAction(last.action)) &&
+         Number.isSafeInteger(last.revision))) &&
+     [state.factory, state.executor, state.admission].every(
+       (item) =>
+diff --git a/src/strategies/control/control.css b/src/strategies/control/control.css
+index 8cffcf7..b73077c 100644
+--- a/src/strategies/control/control.css
++++ b/src/strategies/control/control.css
+@@ -44,3 +44,34 @@
+   vertical-align: middle;
+   accent-color: var(--orange);
+ }
++
++.monitor-controls {
++  display: grid;
++  width: 100%;
++  gap: 5px;
++}
++
++.monitor-editor {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++  padding: 7px 0;
++}
++
++.monitor-editor > p, .monitor-editor > .st-playback { width: 100%; }
++
++.monitor-leg {
++  display: flex;
++  flex-wrap: wrap;
++  flex: 1 1 220px;
++  min-width: 0;
++  gap: 7px;
++  margin: 0;
++  padding: 6px 8px;
++  border: 1px solid var(--line);
++}
++
++.monitor-leg legend { color: var(--cyan); font-size: 11px; }
++.monitor-leg label { display: grid; gap: 3px; font-size: 10px; color: var(--st-sub); }
++.monitor-leg input { width: 9ch; }
++.monitor-leg select, .monitor-leg input { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line); padding: 4px; }
+diff --git a/src/strategies/control/monitorMethods.ts b/src/strategies/control/monitorMethods.ts
+new file mode 100644
+index 0000000..6ff3b1c
+--- /dev/null
++++ b/src/strategies/control/monitorMethods.ts
+@@ -0,0 +1,52 @@
++export const monitorOrderLabels = {
++  market: 'Market Order',
++  limit_gtc: 'Limite GTC',
++  ioc: 'IOC',
++  chase_once: 'Chase Order único',
++  chase_continuous: 'Chase Order contínuo',
++} as const
++
++export type MonitorOrderMode = keyof typeof monitorOrderLabels
++export type MonitorLeg =
++  | { mode: 'market' | 'limit_gtc' | 'ioc' }
++  | { mode: 'chase_once'; expirySeconds: number }
++  | { mode: 'chase_continuous'; expirySeconds: number; maxAttempts: number }
++export interface MonitorExecution {
++  entry: MonitorLeg
++  exit: MonitorLeg
++}
++
++function positiveInteger(value: unknown) {
++  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
++}
++
++export function isMonitorLeg(value: unknown): value is MonitorLeg {
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
++  const leg = value as Record<string, unknown>
++  const keys = Object.keys(leg).length
++  switch (leg.mode) {
++    case 'market':
++    case 'limit_gtc':
++    case 'ioc':
++      return keys === 1
++    case 'chase_once':
++      return keys === 2 && positiveInteger(leg.expirySeconds)
++    case 'chase_continuous':
++      return keys === 3 && positiveInteger(leg.expirySeconds) && positiveInteger(leg.maxAttempts)
++    default:
++      return false
++  }
++}
++
++export function isMonitorExecution(value: unknown): value is MonitorExecution {
++  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
++  const policy = value as Record<string, unknown>
++  return Object.keys(policy).length === 2 && isMonitorLeg(policy.entry) && isMonitorLeg(policy.exit)
++}
++
++export function describeLeg(leg: MonitorLeg) {
++  const parts: string[] = [monitorOrderLabels[leg.mode]]
++  if ('maxAttempts' in leg) parts.push(leg.maxAttempts + ' reajustes')
++  if ('expirySeconds' in leg) parts.push(leg.expirySeconds + ' s')
++  return parts.join(' · ')
++}
+diff --git a/src/strategies/control/server.test.ts b/src/strategies/control/server.test.ts
+index dcdac5b..424315c 100644
+--- a/src/strategies/control/server.test.ts
++++ b/src/strategies/control/server.test.ts
+@@ -18,6 +18,7 @@ async function request(
+     host?: string
+     peer?: string
+     body?: unknown
++    owner?: boolean
+     period?: boolean
+     raw?: string
+     type?: string
+@@ -38,7 +39,8 @@ async function request(
+     status: command ? 202 : 200,
+     body: { ok: true },
+   }))
+-  await controlRequest(req, response as unknown as ServerResponse, run, options.period)
++  await controlRequest(req, response as unknown as ServerResponse, run, options.period,
++    options.owner === undefined ? undefined : async () => options.owner === true)
+   return { status: response.statusCode, run }
+ }
+ describe('local worker command boundary', () => {
+@@ -72,6 +74,21 @@ describe('local worker command boundary', () => {
+     expect((await request({ body, period: true })).status).toBe(400)
+     expect((await request({ period: true, method: 'GET' })).status).toBe(405)
+   })
++  it('binds Monitor writes to a verified operator and an explicit campaign', async () => {
++    const command = { ...body, action: 'configure-monitor', campaignId: 'abc-123', monitorExecution: {
++      entry: { mode: 'chase_once', expirySeconds: 15 },
++      exit: { mode: 'chase_continuous', maxAttempts: 3, expirySeconds: 9 },
++    } }
++    expect((await request({ body: command })).status).toBe(403)
++    expect((await request({ body: command, owner: false })).run).not.toHaveBeenCalled()
++    expect((await request({ body: command, owner: true })).run).toHaveBeenCalledExactlyOnceWith(command)
++    for (const invalid of [
++      { ...command, campaignId: '' }, { ...command, action: 'pause-monitor' },
++      { ...command, monitorExecution: { ...command.monitorExecution, exit: { mode: 'chase_continuous', expirySeconds: 10 } } },
++      { ...command, monitorExecution: { ...command.monitorExecution, entry: { mode: 'ioc', expirySeconds: 10 } } },
++      { ...command, monitorExecution: { ...command.monitorExecution, entry: { mode: 'chase_once', expirySeconds: 0 } } },
++    ]) expect((await request({ body: invalid, owner: true })).status).toBe(400)
++  })
+   it('rejects cross-origin, cross-port, non-loopback, and missing Origin writes', async () => {
+     for (const options of [
+       { peer: '192.168.0.2' },
+@@ -134,6 +151,36 @@ const running: WorkerControl = {
+   admission: { state: 'signals_only', appliedRevision: 0 },
+ }
+ describe('Factory orchestration with a simulated live service', () => {
++  it('binds Monitor changes to the capable account and preserves Bybit bracket protection', async () => {
++    const controller = vi.fn(async () => ({ status: 202, body: { ...running, monitorControlSupported: true } }))
++    const live = vi.fn().mockResolvedValue({ status: 200, body: {
++      state: 'active', monitorCampaignId: 'other', bybitBracket: true,
++    } })
++    const run = campaignController(controller, live, 'bybit/mainnet/desk')
++    const command = { ...body, campaignId: 'campaign', action: 'configure-monitor' as const,
++      monitorExecution: { entry: { mode: 'market' as const }, exit: { mode: 'limit_gtc' as const } } }
++    expect((await run(command)).status).toBe(409)
++    expect(controller).not.toHaveBeenCalled()
++    live.mockResolvedValue({ status: 200, body: { state: 'active', monitorCampaignId: 'campaign', bybitBracket: true } })
++    expect((await run(command)).status).toBe(409)
++    expect(controller).not.toHaveBeenCalled()
++    live.mockResolvedValue({ status: 200, body: { state: 'active', monitorCampaignId: 'campaign', bybitBracket: false } })
++    expect((await run()).body).toMatchObject({ monitorControlSupported: true })
++    expect((await run(command)).status).toBe(202)
++    expect(controller).toHaveBeenCalledWith(command)
++    expect(live.mock.calls.every(([operation]) => operation === 'status')).toBe(true)
++  })
++  it('rejects a Paper Monitor action from another wallet and sends none to the live executor', async () => {
++    const controller = vi.fn(async () => ({ status: 200, body: {
++      ...running, paperEntries: true, paperWalletId: 'paper-a', monitorControlSupported: true,
++    } }))
++    const live = vi.fn()
++    const run = campaignController(controller, live)
++    const pause = { ...body, campaignId: 'campaign', action: 'pause-monitor' as const, paperWalletId: 'paper-b' }
++    expect((await run(pause)).status).toBe(409)
++    expect(controller).toHaveBeenCalledExactlyOnceWith()
++    expect(live).not.toHaveBeenCalled()
++  })
+   it('routes a reset only to the Factory controller and rejects an old Start while waiting for research', async () => {
+     const reset = { ...body, action: 'reset' as const }
+     const controller = vi.fn(async () => ({ status: 202, body: { ...running,
+diff --git a/src/strategies/control/server.ts b/src/strategies/control/server.ts
+index 033093e..0bbddac 100644
+--- a/src/strategies/control/server.ts
++++ b/src/strategies/control/server.ts
+@@ -1,9 +1,10 @@
+ import { execFile } from 'node:child_process'
+ import type { IncomingMessage, ServerResponse } from 'node:http'
+ import { resolve } from 'node:path'
++import { localOwnerBrowser } from '../../server/localPeer'
+ import { localRequestAllowed } from '../../server/loopback'
+ import {
+-  isLiveService, isWorkerCommand, isPeriodCommand, isWorkerControl,
++  isMonitorAction, isLiveService, isWorkerCommand, isPeriodCommand, isWorkerControl,
+   type LiveStartTarget, type Operation,
+ } from './contract'
+ import { researchWorkersStarted } from './workerSummary'
+@@ -97,24 +98,46 @@ export function liveServiceController(
+     )
+     child.stdin?.on('error', () => {})
+     const [venue, environment, accountId] = scope.split('/')
+-    const target = venue === 'bybit' && accountId ? { venue, environment, accountId } : null
++    const target = (venue === 'bybit' || venue === 'bingx') && accountId ? { venue, environment, accountId } : null
+     child.stdin?.end(check ? JSON.stringify(check) : target ? JSON.stringify({ executionTarget: target }) : undefined)
+   })
+ }
+ 
+ /** Each half has its own authority: AlgoMaker owns the campaign, syfra owns the execution service. */
+-export function campaignController(algoMaker: Controller, live: LiveServiceController): Controller {
++export function campaignController(algoMaker: Controller, live: LiveServiceController, scope = 'paper'): Controller {
+   return async (command) => {
+     if (!command) {
+       const [current, service] = await Promise.all([
+         algoMaker(), live('status').catch(() => ({ body: { state: 'unknown' } })),
+       ])
+       if (isWorkerControl(current.body)) {
+-        const liveService = isLiveService(service.body) ? service.body : { state: 'unknown' }
+-        return { status: current.status, body: { ...current.body, liveService } }
++        const liveService = isLiveService(service.body) ? service.body : { state: 'unknown' as const }
++        const support = current.body.monitorControlSupported === true &&
++          (scope === 'paper' ? current.body.paperEntries !== false :
++            current.body.paperEntries === false && current.body.campaignId !== null &&
++            liveService.state === 'active' && liveService.monitorCampaignId === current.body.campaignId)
++        return { status: current.status, body: { ...current.body, monitorControlSupported: support, liveService } }
+       }
+       return current
+     }
++    if ('action' in command && isMonitorAction(command.action)) {
++      if (scope !== 'paper') {
++        if (command.paperWalletId) return { status: 409, body: { error: 'A campanha selecionada pertence a uma conta live.' } }
++        const service = await live('status')
++        if (!isLiveService(service.body) || service.body.state !== 'active' ||
++            !command.campaignId || service.body.monitorCampaignId !== command.campaignId)
++          return { status: 409, body: { error: 'Aguardando o executor atualizado e a campanha da conta selecionada.' } }
++        if (command.action === 'configure-monitor' && command.monitorExecution?.entry.mode === 'market' &&
++            service.body.bybitBracket === true)
++          return { status: 409, body: { error: 'Na Bybit, esta campanha exige stop anexado e limite de slippage. Escolha uma entrada limite.' } }
++      } else {
++        const current = await algoMaker()
++        if (!isWorkerControl(current.body) || !current.body.available || current.body.paperEntries === false ||
++            !command.paperWalletId || current.body.paperWalletId !== command.paperWalletId)
++          return { status: 409, body: { error: 'Selecione a carteira Paper da campanha.' } }
++      }
++      return algoMaker(command)
++    }
+     if (!('action' in command) || command.action !== 'start') return algoMaker(command)
+     const { executionTarget, ...workerCommand } = command
+     const current = await algoMaker()
+@@ -160,6 +183,7 @@ export async function controlRequest(
+   res: ServerResponse,
+   run: Controller,
+   period = false,
++  verifyOwner = localOwnerBrowser,
+ ) {
+   function reply(status: number, body: unknown) {
+     res.statusCode = status
+@@ -197,6 +221,8 @@ export async function controlRequest(
+     return reply(405, { error: 'Unsupported control method.' })
+   }
+   try {
++    if (command && 'action' in command && isMonitorAction(command.action) && !await verifyOwner(req))
++      return reply(403, { error: 'Abra o Syfra no navegador do usuário local para controlar o Monitor.' })
+     const result = await run(command)
+     reply(result.status, result.body)
+   } catch {
+diff --git a/src/strategies/control/useWorkerControl.ts b/src/strategies/control/useWorkerControl.ts
+index 30afcf4..b0c1e14 100644
+--- a/src/strategies/control/useWorkerControl.ts
++++ b/src/strategies/control/useWorkerControl.ts
+@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
+ import { campaignFetch, useCampaignScope, selectAccountMessage } from '../../research/campaignScope'
+ import { recordClientDiagnostic, setDiagnosticCondition } from '../../diagnostics/client'
+ import {
++  isMonitorAction,
+   isPeriodCommand,
+   isWorkerCommand,
+   isWorkerControl,
+   type Operation,
+-  type WorkerAction,
+   type WorkerCommand,
+   type WorkerControl,
+ } from './contract'
+@@ -67,7 +67,7 @@ export function reportWorkerRead(
+   if (available) setDiagnosticCondition('worker_supervisor', error || null)
+ }
+ 
+-export function useWorkerControl(enabled = true) {
++export function useWorkerControl(enabled = true, requestCampaign = campaignFetch) {
+   const scope = useCampaignScope()
+   const [status, setStatus] = useState<WorkerControl | null>(null)
+   const [readError, setReadError] = useState('')
+@@ -90,7 +90,7 @@ export function useWorkerControl(enabled = true) {
+     const id = ++readId.current
+     let response: Response | undefined
+     try {
+-      response = await campaignFetch(scope, endpoint + 'control', {
++      response = await requestCampaign(scope, endpoint + 'control', {
+         signal,
+         cache: 'no-store',
+         credentials: 'same-origin',
+@@ -112,7 +112,7 @@ export function useWorkerControl(enabled = true) {
+         setReadError(reason instanceof Error ? reason.message : unavailable)
+       }
+     }
+-  }, [clearPending, scope])
++  }, [clearPending, scope, requestCampaign])
+ 
+   useEffect(() => {
+     if (!enabled || !scope) return
+@@ -148,7 +148,7 @@ export function useWorkerControl(enabled = true) {
+     setNotice('')
+     setSending(true)
+     try {
+-      const response = await campaignFetch(scope, endpoint + ('periodEnd' in operation ? 'period' : 'control'), {
++      const response = await requestCampaign(scope, endpoint + ('periodEnd' in operation ? 'period' : 'control'), {
+         method: 'POST',
+         signal,
+         credentials: 'same-origin',
+@@ -158,7 +158,7 @@ export function useWorkerControl(enabled = true) {
+       const result = await readJson(response)
+       if (signal.aborted) return
+       if (response.status === 202) {
+-        if ('action' in operation && operation.action === 'reset' && isWorkerControl(result) &&
++        if ('action' in operation && (operation.action === 'reset' || isMonitorAction(operation.action)) && isWorkerControl(result) &&
+             result.lastCommand?.requestId === operation.requestId && result.revision === operation.expectedRevision + 1) {
+           setStatus(previous => previous && previous.revision > result.revision ? previous :
+             { ...result, liveService: previous?.liveService })
+@@ -187,10 +187,14 @@ export function useWorkerControl(enabled = true) {
+     }
+   }
+ 
+-  function request(action: WorkerAction | Pick<WorkerCommand, 'action' | 'executionTarget'> | { periodEnd: string }) {
++  function request(action: 'start' | 'pause' | 'reset' | Omit<WorkerCommand, 'requestId' | 'expectedRevision'> | { periodEnd: string }) {
+     if (!status || readError || outstanding.current || inPost.current) return
+     const envelope = { expectedRevision: status.revision, requestId: crypto.randomUUID() }
+-    void submit(typeof action === 'string' ? { ...envelope, action } : { ...envelope, ...action })
++    const operation = typeof action === 'string' ? { ...envelope, action } : { ...envelope, ...action }
++    if ('action' in operation && isMonitorAction(operation.action) && scope === 'paper') {
++      if (!status.paperWalletId) return
++      void submit({ ...operation, paperWalletId: status.paperWalletId })
++    } else void submit(operation)
+     return envelope.requestId
+   }
+   return {
+diff --git a/src/strategies/control/workerSummary.ts b/src/strategies/control/workerSummary.ts
+index f1f76e0..0d58f5b 100644
+--- a/src/strategies/control/workerSummary.ts
++++ b/src/strategies/control/workerSummary.ts
+@@ -7,6 +7,7 @@ export function researchWorkersStarted(status: WorkerControl) {
+   if (!['starting', 'running', 'completed'].includes(factory.state)) return false
+   if (!['starting', 'warming', 'running', 'waiting_approval', 'degraded'].includes(executor.state))
+     return false
++  if (status.monitorPaused && admission.state === 'blocked') return true
+   if (admission.state === 'warming') return true
+   return (
+     executor.appliedRevision === revision &&
+@@ -23,10 +24,12 @@ export function workerSummary({
+   revision,
+   paperEntries,
+   lastCommand,
++  monitorPaused,
+ }: WorkerControl, liveSelected = false) {
+   if (lastCommand?.action === 'reset')
+     return factory.state === 'resetting' ? 'Stopping previous Factory…' : 'Ready for new research'
+   if (factory.state === 'error' || executor.state === 'error') return 'Worker error'
++  if (monitorPaused) return 'Monitor pausado · Factory ' + factory.state
+   const degraded = executor.state === 'degraded'
+   const signalsOnly = paperEntries === false
+   const monitor = signalsOnly ? 'signal monitor' : 'paper'
+diff --git a/src/strategies/data/bridge.ts b/src/strategies/data/bridge.ts
+index 5cf750c..d52c3d5 100644
+--- a/src/strategies/data/bridge.ts
++++ b/src/strategies/data/bridge.ts
+@@ -96,7 +96,7 @@ export function strategyMiddleware(
+   const databank = databankMiddleware(databankRunner(root))
+   const route = campaignRouter(root, (directory, scope) => {
+     const live = liveServiceController(root, liveDir, researchOptions?.executionPython, scope)
+-    const control = campaignController(runtimeController(directory, runtimeDir), live)
++    const control = campaignController(runtimeController(directory, runtimeDir), live, scope)
+     return {
+       directory,
+       control: (command?: Parameters<typeof control>[0]) => {
+diff --git a/src/strategies/data/paperActivity.test.ts b/src/strategies/data/paperActivity.test.ts
+new file mode 100644
+index 0000000..8f8bdb3
+--- /dev/null
++++ b/src/strategies/data/paperActivity.test.ts
+@@ -0,0 +1,77 @@
++import { describe, expect, it } from 'vitest'
++import { paperActivity } from './paperActivity'
++import { normalizePortfolio } from './portfolio'
++
++const trade = { symbol: 'SKYAIUSDT', campaign_id: 'campaign-1', strategy_id: 'sweep-3r', side: 'long' }
++const start = Date.parse('2026-12-03T18:30:00Z')
++const enter = { ...trade, receipt_id: 'long-receipt', purpose: 'entry', mode: 'chase_continuous',
++  order_id: 'order-1', status: 'filled', created_ms: start, updated_ms: start + 5, fill_price: '2', quantity: '3' }
++const openFill = { ...trade, action: 'open', receipt_id: 'long-receipt', at_ms: start + 5, price: '2', quantity: '3' }
++const signal = { ...trade, time: start, entry_receipt_id: 'combined-receipt',
++  receipts: { long: { outcome: 'PASS' } } }
++
++function activity(raw: Record<string, unknown>) {
++  return paperActivity(normalizePortfolio({ mode: 'paper', ...raw }))
++}
++
++describe('selected paper wallet execution activity', () => {
++  it('shows orders and explicit refusals sorted by event time and excludes passive evaluations', () => {
++    const rows = activity({
++      campaign_id: 'other-current-campaign',
++      orders: [{ ...enter, status: 'cancelled', reason: 'entry_window_expired', fill_price: null }],
++      observations: [signal, { ...signal, side: null }, { ...signal, time: start + 8, paper_entry_reason: 'spread_exceeds_limit' }],
++      fills: [{ ...openFill, action: 'funding' }],
++    })
++    expect(rows).toHaveLength(2)
++    expect(rows?.[0]).toMatchObject({ result: 'Entry not admitted · spread exceeds limit',
++      symbol: trade.symbol, strategyId: trade.strategy_id, reference: 'combined-receipt' })
++    expect(rows?.[1]).toMatchObject({ result: 'entry order · Chase Order contínuo · cancelled · entry window expired',
++      reference: 'order-1', time: new Date(start + 5).toISOString() })
++  })
++
++  it('preserves historical entry and exit fills, even without published orders', () => {
++    const rows = activity({
++      fills: [openFill, { ...openFill, action: 'close', at_ms: start + 10, reason: 'time_exit', receipt_id: null }],
++      observations: [signal],
++    })
++    expect(rows?.map(row => row.result)).toEqual(['Exit filled · time exit', 'Entry filled'])
++  })
++
++  it('joins a fill only to the filled order with the same scope and directional receipt', () => {
++    const rows = activity({
++      orders: [enter], observations: [signal],
++      fills: [openFill,
++        { ...openFill, campaign_id: 'campaign-2' }, { ...openFill, strategy_id: 'another-variant' },
++        { ...openFill, receipt_id: 'different-receipt' }],
++    })
++    expect(rows?.map(row => row.reference)).toEqual(['order-1', 'long-receipt', 'long-receipt', 'different-receipt'])
++    expect(new Set(rows?.map(row => row.id)).size).toBe(4)
++  })
++
++  it('matches a protective order to its exact exit fill alongside the cancelled sibling', () => {
++    const exit = { ...enter, purpose: 'target', order_id: 'target', updated_ms: start + 50 }
++    const fill = { ...openFill, action: 'close', reason: 'take_profit', receipt_id: null, at_ms: start + 50 }
++    const rows = activity({ orders: [exit, { ...exit, purpose: 'stop', order_id: 'stop', status: 'cancelled',
++      reason: 'other_exit_filled' }], fills: [fill, { ...fill, at_ms: start + 51 }] })
++    expect(rows?.map(row => row.reference)).toEqual([null, 'target', 'stop'])
++  })
++
++  it('distinguishes missing sources from an empty snapshot and keeps undated records last', () => {
++    expect(activity({})).toBeNull()
++    expect(activity({ observations: [signal] })).toEqual([])
++    expect(activity({ orders: [{ ...enter, updated_ms: null, created_ms: null }], fills: [
++      { ...openFill, action: 'exit', reason: 'time_exit' },
++    ] })?.map(row => row.time)).toEqual([new Date(start + 5).toISOString(), null])
++  })
++
++  it('displays one event for each IOC partial execution and preserves older partial fills', () => {
++    const exit = { ...enter, purpose: 'target', order_id: 'target', mode: 'ioc', filled_quantity: '1',
++      status: 'partially_filled_cancelled', reason: 'ioc_remainder_cancelled' }
++    const fill = { ...openFill, action: 'reduce', quantity: '1', reason: 'take_profit' }
++    const rows = activity({ orders: [exit], fills: [fill, { ...fill, at_ms: start - 8 }] })
++    expect(rows?.map(row => row.result)).toEqual([
++      'target order · IOC · partially filled cancelled · ioc remainder cancelled',
++      'Partial exit filled · take profit',
++    ])
++  })
++})
+diff --git a/src/strategies/data/paperActivity.ts b/src/strategies/data/paperActivity.ts
+new file mode 100644
+index 0000000..c46666a
+--- /dev/null
++++ b/src/strategies/data/paperActivity.ts
+@@ -0,0 +1,86 @@
++import { paperOrderLabel } from '../../execution/paperOrderModes'
++import type { PaperFill, PaperOrder, PaperPortfolio } from './portfolio'
++
++export interface PaperActivityRow {
++  id: string
++  time: string | null
++  symbol: string | null
++  strategyId: string | null
++  result: string
++  reference: string | null
++}
++
++const exitPurposes: Record<string, string> = {
++  stop_loss: 'stop',
++  take_profit: 'target',
++  time_exit: 'exit',
++}
++
++// Paper writes one final fill per order. Entry fills carry the directional receipt.
++// Older close fills have only the exit reason, exact fill instant, price and quantity.
++function sameFill(order: PaperOrder, fill: PaperFill, entry: boolean) {
++  if ((order.status !== 'filled' && order.status !== 'partially_filled_cancelled') ||
++      !fill.symbol || fill.symbol !== order.symbol ||
++      !fill.strategyId || fill.strategyId !== order.strategyId ||
++      !fill.campaignId || fill.campaignId !== order.campaignId ||
++      !fill.side || fill.side !== order.side) return false
++  const purpose = entry ? 'entry' : exitPurposes[fill.reason ?? '']
++  if (!purpose || purpose !== order.purpose) return false
++  if (entry && order.receiptId && fill.receiptId) return order.receiptId === fill.receiptId
++  return !!fill.time && !!order.updatedAt && Date.parse(fill.time) === Date.parse(order.updatedAt) &&
++    fill.price !== null && fill.price === order.fillPrice &&
++    fill.quantity !== null && fill.quantity === (order.filledQuantity ?? order.quantity)
++}
++
++function describe(...parts: (string | null | undefined)[]) {
++  return parts.filter(Boolean).join(' · ').replaceAll('_', ' ')
++}
++
++export function paperActivity(portfolio: PaperPortfolio): PaperActivityRow[] | null {
++  const { orders, fills, signals } = portfolio
++  if (orders == null && fills == null && signals == null) return null
++  const events: PaperActivityRow[] = []
++  for (const order of orders ?? []) {
++    events.push({
++      id: 'order:' + order.id,
++      time: order.updatedAt ?? order.createdAt,
++      symbol: order.symbol,
++      strategyId: order.strategyId,
++      result: describe(order.purpose ? order.purpose + ' order' : 'order',
++        order.mode && paperOrderLabel(order.mode), order.status, order.reason),
++      reference: order.id,
++    })
++  }
++  for (const signal of signals ?? []) {
++    if (!signal.entryReason || !['long', 'short'].includes(signal.side ?? '')) continue
++    events.push({
++      id: JSON.stringify(['decision', signal.campaignId, signal.strategyId, signal.symbol,
++        signal.side, signal.entryReceiptId, signal.time]),
++      time: signal.time,
++      symbol: signal.symbol,
++      strategyId: signal.strategyId,
++      result: describe('Entry not admitted', signal.entryReason),
++      reference: signal.entryReceiptId,
++    })
++  }
++  for (const fill of fills ?? []) {
++    const entry = fill.action === 'entry' || fill.action === 'open'
++    const reduction = fill.action === 'reduce'
++    if (!entry && !reduction && fill.action !== 'exit' && fill.action !== 'close') continue
++    if (orders?.some((order) => sameFill(order, fill, entry))) continue
++    events.push({
++      id: JSON.stringify(['fill', fill.campaignId, fill.strategyId, fill.symbol, fill.action,
++        fill.receiptId, fill.time, fill.side, fill.quantity, fill.price]),
++      time: fill.time,
++      symbol: fill.symbol,
++      strategyId: fill.strategyId,
++      result: describe(entry ? 'Entry filled' : reduction ? 'Partial exit filled' : 'Exit filled', fill.reason),
++      reference: fill.receiptId ?? null,
++    })
++  }
++  return events.sort((a, b) => {
++    if (!a.time) return b.time ? 1 : 0
++    if (!b.time) return -1
++    return Date.parse(b.time) - Date.parse(a.time)
++  })
++}
+diff --git a/src/strategies/data/portfolio.ts b/src/strategies/data/portfolio.ts
+index fd71f7c..740d576 100644
+--- a/src/strategies/data/portfolio.ts
++++ b/src/strategies/data/portfolio.ts
+@@ -25,7 +25,9 @@ export interface PaperPosition extends PaperEntry {
+ }
+ 
+ export interface PaperOrder extends PaperEntry {
++  filledQuantity?: number | null
+   id: string
++  receiptId?: string | null
+   purpose: string | null
+   mode: string | null
+   status: string | null
+@@ -76,6 +78,7 @@ export interface PaperSignal {
+   side: string | null
+   barEnd: string | null
+   entryReceiptId: string | null
++  entryReason?: string | null
+   long: SignalReceipt | null
+   short: SignalReceipt | null
+ }
+@@ -182,8 +185,9 @@ export function normalizePortfolio(raw: unknown, now = Date.now()): PaperPortfol
+       : rows(m.orders).flatMap((p) => {
+           const id = label(p.order_id)
+           return id ? [{
+-            ...identity(p), id, purpose: label(p.purpose), mode: label(p.mode),
++            ...identity(p), id, receiptId: label(p.receipt_id), purpose: label(p.purpose), mode: label(p.mode),
+             status: label(p.status), createdAt: timestamp(p.created_ms), updatedAt: timestamp(p.updated_ms),
++            filledQuantity: metric(p.filled_quantity),
+             limitPrice: metric(p.limit_price), triggerPrice: metric(p.trigger_price), fillPrice: metric(p.fill_price),
+             amendments: metric(p.amendments), reason: label(p.reason),
+           }] : []
+@@ -237,6 +241,7 @@ export function normalizePortfolio(raw: unknown, now = Date.now()): PaperPortfol
+               symbol: label(p.symbol),
+               barEnd: timestamp(p.bar_end),
+               entryReceiptId: label(p.entry_receipt_id),
++              entryReason: label(p.paper_entry_reason),
+               long: receipt(sides.long),
+               short: receipt(sides.short),
+             },
+diff --git a/src/strategies/data/usePaperPortfolio.ts b/src/strategies/data/usePaperPortfolio.ts
+index 8768cdf..eae5a72 100644
+--- a/src/strategies/data/usePaperPortfolio.ts
++++ b/src/strategies/data/usePaperPortfolio.ts
+@@ -9,11 +9,15 @@ export interface PaperFeed {
+   error: string | null
+ }
+ 
+-export function usePaperPortfolio(): PaperFeed {
++export function usePaperPortfolio(
++  requestCampaign = campaignFetch,
++  project?: (value: unknown) => PaperPortfolio,
++  enabled = true,
++): PaperFeed {
+   const scope = useCampaignScope()
+   const [state, setState] = useState<PaperFeed>({ portfolio: null, loading: true, error: null })
+   useEffect(() => {
+-    if (!scope) return
++    if (!enabled || !scope) return
+     const controller = new AbortController()
+     let timer: number | undefined
+     let pending = false
+@@ -22,13 +26,14 @@ export function usePaperPortfolio(): PaperFeed {
+       window.clearTimeout(timer)
+       pending = true
+       try {
+-        const response = await campaignFetch(scope, '/api/strategies/portfolio', {
++        const response = await requestCampaign(scope, '/api/strategies/portfolio', {
+           signal: controller.signal,
+           cache: 'no-store',
+         })
+         if (!response.ok || !response.headers.get('Content-Type')?.includes('application/json'))
+           throw Error()
+-        const portfolio = (await response.json()) as Partial<PaperPortfolio> | null
++        const raw: unknown = await response.json()
++        const portfolio = (project ? project(raw) : raw) as Partial<PaperPortfolio> | null
+         if (
+           !portfolio ||
+           portfolio.mode !== 'paper' ||
+@@ -79,6 +84,6 @@ export function usePaperPortfolio(): PaperFeed {
+       window.clearTimeout(timer)
+       document.removeEventListener('visibilitychange', read)
+     }
+-  }, [scope])
++  }, [scope, requestCampaign, project, enabled])
+   return scope ? state : { portfolio: null, loading: false, error: selectAccountMessage }
+ }
+diff --git a/src/strategies/portfolio.css b/src/strategies/portfolio.css
+index aa5103d..453f38f 100644
+--- a/src/strategies/portfolio.css
++++ b/src/strategies/portfolio.css
+@@ -55,6 +55,14 @@
+   padding: 12px;
+   min-width: 0;
+ }
++.pp-trade-history {
++  padding: 8px 12px;
++  border-top: 1px solid var(--st-line);
++}
++.pp-trade-history > summary {
++  cursor: pointer;
++  color: var(--st-sub);
++}
+ .pp-fields dt {
+   color: var(--st-sub);
+   font-size: 10px;

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantinsight"
+version = "0.1.0"
+description = "QuantInsight Lite for Syfra and AlgoMaker"
+requires-python = ">=3.11"
+license = "MIT AND MPL-2.0"
+license-files = ["LICENSE", "NOTICE.md", "LICENSES/MPL-2.0.txt"]
+dependencies = [
+    "numpy>=2.0",
+    "pandas>=2.0",
+    "requests>=2.30",
+    "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+worker = ["plotly>=5.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["quantinsight*"]

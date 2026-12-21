@@ -1,0 +1,192 @@
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -121,6 +121,14 @@
+     return TIMEFRAME_MINUTES[timeframe]
+
+
++def v6_bingx(profile):
++    # A historical replay without a journaled live selection must stay offline.
++    return (profile.get("preset") == V6_PRESET and "paperExecution" not in profile
++            and profile.get("livePolicyVersion") == LIVE_POLICY_VERSION and bool(profile.get("runId"))
++            and profile.get("sweepExits") in ("timed", "T8", "T16", "3R")
++            and (profile["sweepExits"] == "3R") == (profile.get("exitMode") == EXIT_MODE))
++
++
+ def v6_options(raw):
+     if raw.get("preset") != V6_PRESET:
+         return {}
+@@ -358,10 +366,10 @@
+         "paperExecutionVersion": 1,
+         "defaults": defaults, "presetDefaults": {V6_PRESET: V6_DEFAULTS, SMA_PRESET: SMA_DEFAULTS, MSS_PRESET: MSS_DEFAULTS},
+         "registeredStrategies": {V6_PRESET: {
+-            "destinations": ["paper"], "directions": ["long", "short"], "warmupBars": 384,
++            "destinations": ["paper", "bingx"], "directions": ["long", "short"], "warmupBars": 384,
+             "signal": "Paired v5 and V6-A. Intrinsic directional veto in integer ticks, Bybit LAST 15m.",
+             "exits": list(V6_EXITS), "memory": "observeV6B only records diagnostics.",
+-            "execution": "Supply paperExecution. Do not combine with technicalSearch or riskRewardMultiple.",
++            "execution": "Paper requires paperExecution. BingX uses timed, T8, T16 or separate 3R with exitMode=sweep_wick_3r. Do not combine with technicalSearch or riskRewardMultiple.",
+         }, SMA_PRESET: {
+             "destinations": ["paper"], "directions": ["long"], "warmupBars": 1000,
+             "signal": "SMA50 crosses above SMA100 with RSI14 above its 200-bar mean; previous RSI mean required.",
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -68,8 +68,8 @@
+     recorded = report["profile"].get("execution_policy")
+     if recorded == proposed:
+         return proposed
+-    if proposed.get("preset") == MSS_PRESET:
+-        raise ValueError("The published MSS execution policy changed.")
++    if proposed.get("preset") in (MSS_PRESET, V6_PRESET):
++        raise ValueError("The published execution policy changed for this preset.")
+     legacy = {**proposed, "limits": {**proposed["limits"], "maxLeverage": "1"}}
+     if "livePolicyVersion" not in (report["profile"].get("research_profile") or {}) and (recorded is None or recorded == legacy):
+         return legacy
+@@ -83,7 +83,18 @@
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
+     if effective["preset"] == V6_PRESET:
+         from factory.v6_research import describe
+-        return describe(snapshot, effective)
++        from research_profile import v6_bingx
++        # Keep the comparator and its compiled model hash identical in Paper.
++        profile = describe(snapshot, effective)
++        if v6_bingx(effective):
++            mode = effective.get("exitMode")
++            policy = execution_policy(profile["campaign_id"], effective["fixedQuoteUsdt"],
++                                      exact_leverage=effective.get("requireLeverage10x", False),
++                                      max_positions=effective.get("maxPositions", 1), exit_mode=mode)
++            profile["execution_policy"] = dict(policy, preset=V6_PRESET)
++            if mode:
++                profile["exit_mode"] = mode
++        return profile
+     if effective["preset"] == MSS_PRESET:
+         from factory.mss_research import describe
+         return describe(snapshot, effective)
+@@ -324,8 +335,8 @@
+         profile = report["profile"]
+         selected = profile.get("research_profile")
+         research = normalize_profile(DEFAULT_PROFILE if selected is None else selected)
+-        if research["preset"] == MSS_PRESET:
+-            raise ValueError("MSS publishes its execution policy when the campaign runs.")
++        if research["preset"] in (MSS_PRESET, V6_PRESET):
++            raise ValueError("This preset publishes its own policy at campaign creation only.")
+         if research["preset"] != PRESET:
+             raise ValueError("This campaign is Paper only and has no live execution policy.")
+         ident = campaign_id(profile["catalog_id"], research)
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -17,7 +17,7 @@
+ from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, mss_paper_execution, read_json, valid_monitor_execution
+ from monitor.wallets import NAME as WALLET_NAME, selection as wallet_selection, selection_lock as wallet_selection_lock
+ from ops.cpu_list import physical_cpus, select_cpus
+-from research_profile import V6_PRESET, MSS_PRESET, SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
++from research_profile import v6_bingx, V6_PRESET, MSS_PRESET, SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -280,7 +280,7 @@
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(sweep_v6_protocol=1, monitor_control_protocol=1, market_structure_shift_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(sweep_v6_bingx_protocol=1, sweep_v6_protocol=1, monitor_control_protocol=1, market_structure_shift_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -409,7 +409,10 @@
+             paper = command["profile"].get("paperExecution")
+             wallet = command.get("paperWalletId")
+             v6 = command["profile"]["preset"] == V6_PRESET
+-            if v6 and (not command.get("paperEntries", True) or not paper or not wallet):
++            live_v6 = v6 and command.get("paperEntries") is False
++            if live_v6 and not v6_bingx(command["profile"]):
++                return 400, "V6-A BingX requires an independent live run with timed exits or separate 3R."
++            if v6 and not live_v6 and (not paper or not wallet):
+                 return 400, "V6-A requires Paper orders and a selected Paper wallet."
+             two_hour_sweep = command["profile"].get("timeframe") == "2h"
+             sma = command["profile"]["preset"] == SMA_PRESET
+@@ -455,6 +458,8 @@
+                 if (mss and wallet and name == "paper Monitor"
+                         and info.get("market_structure_shift_paper_protocol") != 1):
+                     return 409, "The running Monitor must load Market Structure Shift Paper execution."
++                if live_v6 and info.get("sweep_v6_bingx_protocol") != 1:
++                    return 409, f"The running {name} must load Sweep V6-A for BingX."
+                 if v6 and info.get("sweep_v6_protocol") != 1:
+                     return 409, f"The running {name} must load Sweep V6-A."
+                 if two_hour_sweep and info.get("sweep_timeframe_protocol") != 1:
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -22,7 +22,7 @@
+ from strategy_rules import RULE_ID, RULE_CONFIG, SOURCE, required_source, rule_hash
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits, mss_paper_execution
+-from research_profile import V6_PRESET, V6_EXITS, DEFAULT_PROFILE, MSS_PRESET, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import v6_bingx, V6_PRESET, V6_EXITS, DEFAULT_PROFILE, MSS_PRESET, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -83,10 +83,11 @@
+     if research["preset"] == V6_PRESET:
+         import sweep_v6
+         hold = row["hold_bars"]
+-        if (not policy or row.get("preset") != V6_PRESET or row.get("rule_hash") != sweep_v6.rule_hash()
++        mode = paper_orders.BRACKET if policy else signal_outbox.SWEEP_BRACKET
++        if ((not policy and not v6_bingx(research)) or row.get("preset") != V6_PRESET or row.get("rule_hash") != sweep_v6.rule_hash()
+                 or row.get("observe_v6b") != research.get("observeV6B", False) or rule is not None
+                 or hold not in V6_EXITS[research["sweepExits"]]
+-                or (hold is None and (row.get("exit_mode") != paper_orders.BRACKET or row.get("risk_multiple") != 3))
++                or (hold is None and (row.get("exit_mode") != mode or row.get("risk_multiple") != 3))
+                 or (hold is not None and row.get("exit_mode") is not None)
+                 or type(row["trades"]) is not int or row["trades"] < research.get("minClosedTrades", 0)):
+             return False
+@@ -521,8 +522,10 @@
+         return mss_paper_execution(policy, wallet_id) if mss else policy.get("paperEntries", True)
+
+     def selected(policy):
+-        return (((not canonical and research["preset"] != V6_PRESET) or (policy.get("paperEntries",True) and policy.get("paperWalletId") == wallet_id
+-                                   and bool(wallet_id))) and (policy["lastCommand"] or {}).get("action") != "reset"
++        live = v6_bingx(research) and policy.get("paperEntries") is False and not policy.get("paperWalletId")
++        paper_selected = (policy.get("paperEntries", True) and policy.get("paperWalletId") == wallet_id
++                          and bool(wallet_id) and not v6_bingx(research))
++        return (((not canonical and research["preset"] != V6_PRESET) or live or paper_selected) and (policy["lastCommand"] or {}).get("action") != "reset"
+                 and campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
+                 and (not policy.get("paperWalletId") or policy["paperWalletId"] == wallet_id)
+                 and (research.get("exitMode") != signal_outbox.SWEEP_BRACKET or
+@@ -664,7 +667,7 @@
+     portfolio = portfolio_view(db, st, errors)
+     status = ("degraded" if errors or portfolio["equity_usdt"] is None else
+               "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
+-    return {**portfolio, "rule_version":research["preset"], "sweep_v6_protocol":1, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "market_structure_shift_paper_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {**portfolio, "rule_version":research["preset"], "sweep_v6_bingx_protocol":1, "sweep_v6_protocol":1, "sma_crossover_protocol":1, "market_structure_shift_protocol":1, "market_structure_shift_paper_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "mssPaperExecution":mss and mss_paper_execution(policy, wallet_id),
+             "admission_after_ms":max(policy["resumeAfterMs"], policy.get("monitorResumeAfterMs", 0)), "status":status,
+             "sweep_minutes": minutes, "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -102,7 +102,10 @@
+         (*key, json.dumps(signal, allow_nan=False), json.dumps(variants, allow_nan=False)),
+     )
+     preset = spec.get("preset")
+-    if (stored.rowcount and preset not in (SMA_PRESET, V6_PRESET) and "paper_execution" not in spec
++    v6 = preset == V6_PRESET
++    if (stored.rowcount and preset != SMA_PRESET and "paper_execution" not in spec
++            and (not v6 or (signal.get("paperEntries") is False and spec.get("rule_version") == V6_PRESET
++                            and all(v.get("rule_version") == V6_PRESET for v in variants)))
+             and not (preset == MSS_PRESET and signal.get("paperEntries") is True)
+             and spec.get("sweep_minutes", 15) == 15):
+         side = signal.get("side")
+@@ -118,6 +121,7 @@
+         if (
+             side in ("long", "short")
+             and receipt.get("outcome") == "PASS"
++            and (not v6 or receipt.get("features", {}).get("sweep_v6", {}).get("v6a") is True)
+             and type(at) is int
+             and end <= at <= deadline
+             and expiry > at
+@@ -132,6 +136,7 @@
+                 "entry_receipt_id": signal["entry_receipt_id"],
+                 "side_receipt_id": receipt["id"],
+                 "signal_venue": "bybit",
++                **({"execution_venue": "bingx", "rule_version": V6_PRESET} if v6 else {}),
+                 "signal_product": "linear_perpetual_usdt",
+                 "price_basis": "LAST",
+                 "perspective": "as_known",

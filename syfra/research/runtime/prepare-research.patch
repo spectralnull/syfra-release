@@ -1,0 +1,45 @@
+diff --git a/factory/prepare_research.py b/factory/prepare_research.py
+new file mode 100644
+--- /dev/null
++++ b/factory/prepare_research.py
+@@ -0,0 +1,40 @@
++"""Prepare the Factory's native AlgoMaker variants with QuantInsight, without starting workers."""
++import json
++import sys
++from decimal import Decimal
++from importlib.metadata import version
++
++from campaign import sweep_strategy
++from mm_engine.strategy.ast import StrategyDef
++from quantinsight.structure_flow.common import canonical_hash
++from research_profile import capabilities, normalize_profile
++from strategy_rules import RULE_HASH, column
++
++
++def prepare(profile):
++    normalized = normalize_profile(profile)
++    nominal = normalized["fixedQuoteUsdt"]
++    models = []
++    for hold in capabilities()["inherited"]["holdBars"]:
++        # The symbol in the model name is replaced per contract by the Factory.
++        strategy = sweep_strategy("TEMPLATE", hold, nominal)
++        model = StrategyDef.model_validate(strategy.model_dump(mode="json"))
++        if (model.entry_long is None or model.entry_short is None
++                or not {column("long"), column("short")} <= {indicator.id for indicator in model.indicators}
++                or model.risk.sizing != "fixed_quote" or model.risk.exit_after_bars != hold
++                or Decimal(str(model.risk.fixed_quote)) != Decimal(str(nominal))):
++            raise ValueError("O modelo nativo diverge do preset ou do nominal solicitado.")
++        models.append(model.model_dump(mode="json"))
++    return {"profile": normalized, "model": {
++        "engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
++        "ruleHash": RULE_HASH, "modelsHash": canonical_hash(models),
++    }}
++
++
++if __name__ == "__main__":
++    try:
++        body = prepare(json.load(sys.stdin)["profile"])
++        status = 200
++    except (ValueError, TypeError, KeyError, ArithmeticError):
++        status, body = 422, {"error": "Perfil incompatível com o preset do AlgoMaker e da QuantInsight."}
++    print(json.dumps({"status": status, "body": body}, ensure_ascii=False, allow_nan=False))

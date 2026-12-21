@@ -1,0 +1,2018 @@
+diff --git a/factory/campaign.py b/factory/campaign.py
+index 36dedec..4ca60a6 100644
+--- a/factory/campaign.py
++++ b/factory/campaign.py
+@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from factory.candidates import sweep_risk, sweep_strategy
+ from sweep_bracket import EXIT_MODE
+ from ops.control_state import ControlGate, atomic_json
+-from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import DEFAULT_MAX_LEVERAGE, DEFAULT_PROFILE, FEE_BPS, PRESET, SMA_PRESET, SLIPPAGE_BPS, campaign_id, normalize_profile, same_profile, sweep_minutes
+
+
+ def utc():
+@@ -79,6 +79,10 @@ def campaign_profile(snapshot, requested=None):
+
+     end = snapshot.available_at_ms // DAY * DAY
+     effective = normalize_profile(DEFAULT_PROFILE if requested is None else requested)
++    from research_profile import SMA_PRESET
++    if effective["preset"] == SMA_PRESET:
++        from factory.sma_research import describe
++        return describe(snapshot, effective)
+     minutes = sweep_minutes(effective)
+     config = rule_config(minutes)
+     days, window = effective["oosDays"], effective["entryWindowSeconds"]
+@@ -145,6 +149,10 @@ def directional_frame(tape, bars, rows, start_ms, entry_window_seconds=None):
+
+
+ def run_symbol(state, symbol, profile, data_root):
++    from research_profile import SMA_PRESET
++    if profile.get("rule_version") == SMA_PRESET:
++        from factory.sma_research import evaluate_symbol
++        return evaluate_symbol(state, symbol, profile, data_root)
+     import pandas as pd
+     from mm_engine.strategy.evaluator import evaluate_strategy
+     from quantinsight.market_data.bybit_universe import BybitUniverseSnapshot
+@@ -302,6 +310,8 @@ def publish_completed_policy(state):
+         profile = report["profile"]
+         selected = profile.get("research_profile")
+         research = normalize_profile(DEFAULT_PROFILE if selected is None else selected)
++        if research["preset"] != PRESET:
++            raise ValueError("This campaign is Paper only and has no live execution policy.")
+         ident = campaign_id(profile["catalog_id"], research)
+         if report["status"] not in ("completed", "completed_with_errors") or report["campaign_id"] != ident:
+             raise ValueError("The observed Factory must have finished this identified campaign.")
+@@ -437,10 +447,12 @@ def research(state, workers, gate, period_end, error_file):
+     if period_end and period_end != profile["oos_end_exclusive"][:10]:
+         raise ValueError("Pinned catalog differs from the selected UTC interval.")
+     symbols = sorted((m.symbol for m in snapshot.members), key=lambda s:(s not in ("BTCUSDT","ETHUSDT"),s))
++    if profile.get("symbols"):
++        symbols = profile["symbols"]
+     campaign_dir = state / "campaigns" / profile["campaign_id"]
+     if not (campaign_dir / "catalog.json.gz").exists():
+         save(campaign_dir / "catalog.json.gz", wire)
+-    data_root = (state if profile["sweep_minutes"] == 15 and not period_end and "training_days" not in profile and profile["oos_days"] == 30 and (state / "public_data").is_dir()
++    data_root = (state if profile.get("sweep_minutes") == 15 and not period_end and "training_days" not in profile and profile["oos_days"] == 30 and (state / "public_data").is_dir()
+                  else campaign_dir)
+     cache = campaign_dir / "results"
+     cache.mkdir(parents=True, exist_ok=True)
+@@ -457,10 +469,11 @@ def research(state, workers, gate, period_end, error_file):
+     previous = load(status_file) if status_file.exists() else {}
+     archive = campaign_dir / "factory.json"
+     if previous.get("campaign_id") == profile["campaign_id"]:
+-        profile["execution_policy"] = published_execution_policy(profile["execution_policy"], previous)
++        if "execution_policy" in profile:
++            profile["execution_policy"] = published_execution_policy(profile["execution_policy"], previous)
+         started = previous["started_at"]
+     else:
+-        if archive.exists():
++        if archive.exists() and "execution_policy" in profile:
+             profile["execution_policy"] = published_execution_policy(profile["execution_policy"], load(archive))
+         started = utc()
+     if previous and previous.get("campaign_id") != profile["campaign_id"]:
+@@ -476,6 +489,9 @@ def research(state, workers, gate, period_end, error_file):
+                        unavailable=sum(r["status"] == "unavailable" for r in rows), candidates_tested=len(evaluated),
+                        approved_count=len(approved), current_symbol=", ".join(active), active_symbols=list(active),
+                        profile=profile, recent=rows[-16:][::-1], approved=approved)
++        if profile.get("rule_version") == SMA_PRESET:
++            from factory.sma_research import contract_result
++            message["contract_results"] = [contract_result(row) for row in rows]
+         save(status_file, message)
+         if status in ("paused", "completed", "completed_with_errors"):
+             save(campaign_dir / "factory.json", message)
+@@ -516,7 +532,7 @@ def schedule(state, workers, gate, profile, data_root, cache, symbols, rows, pub
+                     row = future.result()
+                 except Exception as exc:
+                     from strategy_rules import required_source
+-                    row = dict(symbol=symbol, zone_source=required_source(symbol), status="error", reason=f"{type(exc).__name__}: {exc}", strategies=[])
++                    row = dict(symbol=symbol, zone_source=required_source(symbol) if profile.get("rule_version", PRESET) == PRESET else None, status="error", reason=f"{type(exc).__name__}: {exc}", strategies=[])
+                 row.update(campaign_id=profile["campaign_id"], processed_at=utc())
+                 save(cache / (symbol + ".json"), row)
+                 rows.append(row)
+diff --git a/factory/prepare_research.py b/factory/prepare_research.py
+index 9a0f7bc..da326f7 100644
+--- a/factory/prepare_research.py
++++ b/factory/prepare_research.py
+@@ -14,6 +14,10 @@ from sweep_bracket import EXIT_MODE
+
+ def prepare(profile):
+     normalized = normalize_profile(profile)
++    from research_profile import SMA_PRESET
++    if normalized["preset"] == SMA_PRESET:
++        from factory.sma_research import prepare_model
++        return {"profile": normalized, "model": prepare_model(normalized)}
+     nominal = normalized["fixedQuoteUsdt"]
+     minutes = sweep_minutes(normalized)
+     models = []
+@@ -115,7 +119,7 @@ def replay_dependency_digest():
+
+ def reviewed_15m_dependencies():
+     try:
+-        return replay_dependency_digest() == "29375498be2ff45dd22e376f61c26387abb2c71b74e9c5915d696047695e1e76"
++        return replay_dependency_digest() == "efa4e46023c8bfbc4c733d6bb35e42393d9b8acb95166b0c1e156fb7d55aac54"
+     except (OSError, TypeError):
+         # A source-less installation can still compile its current model.
+         return False
+diff --git a/factory/sma_replay.py b/factory/sma_replay.py
+new file mode 100644
+index 0000000..3d9db35
+--- /dev/null
++++ b/factory/sma_replay.py
+@@ -0,0 +1,94 @@
++"""Paper replay for the QuantInsight SMA close-entry, delayed-bracket policy."""
++from decimal import Decimal, ROUND_FLOOR
++
++from ledger import campaign_screen
++from sma_crossover import STEP_MS, advance_bracket, new_bracket
++
++D = Decimal
++
++
++def simulate(frame, receipts, spec, start, end, profile, marks, rates, interval):
++    """Advance the same persisted bracket as the Monitor. All timestamps are UTC ms."""
++    fee = D(str(profile["feeBps"])) / 10_000
++    slip = D(str(profile["slippageBps"])) / 10_000
++    nominal = D(str(profile["fixedQuoteUsdt"]))
++    cash = D(str(profile["initialCapitalUsdt"]))
++    equity, trades, settlements, fills = [cash], [], [], []
++    issues = set()
++    position = None
++    # Retain all actual settlements, including off-schedule events. Missing expected
++    # settlements matter only during exposure. The timestamped mark prices the cashflow.
++    expected = range(start + (-start % interval), end, interval)
++    missing_exposed = 0
++    due_by_bar = {}
++    for stamp in sorted(set(expected) | set(rates)):
++        if start <= stamp < end:
++            due_by_bar.setdefault(stamp // STEP_MS * STEP_MS, []).append(stamp)
++
++    for row in frame.itertuples():
++        opened = row.Index.value // 1_000_000
++        if opened < start or opened >= end:
++            continue
++        close = D(str(row.close))
++        receipt = receipts[opened]
++        can_enter = position is None
++        if receipt["outcome"] == "UNAVAILABLE":
++            issues.update(receipt["reasons"])
++        if position:
++            bracket, hit = advance_bracket(position["bracket"], opened, row.open, row.high, row.low, close)
++            position["bracket"] = bracket
++            for stamp in due_by_bar.get(opened, ()):
++                if hit and stamp > hit["at_ms"]:
++                    if hit["time_basis"] == "bar_intrabar_unknown" and rates.get(stamp) != 0:
++                        issues.add("settlement_order_within_exit_bar_unknown")
++                    continue
++                if stamp not in rates or stamp not in marks:
++                    missing_exposed += 1
++                    issues.add("missing_funding_rate_or_settlement_mark")
++                    continue
++                mark = marks[stamp][0]
++                amount = -position["qty"] * mark * rates[stamp]
++                cash += amount
++                position["funding"] += amount
++                settlements.append(dict(settlement_ms=stamp, mark=str(mark), rate=str(rates[stamp]),
++                                        signed_quantity=str(position["qty"]), usdt=str(amount)))
++            if hit:
++                price = D(hit["price"]) * (1 - slip)
++                qty = position["qty"]
++                commission = qty * price * fee
++                gain = qty * (price - position["entry"])
++                cash += gain - commission
++                trade = dict(event_id=bracket["event_id"], entry_ms=position["entry_ms"], exit_ms=hit["at_ms"],
++                             entry=str(position["entry"]), exit=str(price), signed_quantity=str(qty),
++                             exit_reason=hit["reason"], time_basis=hit["time_basis"], bracket=bracket,
++                             fees_usdt=str(commission + position["fee"]), funding_usdt=str(position["funding"]),
++                             net_usdt=str(gain - commission - position["fee"] + position["funding"]))
++                trades.append(trade)
++                fills.append(dict(event_id=bracket["event_id"], action="exit", at_ms=hit["at_ms"],
++                                  price=str(price), quantity=str(qty), fee=str(commission), reason=hit["reason"]))
++                position = None
++                can_enter = hit["time_basis"] != "bar_close"
++        if can_enter and cash > 0 and receipt["outcome"] == "PASS":
++            price = close * (1 + slip)
++            affordable = min(nominal, cash / (1 + fee))
++            qty = (affordable / price / spec.quantity_step).to_integral_value(rounding=ROUND_FLOOR) * spec.quantity_step
++            if qty >= spec.minimum_quantity and qty * price >= spec.minimum_notional:
++                commission = qty * price * fee
++                cash -= commission
++                position = dict(entry_ms=receipt["confirmed_at_ms"], entry=price, qty=qty, fee=commission,
++                                funding=D(0), bracket=new_bracket(receipt))
++                fills.append(dict(event_id=receipt["event_id"], action="entry", at_ms=position["entry_ms"],
++                                  price=str(price), quantity=str(qty), fee=str(commission)))
++        equity.append(cash + (position["qty"] * (close - position["entry"]) if position else 0))
++    verdict = campaign_screen([t["net_usdt"] for t in trades], equity, complete=not issues, profile=profile)
++    coverage = dict(interval_minutes=interval // 60_000, expected_events=len(expected),
++                    observed_events=sum(start <= t < end for t in rates),
++                    applied_settlements=len(settlements), missing_during_exposure=missing_exposed)
++    verdict.update(funding_coverage=coverage, trades=len(trades), ledger_complete=not issues, data_issues=sorted(issues),
++                   final_equity=str(equity[-1]), equity_through_ms=end - 1,
++                   net_funding_usdt=str(sum((D(f["usdt"]) for f in settlements), D(0))))
++    position_at_end = ({**position, **{k: str(position[k]) for k in ("entry","qty","fee","funding")}}
++                       if position else None)
++    ledger = dict(equity=[str(e) for e in equity], trade_ledger=trades, fills=fills,
++                  funding_ledger=settlements, position_at_last_mark=position_at_end)
++    return verdict, ledger
+diff --git a/factory/sma_research.py b/factory/sma_research.py
+new file mode 100644
+index 0000000..e65c1d8
+--- /dev/null
++++ b/factory/sma_research.py
+@@ -0,0 +1,157 @@
++"""Registered long-only SMA campaign on Bybit 2h LAST candles."""
++import hashlib
++import inspect
++from importlib.metadata import version
++
++from mm_engine.strategy.ast import StrategyDef
++from quantinsight.market_data.bybit_universe import BybitUniverseSnapshot
++from quantinsight.structure_flow.bybit_history import recorded_bybit_klines
++from quantinsight.structure_flow.common import canonical_hash
++
++import sma_crossover as sma
++from factory.sma_replay import simulate
++from market import DAY, capture, capture_sweep_candles, load, save
++from research_profile import SMA_PRESET, campaign_id
++
++SOURCE = "quantinsight.registry/" + SMA_PRESET
++
++
++def prepare_model(profile):
++    native = sma.native_strategy("TEMPLATE", profile["fixedQuoteUsdt"])
++    ast = StrategyDef.model_validate(native.model_dump(mode="json"))
++    if (ast.entry_long is None or ast.entry_short is not None or not ast.long_only or
++            ast.risk.exit_after_bars is not None or profile["strategyParameters"] != sma.parameters()):
++        raise ValueError("The compiled strategy differs from the registered long-only SMA policy.")
++    # Capture the executable bracket, risk, evaluator and replay in the receipt.
++    from quantinsight.strategies.sma_crossover import adapter, engine
++    from quantinsight.backtest import ohlc_bracket
++    sources = (engine, adapter, ohlc_bracket, sma, simulate)
++    kernel = hashlib.sha256("\n".join(inspect.getsource(s) for s in sources).encode()).hexdigest()
++    identity = {"ast": ast.model_dump(mode="json"), "kernel": kernel, "exitPolicy": sma.EXIT_POLICY,
++                "feeBps": profile["feeBps"], "slippageBps": profile["slippageBps"]}
++    return {"engine": "AlgoMaker", "version": version("mm-engine"), "signals": "QuantInsight",
++            "ruleHash": sma.rule_hash(), "modelsHash": canonical_hash(identity)}
++
++
++def describe(snapshot, research):
++    from campaign import when
++    end = snapshot.available_at_ms // DAY * DAY
++    start = end - research["oosDays"] * DAY
++    warmup = sma.warmup_bars()
++    return dict(campaign_id=campaign_id(snapshot.snapshot_id, research), research_profile=research,
++                catalog_id=snapshot.snapshot_id, catalog_at=when(snapshot.available_at_ms),
++                venue="Bybit Linear", quote="USDT", timeframe="2h", sweep_minutes=120, source=SOURCE,
++                rule_version=SMA_PRESET, strategy_parameters=sma.parameters(), exit_mode=sma.EXIT_POLICY,
++                entry_rule_parameters=dict(short_side="disabled", timeframe="2h", parameters=sma.parameters()),
++                entry_rule_description="Closed 2h SMA50 crosses above SMA100 with RSI14 above its 200-bar SMA.",
++                paper_only=True, entry_window_seconds=research["entryWindowSeconds"],
++                initial_equity=research["initialCapitalUsdt"], fixed_quote_usdt=research["fixedQuoteUsdt"],
++                fee_bps=research["feeBps"], slippage_bps=research["slippageBps"],
++                equity_basis="2h LAST close, after fees and settled Bybit funding",
++                funding_basis="contract settlement rates and mark at settlement",
++                oos_days=research["oosDays"], oos_start=when(start), oos_end_exclusive=when(end),
++                warmup_bars=warmup, history_start_ms=start-warmup*sma.STEP_MS, symbols=research.get("symbols"),
++                drawdown_comparison=research.get("drawdownComparison","lte"),
++                profit_factor_strictly_above=research["minProfitFactorExclusive"],
++                max_drawdown_pct=research["maxDrawdownPctInclusive"], holdings_bars=[],
++                cohort="snapshot_cohort", perspective="reconciled", variants_predeclared=True)
++
++
++def contract_result(row):
++    result = {k: row[k] for k in ("symbol","status","reason","history_coverage") if k in row}
++    if row.get("strategies"):
++        candidate, = row["strategies"]
++        result.update({k: candidate[k] for k in ("outcome","profit_factor","max_drawdown_pct","trades","funding_coverage","data_issues")})
++        result["reasons"] = [*candidate["reasons"], *candidate["data_issues"]]
++    return result
++
++
++def evaluate_symbol(state, symbol, profile, data_root):
++    from campaign import table
++    folder = state / "campaigns" / profile["campaign_id"]
++    wire = load(folder / "catalog.json.gz")
++    snapshot = BybitUniverseSnapshot.from_dict(wire)
++    end = snapshot.available_at_ms // DAY * DAY
++    beginning = end - profile["oos_days"] * DAY
++    anchor = profile["history_start_ms"]
++    coverage = dict(warmup_bars=0, required_warmup_bars=sma.warmup_bars(), evaluated_bars=0,
++                    expected_bars=(end-beginning)//sma.STEP_MS)
++    def unavailable(reason):
++        return dict(symbol=symbol, status="unavailable", reason=reason, history_coverage=coverage, strategies=[])
++    if symbol not in {m.symbol for m in snapshot.members}:
++        return unavailable("contract_missing_in_pinned_catalog")
++    spec = snapshot.contract_at(symbol, decision_at_ms=snapshot.available_at_ms, max_age_ms=DAY)
++    if spec.launch_time_ms > anchor:
++        return unavailable("insufficient_listing_history_for_sma_warmup")
++    path, pages = capture_sweep_candles(data_root, symbol, anchor, end, 120)
++    rows = []
++    for page in pages:
++        if page["response"]["result"]["symbol"] != symbol:
++            return unavailable("recorded_contract_mismatch")
++        try:
++            observed = recorded_bybit_klines(page, sweep_minutes=120)
++        except (TypeError, IndexError, KeyError, ArithmeticError, ValueError):
++            return unavailable("invalid_native_2h_last_data")
++        if any(not r.closed for r in observed):
++            return unavailable("candle_still_open")
++        rows.extend(row.raw_payload for row in observed)
++    rows.sort(key=lambda row: int(row[0]))
++    coverage["warmup_bars"] = len({int(r[0]) for r in rows if anchor <= int(r[0]) < beginning})
++    if coverage["warmup_bars"] < coverage["required_warmup_bars"]:
++        return unavailable("insufficient_sma_warmup")
++    try:
++        frame = sma.candle_frame(rows, expected_start_ms=anchor, expected_end_ms=end,
++                                 now_ms=max(p["received_at_ms"] for p in pages))
++    except sma.CandleError as e:
++        return unavailable(e.reason)
++    research = profile["research_profile"]
++    receipts = sma.evaluate(symbol, frame, beginning, nominal=research["fixedQuoteUsdt"])
++    coverage["evaluated_bars"] = sum(r["outcome"] != "UNAVAILABLE" for r in receipts.values())
++    # BACKTEST is an independent oracle for identical inputs/fees, starting flat at OOS.
++    # Its quantity uses a fraction of equity; the Paper ledger enforces contract lots.
++    execution = dict(initial_cash=research["initialCapitalUsdt"], fee_rate=research["feeBps"]/10000,
++                     slippage_bps=research["slippageBps"], force_close_last=False,
++                     allocation_fraction=min(1, research["fixedQuoteUsdt"]*(1+research["feeBps"]/10000)/research["initialCapitalUsdt"]))
++    reference = sma.backtest(symbol, frame, beginning, execution)
++    data = capture(data_root, symbol, beginning, end)
++    try:
++        marks, rates = table(data["mark"]), table(data["funding"], funding=True)
++    except (TypeError, IndexError, KeyError, ArithmeticError, ValueError):
++        return unavailable("invalid_funding_or_settlement_mark")
++    metadata = next(row for p in wire["pages"] for row in p["response"]["result"]["list"]
++                    if row["symbol"] == symbol)
++    try:
++        interval = int(metadata["fundingInterval"]) * 60_000
++    except (KeyError, TypeError, ValueError):
++        return unavailable("unknown_funding_interval")
++    if interval <= 0:
++        return unavailable("unknown_funding_interval")
++    verdict, ledger = simulate(frame, receipts, spec, beginning, end, research, marks, rates, interval)
++    model = sma.native_strategy(symbol, research["fixedQuoteUsdt"])
++    candidate = dict(id=model.name, strategy_id=model.name, campaign_id=profile["campaign_id"], symbol=symbol,
++                     preset=SMA_PRESET, rule_version=SMA_PRESET, source=SOURCE, timeframe="2h", hold_bars=None,
++                     exit_mode=sma.EXIT_POLICY, strategy_parameters=sma.parameters(),
++                     warmup_bars=sma.warmup_bars(), history_start_ms=anchor, sweep_minutes=120,
++                     rule_hash=sma.rule_hash(), fixed_quote_usdt=research["fixedQuoteUsdt"],
++                     fee_bps=research["feeBps"], slippage_bps=research["slippageBps"],
++                     tick_size=str(spec.tick_size), quantity_step=str(spec.quantity_step),
++                     minimum_quantity=str(spec.minimum_quantity), minimum_notional_usdt=str(spec.minimum_notional),
++                     **verdict)
++    if verdict["outcome"] == "PASS":
++        candidate["strategy_def"] = model.model_dump(mode="json")
++    reference_fills = [{"kind": s.kind.value, "time": s.time.isoformat(), "price": str(s.price),
++                        **s.metadata} for s in reference.signals if s.kind.value in ("entry_fill","exit_fill")]
++    with path.open("rb") as file:
++        digest = hashlib.file_digest(file, "sha256").hexdigest()
++    candidate.update(signal_klines_sha256=digest, history_end_ms=end)
++    with (data_root / "public_data" / (symbol + ".json.gz")).open("rb") as file:
++        costs_digest = hashlib.file_digest(file, "sha256").hexdigest()
++    save(folder / "evidence" / (symbol + ".json.gz"),
++         {"campaign_id": profile["campaign_id"], "rule_version": SMA_PRESET, "exit_policy": sma.EXIT_POLICY,
++          "history_coverage": coverage, "signal_klines_sha256": digest, "mark_and_funding_sha256": costs_digest,
++          "funding_coverage": verdict["funding_coverage"], "history_start_ms": anchor,
++          "oos_first_bar_ms": beginning, "decisions": [dict(bar_open=k, long=v, short={"outcome":"DISABLED"})
++                                                      for k,v in receipts.items()],
++          "accounting": {model.name: ledger}, "reference": {"execution": execution, "fills": reference_fills,
++                                                            "metrics": reference.metrics}})
++    return dict(symbol=symbol, status="evaluated", bars=len(rows), history_coverage=coverage, strategies=[candidate])
+diff --git a/factory/test_sma_research.py b/factory/test_sma_research.py
+new file mode 100644
+index 0000000..a60781e
+--- /dev/null
++++ b/factory/test_sma_research.py
+@@ -0,0 +1,165 @@
++from decimal import Decimal as D
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++import unittest
++from unittest.mock import Mock, patch
++from urllib.parse import urlencode
++
++import numpy as np
++import pandas as pd
++from quantinsight.market_data.bybit_universe import capture_bybit_universe
++
++import campaign
++import sma_crossover as sma
++from market import DAY, load, save
++from prepare_research import prepare
++from research_profile import DEFAULT_PROFILE, SMA_DEFAULTS, SMA_PRESET
++from sma_replay import simulate
++
++
++SPEC = SimpleNamespace(quantity_step=D("0.00000000001"), minimum_quantity=D("0.0000001"), minimum_notional=D("1"))
++PROFILE = {**DEFAULT_PROFILE, **SMA_DEFAULTS, "timeframe":"2h", "feeBps":0,"slippageBps":0}
++FIRST = 1735689600000
++
++
++def rows(prices, first=FIRST):
++    return [[str(first+i*sma.STEP_MS), str(c), str(c+1), str(c-1), str(c), "20", str(20*c)]
++            for i,c in enumerate(prices)]
++
++
++def canonical():
++    return np.r_[np.linspace(200,100,1150),np.linspace(100.2,200,150)]
++
++
++def catalog(symbol, cut):
++    instrument = dict(symbol=symbol, baseCoin="BTC", quoteCoin="USDT", settleCoin="USDT",
++                      symbolType="", contractType="LinearPerpetual", status="Trading", fundingInterval=480,
++                      isPreListing=False, deliveryTime="0", launchTime="1620898440000", priceFilter={"tickSize":"0.001"},
++                      lotSizeFilter={"qtyStep":"0.00001","minOrderQty":"0.00001","minNotionalValue":"1"})
++    provider=Mock()
++    provider.instrument_pages.return_value=[("",{"time":cut,"retCode":0,"result":{
++        "category":"linear","list":[instrument],"nextPageCursor":""}})]
++    return capture_bybit_universe(provider,clock_ms=lambda:cut)
++
++
++def mixed_fixture():
++    # January 1 midnight through 140 days = 1680 candles. Pin 56 full days of OOS.
++    symbol="BTCUSDT"
++    prices=np.r_[canonical(),np.linspace(199.5,100,220),np.linspace(100.2,190,160)]
++    cut=FIRST+len(prices)*sma.STEP_MS
++    snap=catalog(symbol,cut)
++    profile=campaign.campaign_profile(snap,dict(PROFILE,oosDays=56,
++                      symbolUniverse="selected_crypto_usdt_perpetuals",symbols=[symbol]))
++    anchor=profile["history_start_ms"]; start=cut-56*DAY
++    first=(anchor-FIRST)//sma.STEP_MS
++    raw=rows(prices)[first:]
++    signal=sma.evaluate(symbol,sma.candle_frame(raw),start)
++    events=[t for t,r in signal.items() if r["outcome"]=="PASS"]
++    assert len(events) == 2, events
++    # The second setup crosses just as before. A subsequent adverse close
++    # produces a loss, making net PF finite under the actual approval policy.
++    index=(events[-1]-anchor)//sma.STEP_MS
++    close=float(raw[index][4])-4.2
++    raw[index+1][1:5]=[str(close),str(close+.2),str(close-.2),str(close)]
++    def endpoint(route,**params):
++        if route=="funding/history":
++            items=[{"symbol":symbol,"fundingRate":"0.0001","fundingRateTimestamp":str(t)}
++                   for t in range(params["startTime"],params["endTime"]+1,8*3600000)]
++        elif params["interval"]=="120":
++            items=[r for r in raw if params["start"]<=int(r[0])<=params["end"]][::-1]
++        else:
++            items=[[str(t),"100","101","99","100","1","100"] for t in
++                   range(params["start"],params["end"]+1,15*60000)][::-1]
++        return {"kind":"recorded_bybit_rest_response","received_at_ms":cut+1000,
++            "url":"https://api.bybit.com/v5/market/"+route+"?"+urlencode(dict(category="linear",**params)),
++            "response":{"retCode":0,"time":cut+1000,"result":{"category":"linear","symbol":symbol,"list":items}}}
++    return snap,profile,raw,endpoint
++
++
++class SmaResearchTest(unittest.TestCase):
++    def test_registered_backtest_sma_replay_fills_pnl_drawdown_and_open_end(self):
++        frame=sma.candle_frame(rows(canonical()))
++        start,end=FIRST+1000*sma.STEP_MS,FIRST+1300*sma.STEP_MS
++        receipts=sma.evaluate("BTCUSDT",frame,start)
++        event,=[r for r in receipts.values() if r["outcome"]=="PASS"]
++        self.assertEqual(pd.to_datetime(event["confirmed_at_ms"],unit="ms",utc=True),
++                         pd.Timestamp("2025-04-08T21:59:59.999Z"))
++        due=range(start,end,sma.STEP_MS)
++        marks={t:(D("100"),D("100")) for t in due}
++        rates={t:D(0) for t in due}
++        for fee,slippage in ((0,0),(4,7)):
++            with self.subTest(fee=fee,slippage=slippage):
++                profile=dict(PROFILE,feeBps=fee,slippageBps=slippage)
++                # Equal initial quote after reserving the entry commission.
++                initial=profile["initialCapitalUsdt"]
++                frac=(profile["fixedQuoteUsdt"]*(1+fee/10000))/initial
++                oracle=sma.backtest("BTCUSDT",frame,start,{"initial_cash":initial,"fee_rate":fee/10000,
++                    "slippage_bps":slippage,"allocation_fraction":frac,"force_close_last":False})
++                verdict,ledger=simulate(frame,receipts,SPEC,start,end,profile,marks,rates,sma.STEP_MS)
++                trade,=ledger["trade_ledger"]
++                reference,=oracle.trades
++                self.assertEqual(trade["event_id"],reference.setup_event_id)
++                self.assertEqual(trade["exit_reason"],reference.exit_reason)
++                self.assertEqual(trade["entry_ms"],int(reference.entry_time.timestamp()*1000))
++                self.assertEqual(trade["exit_ms"],int(reference.exit_time.timestamp()*1000))
++                self.assertAlmostEqual(float(trade["entry"]),float(reference.entry_price),places=9)
++                self.assertAlmostEqual(float(trade["exit"]),float(reference.exit_price),places=9)
++                self.assertAlmostEqual(float(trade["net_usdt"]),float(reference.pnl),places=7)
++                self.assertAlmostEqual(float(verdict["final_equity"]),oracle.metrics["end_equity"],places=7)
++                self.assertAlmostEqual(float(verdict["max_drawdown_pct"]),oracle.metrics["max_drawdown_percent"],places=7)
++        cutoff=event["bar_end"]
++        verdict,ledger=simulate(frame,receipts,SPEC,start,cutoff,PROFILE,marks,rates,sma.STEP_MS)
++        self.assertEqual(verdict["trades"],0)
++        self.assertEqual(ledger["position_at_last_mark"]["bracket"]["event_id"],event["event_id"])
++
++    def test_normal_factory_path_evaluates_long_only_and_approves_mixed_returns(self):
++        symbol="BTCUSDT"
++        snap,profile,raw,endpoint=mixed_fixture()
++        with TemporaryDirectory() as folder,patch("market.page",side_effect=endpoint):
++            state=Path(folder)
++            archive=state/"campaigns"/profile["campaign_id"]
++            save(archive/"catalog.json.gz",snap.to_dict())
++            result=campaign.run_symbol(state,symbol,profile,archive)
++            self.assertEqual(result["status"],"evaluated",result)
++            candidate,=result["strategies"]
++            self.assertEqual(candidate["outcome"],"PASS",candidate)
++            self.assertEqual(candidate["rule_version"],SMA_PRESET)
++            self.assertEqual(candidate["strategy_def"]["name"],sma.native_strategy(symbol,250).name)
++            self.assertNotEqual(D(candidate["net_funding_usdt"]),0)
++            self.assertEqual(result["history_coverage"]["evaluated_bars"],56*12)
++            evidence=load(archive/"evidence"/(symbol+".json.gz"))
++            self.assertEqual(len(evidence["reference"]["fills"]),4)
++            self.assertTrue(all(r["short"]["outcome"]=="DISABLED" for r in evidence["decisions"]))
++            self.assertEqual(prepare(PROFILE)["model"]["ruleHash"],sma.rule_hash())
++
++    def test_selected_unlisted_contract_and_insufficient_warmup_are_unavailable(self):
++        snap,profile,raw,endpoint=mixed_fixture()
++        with TemporaryDirectory() as folder,patch("market.page",side_effect=endpoint):
++            state=Path(folder)
++            archive=state/"campaigns"/profile["campaign_id"]
++            save(archive/"catalog.json.gz",snap.to_dict())
++            unlisted=campaign.run_symbol(state,"MISSINGUSDT",profile,archive)
++            self.assertEqual(unlisted["reason"],"contract_missing_in_pinned_catalog")
++            self.assertEqual(unlisted["strategies"],[])
++            raw.pop(17)
++            missing=campaign.run_symbol(state,"BTCUSDT",profile,archive)
++            self.assertEqual(missing["reason"],"insufficient_sma_warmup")
++            self.assertEqual(missing["history_coverage"]["warmup_bars"],999)
++
++    def test_missing_funding_during_exposure_cannot_approve(self):
++        from sma_research import contract_result
++        snap,profile,raw,endpoint=mixed_fixture()
++        def without_funding(route,**params):
++            response=endpoint(route,**params)
++            if route=="funding/history":
++                response["response"]["result"]["list"]=[]
++            return response
++        with TemporaryDirectory() as folder,patch("market.page",side_effect=without_funding):
++            state=Path(folder)
++            archive=state/"campaigns"/profile["campaign_id"]
++            save(archive/"catalog.json.gz",snap.to_dict())
++            summary=contract_result(campaign.run_symbol(state,"BTCUSDT",profile,archive))
++            self.assertEqual(summary["outcome"],"UNAVAILABLE")
++            self.assertIn("missing_funding_rate_or_settlement_mark",summary["reasons"])
++            self.assertGreater(summary["funding_coverage"]["missing_during_exposure"],0)
+diff --git a/factory/test_sweep_bracket.py b/factory/test_sweep_bracket.py
+index 88aa916..d908a6f 100644
+--- a/factory/test_sweep_bracket.py
++++ b/factory/test_sweep_bracket.py
+@@ -31,7 +31,7 @@ class SweepBracketTest(unittest.TestCase):
+         selected = prepare(PROFILE)
+         self.assertEqual(selected["profile"]["exitMode"], EXIT_MODE)
+         self.assertNotEqual(selected["model"]["modelsHash"], prepare(DEFAULT_PROFILE)["model"]["modelsHash"])
+-        self.assertEqual(capabilities()["profileSchema"]["properties"]["exitMode"]["const"], EXIT_MODE)
++        self.assertIn(EXIT_MODE, capabilities()["profileSchema"]["properties"]["exitMode"]["enum"])
+         snap = SimpleNamespace(available_at_ms=3_000_000_000, snapshot_id="a"*64)
+         result, legacy = campaign_profile(snap, PROFILE), campaign_profile(snap)
+         self.assertEqual(result["holdings_bars"], [])
+diff --git a/monitor/market.py b/monitor/market.py
+index 02b985c..fd7efb0 100644
+--- a/monitor/market.py
++++ b/monitor/market.py
+@@ -179,6 +179,7 @@ class Feed:
+     def __init__(self, db, sweep_minutes=15):
+         self.db = db
+         self.catalog = None
++        self._sma = None
+         self._open_interval(sweep_minutes)
+
+     def _open_interval(self, minutes):
+@@ -202,7 +203,7 @@ class Feed:
+
+     def prepare(self, symbols, *, sweep_minutes=None):
+         if sweep_minutes is not None and sweep_minutes != self.minutes:
+-            self.close()
++            self._close_interval()
+             self._open_interval(sweep_minutes)
+         for symbol in dict.fromkeys(symbols):
+             now = milliseconds()
+@@ -245,7 +246,24 @@ class Feed:
+         self.prepare([symbol])
+         return symbol not in self.requests
+
++    @property
++    def collecting(self):
++        return bool(self.requests or (self._sma and self._sma.jobs))
++
++    @property
++    def sma_history(self):
++        if self._sma is None:
++            from sma_market import SmaHistory
++            self._sma = SmaHistory(self.db)
++        return self._sma
++
+     def close(self):
++        self._close_interval()
++        if self._sma is not None:
++            self._sma.close()
++            self._sma = None
++
++    def _close_interval(self):
+         self.candles.close()
+         self.pool.shutdown(wait=False, cancel_futures=True)
+         for model in self.models.values():
+@@ -332,6 +350,9 @@ class Feed:
+         return frame
+
+     def signals(self, spec):
++        from research_profile import SMA_PRESET
++        if spec.get("preset") == SMA_PRESET:
++            return self.sma_history.signal(spec, milliseconds(), milliseconds)
+         import pandas as pd
+         from mm_engine.strategy.ast import StrategyDef
+         from mm_engine.strategy.evaluator import evaluate_strategy
+diff --git a/monitor/paper.py b/monitor/paper.py
+index ac41414..acc5147 100644
+--- a/monitor/paper.py
++++ b/monitor/paper.py
+@@ -13,6 +13,8 @@ from pathlib import Path
+ import sqlite3
+ import signal_outbox
+ import paper_orders
++import sma_paper
++import sma_crossover as sma
+ import time
+
+ from wallets import db_path, selection, selection_lock, wallet_data
+@@ -20,7 +22,7 @@ from market import CapturePending, Feed, STEP, milliseconds, quote, funding_reco
+ from strategy_rules import RULE_ID, RULE_CONFIG, SOURCE, required_source, rule_hash
+
+ from ops.control_state import ControlGate, DEFAULT, allows_entries, monitor_admits
+-from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
++from research_profile import DEFAULT_PROFILE, SMA_PRESET, LIVE_POLICY_VERSION, campaign_id as profile_campaign_id, normalize_profile, same_profile, sweep_minutes
+
+ D = Decimal
+ CAPITAL = D("1000")
+@@ -44,7 +46,8 @@ def matches_campaign(snapshot):
+     try:
+         research = normalize_profile(profile.get("research_profile", DEFAULT_PROFILE))
+         expected = profile_campaign_id(profile["catalog_id"], research)
+-        return (profile.get("rule_version") == RULE_ID and snapshot.get("campaign_id") == expected and
++        rule = SMA_PRESET if research["preset"] == SMA_PRESET else RULE_ID
++        return (profile.get("rule_version") == rule and snapshot.get("campaign_id") == expected and
+                 profile.get("sweep_minutes", 15) == sweep_minutes(research))
+     except (KeyError, ValueError, TypeError):
+         return False
+@@ -97,13 +100,16 @@ def approval(row, campaign_id, research=DEFAULT_PROFILE):
+         pf = Fraction(str(research["minProfitFactorExclusive"]))
+         dd_fraction = Fraction(str(research["maxDrawdownPctInclusive"])) / 100
+         numerator, denominator = row["max_drawdown_fraction"]
+-        return (row["ledger_complete"] is True and row["rule_version"] == RULE_ID and
+-                row["source"] == SOURCE and row["zone_source"] == required_source(row["symbol"]) and
++        if research.get("preset") == SMA_PRESET:
++            matches = sma_paper.matches_approval(row,research)
++        else:
++            matches = (row["rule_version"] == RULE_ID and row["source"] == SOURCE and
++                       row["zone_source"] == required_source(row["symbol"]) and strategy_approval(row,research))
++        return (row["ledger_complete"] is True and matches and
+                 row["outcome"] == "PASS" and losses > 0 and gains > pf * losses and
+                 type(numerator) is int and type(denominator) is int and denominator > 0 and
+                 0 <= numerator <= dd_fraction * denominator and int(row["trades"]) > 0 and
+                 (research.get("drawdownComparison") != "lt" or numerator < dd_fraction * denominator) and
+-                strategy_approval(row, research) and
+                 row["campaign_id"] == campaign_id and bool(row["strategy_id"]) and row["symbol"].endswith("USDT") and bool(row["strategy_def"]) and
+                 D(str(row["fixed_quote_usdt"])) == D(str(research.get("fixedQuoteUsdt", DEFAULT_PROFILE["fixedQuoteUsdt"]))) and D(str(row["fee_bps"])) >= 0 and
+                 D(str(row["slippage_bps"])) >= 0 and D(str(row["tick_size"])) > 0 and D(str(row["quantity_step"])) > 0)
+@@ -174,14 +180,18 @@ def enter(db, st, spec, sig, q, observation=None):
+         return decline(reason) if reason else True
+     reserved = paper_orders.committed(st)
+     free = min(D(st["cash"]), marked_equity(st)) - reserved
+-    price = fill_price(q["last"], side == "long", spec)
++    canonical = spec.get("preset") == SMA_PRESET
++    price = (D(q["last"]) * (1 + D(str(spec["slippage_bps"])) / 10000)
++             if canonical else fill_price(q["last"], side == "long", spec))
+     fee_rate = D(str(spec["fee_bps"])) / 10000
+     target = min(D(str(spec["fixed_quote_usdt"])), free / (1 + fee_rate))
+     qty = rounded(target / price, D(str(spec["quantity_step"])), False)
+     gross = qty * price
+     if min(price,qty) <= 0 or qty < D(str(spec["minimum_quantity"])) or gross < D(str(spec["minimum_notional_usdt"])):
+         return decline("insufficient_funds" if target < D(str(spec["fixed_quote_usdt"])) else "quantity_below_minimum")
+-    open_position(db, st, spec, sig, q, qty, price)
++    position = open_position(db, st, spec, sig, q, qty, price)
++    if canonical:
++        sma_paper.open_fill(db,position,receipt,q["at"])
+     return True
+
+
+@@ -213,18 +223,30 @@ def position_zone_source(position):
+     return None
+
+
+-def update_position(db, st, p, q):
++def update_position(db, st, p, q, feed=None):
+     sym, side, spec = p["symbol"], p["side"], p["spec"]
+     qty, entry = D(p["quantity"]), D(p["price"])
+     sign = 1 if side == "long" else -1
+-    if p["next_funding"] <= q["at"]:
++    canonical = "sma_bracket" in p
++    hit = None
++    if canonical:
++        hit = sma_paper.advance(db,p,feed.sma_history,q["at"])
++        sma_paper.funding_until_close(st,p,q,hit)
++    elif p["next_funding"] <= q["at"]:
+         st["funding"].append({"symbol": sym, "from": p["next_funding"], "until": q["at"],
+                               "signed_qty": str(sign * qty), "opened_ms": p["opened_ms"], "strategy_id": spec["strategy_id"],
+                               "campaign_id": spec.get("campaign_id")})
+         if q["next_funding"] <= q["at"]:
+             raise ValueError("stale next funding time")
+-    p.update(next_funding=q["next_funding"], mark_price=q["mark"], mark_at_ms=q["at"])
+-    if "paper_execution" in spec:
++    if not canonical:
++        p["next_funding"] = q["next_funding"]
++    p.update(mark_price=q["mark"], mark_at_ms=q["at"])
++    if canonical:
++        if hit is None:
++            return
++        price,reason = hit["price"],hit["reason"]
++        q = dict(q,at=hit["at_ms"])
++    elif "paper_execution" in spec:
+         exit_result = paper_orders.exit_fill(db, p, q, fill_price)
+         if exit_result is None:
+             return
+@@ -239,7 +261,9 @@ def update_position(db, st, p, q):
+     adjust(st, realized)
+     remaining = D(p["quantity"]) - qty
+     log_fill(db,sym,spec,side,"reduce" if remaining else "close",qty,price,fee,realized,q["at"],
+-             reason=reason,zone_source=position_zone_source(p))
++             reason=reason,zone_source=position_zone_source(p),
++             **({"event_id":p["entry_event_id"],"time_basis":hit["time_basis"],
++                 "observed_at_ms":hit["observed_at_ms"],"exit_policy":sma.EXIT_POLICY} if hit else {}))
+     closed_qty = D(p.get("closed_quantity", 0)) + qty
+     closed_value = D(p.get("closed_value", 0)) + qty * price
+     exit_fees = D(p.get("exit_fees", 0)) + fee
+@@ -257,8 +281,11 @@ def update_position(db, st, p, q):
+              "exit_price":str(closed_value/closed_qty), "quantity":str(closed_qty), "funding_usdt":p["funding_posted"],
+              "fees_usdt":str(D(p["entry_fee"])+exit_fees), "exit_reason":reason,
+              "net_before_funding":str(exit_realized-D(p["entry_fee"]))}
++    if hit:
++        trade.update(entry_event_id=p["entry_event_id"],exit_policy=sma.EXIT_POLICY,
++                     exit_time_basis=hit["time_basis"],exit_observed_at_ms=hit["observed_at_ms"])
+     db.execute("INSERT INTO trades VALUES (?,?,?)",(sym,p["opened_ms"],json.dumps(trade)))
+-    st["last_exit"][sym] = q["at"]
++    st["last_exit"][sym] = q["at"] + (1 if hit and hit["time_basis"] == "bar_close" else 0)
+     del st["positions"][sym]
+
+
+@@ -278,7 +305,7 @@ def reconcile(st, db):
+             if len(rows) < 200:
+                 break
+             upper = min(stamps) - 1
+-        if first not in times:
++        if item.get("require_first", True) and first not in times:
+             raise ValueError(f"{sym}: liquidação de funding ainda indisponível")
+         entries = []
+         for due in sorted(times):
+@@ -333,7 +360,8 @@ def entry_definition(spec):
+     definition["indicators"] = [d.model_dump(mode="json") for d in decls_usadas(entry)]
+     listing = {key: spec[key] for key in
+                ("tick_size", "quantity_step", "minimum_quantity", "minimum_notional_usdt")}
+-    encoded = json.dumps([rule_hash(spec.get("sweep_minutes", 15)), spec["source"], listing, definition],
++    signature = (sma.rule_hash(),spec["history_start_ms"]) if spec.get("preset") == SMA_PRESET else rule_hash(spec.get("sweep_minutes", 15))
++    encoded = json.dumps([signature, spec["source"], listing, definition],
+                          sort_keys=True, separators=(",", ":"), allow_nan=False)
+     return hashlib.sha256(encoded.encode()).hexdigest(), definition
+
+@@ -378,7 +406,7 @@ def publication_groups(db, approved, campaign_id, end, errors, *, admit=True):
+     return members, definitions
+
+
+-def manage_positions(db, st, errors, price_for=None):
++def manage_positions(db, st, errors, price_for=None, feed=None):
+     price_for = price_for or quote
+     for sym in list(st["positions"]):
+         try:
+@@ -387,7 +415,7 @@ def manage_positions(db, st, errors, price_for=None):
+                     if paper_orders.expire_exit(db, st["positions"][sym], milliseconds()):
+                         save(db, st)
+             with db:
+-                update_position(db, st, st["positions"][sym], price_for(sym))
++                update_position(db, st, st["positions"][sym], price_for(sym),feed)
+                 save(db, st)
+         except Exception as e:
+             st = ledger(db)
+@@ -423,7 +451,7 @@ def manage_entries(db, st, allowed, gate, errors):
+ def cycle(db, feed, root, gate=None, wallet_id=None):
+     errors, approved, campaign_id = [], [], None
+     signal_outbox.attach(db, root)
+-    st = manage_positions(db, ledger(db), errors)
++    st = manage_positions(db, ledger(db), errors,feed=feed)
+     last_managed = time.monotonic()
+     research, campaign_end = DEFAULT_PROFILE, None
+     approval_file = root / "factory.json"
+@@ -441,14 +469,17 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+                 raise ValueError("invalid approved list")
+             approved = sorted(({**r, "entry_window_seconds": research["entryWindowSeconds"],
+                                  "max_positions": research.get("maxPositions")}
+-                               for r in candidates if approval(r, campaign_id, research)),
++                               for r in candidates if approval(r, campaign_id, research) and
++                                  (research["preset"] != SMA_PRESET or r["history_start_ms"] == snapshot["profile"].get("history_start_ms"))),
+                               key=lambda r: (-(Fraction(r["net_gains_usdt"]) / Fraction(r["net_losses_usdt"])), r["strategy_id"]))
+             if len(approved) != len(candidates):
+                 errors.append("Registro do Factory sem comprovação dos critérios OOS.")
+         except (OSError, KeyError, ValueError, TypeError) as e:
+             errors.append(str(e)[:250])
++    canonical = research["preset"] == SMA_PRESET
+     def selected(policy):
+-        return ((policy["lastCommand"] or {}).get("action") != "reset"
++        return ((not canonical or (policy.get("paperEntries",True) and policy.get("paperWalletId") == wallet_id
++                                   and bool(wallet_id))) and (policy["lastCommand"] or {}).get("action") != "reset"
+                 and campaign_id is not None and (not policy["periodEnd"] or policy["periodEnd"] == campaign_end)
+                 and (not policy.get("paperWalletId") or policy["paperWalletId"] == wallet_id)
+                 and (research.get("exitMode") != signal_outbox.SWEEP_BRACKET or
+@@ -476,7 +507,12 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+         return selected(current) and monitor_admits(current, end)
+
+     try:
+-        feed.prepare((row["symbol"] for row in approved), sweep_minutes=minutes)
++        if canonical and approved:
++            feed.sma_history.archive_root = root / "campaigns"
++            for row in approved:
++                feed.sma_history.ensure(row["symbol"],row["history_end_ms"],end)
++        elif not canonical:
++            feed.prepare((row["symbol"] for row in approved), sweep_minutes=minutes)
+     except Exception as e:
+         errors.append(f"Coleta de entradas: {str(e)[:200]}")
+         ready = False
+@@ -487,7 +523,7 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+     signals, failed_entries = {}, set()
+     for spec in approved if ready else ():
+         if (st["positions"] or st.get("pending_entries")) and time.monotonic() - last_managed >= 10:
+-            st = manage_positions(db, st, errors)
++            st = manage_positions(db, st, errors,feed=feed)
+             st = manage_entries(db, st, pending_allowed, gate, errors)
+             last_managed = time.monotonic()
+         key = str(spec["campaign_id"]) + "/" + str(spec["strategy_id"])
+@@ -552,7 +588,7 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+                         reason = "entry_window_expired"
+                     else:
+                         current = gate.policy() if gate else policy
+-                        effective = paper_orders.with_execution_methods(spec, current.get("monitorExecution"))
++                        effective = spec if canonical else paper_orders.with_execution_methods(spec, current.get("monitorExecution"))
+                         enter(db,st,effective,sig,tick,observation)
+                 if reason:
+                     observation["paper_entry_reason"] = reason
+@@ -565,7 +601,7 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+         except Exception as e:
+             st = ledger(db)
+             errors.append(f"{spec['symbol']}: {str(e)[:220]}")
+-    if ready and hasattr(feed, "warmup"):
++    if ready and not canonical and hasattr(feed, "warmup"):
+         try:
+             feed.warmup({spec["symbol"]:spec for spec in approved})
+         except Exception as error:
+@@ -578,7 +614,7 @@ def cycle(db, feed, root, gate=None, wallet_id=None):
+     portfolio = portfolio_view(db, st, errors)
+     status = ("degraded" if errors or portfolio["equity_usdt"] is None else
+               "running" if approved or st["positions"] or st.get("pending_entries") else "waiting_approval")
+-    return {**portfolio, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
++    return {**portfolio, "rule_version":SMA_PRESET if canonical else RULE_ID, "sma_crossover_protocol":1, "monitor_control_protocol":1, "paper_execution_protocol":1, "sweep_bracket_protocol":1, "sweep_timeframe_protocol":1, "position_slots_protocol":1, "technical_search_protocol":1, "research_protocol":1, "campaign_run_protocol":1, "research_window_protocol":2, "execution_policy_protocol":1, "live_policy_version":LIVE_POLICY_VERSION, "paperEntries":policy.get("paperEntries", True), "applied_revision":policy["revision"], "admission_state":admission,
+             "admission_after_ms":max(policy["resumeAfterMs"], policy.get("monitorResumeAfterMs", 0)), "status":status,
+             "sweep_minutes": minutes, "decision_delay_ms": research["entryWindowSeconds"] * 1000, "campaign_id":campaign_id,
+             "approved_count":len(approved)}
+@@ -636,7 +672,7 @@ def record_equity(db, state):
+     return at, complete, value
+
+
+-def manage_inactive_wallets(folder, inactive):
++def manage_inactive_wallets(folder, inactive, feed=None):
+     errors, ticks = [], {}
+
+     def price_for(symbol):
+@@ -655,7 +691,7 @@ def manage_inactive_wallets(folder, inactive):
+             with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db:
+                 state = ledger(db)
+                 state = manage_entries(db, state, lambda entry: False, None, issues)
+-                state = manage_positions(db, state, issues, price_for)
++                state = manage_positions(db, state, issues, price_for,feed)
+                 record_equity(db, state)
+         except Exception as error:
+             issues.append(str(error)[:180])
+@@ -699,7 +735,7 @@ def main():
+                         feed_db = sqlite3.connect(cache if cache.is_file() else path)
+                         feed = Feed(feed_db)
+                     status = cycle(db,feed,config.state_dir,gate=gate,wallet_id=wallet_id)
+-                    issues = manage_inactive_wallets(dest, (name for name in names if name != wallet_id))
++                    issues = manage_inactive_wallets(dest, (name for name in names if name != wallet_id),feed)
+                     if issues:
+                         status["status"] = "degraded"
+                         status["errors"].extend(issues[:15])
+@@ -722,7 +758,7 @@ def main():
+                 # Wake just after the UTC boundary to observe the close inside the QI decision deadline.
+                 step = status["sweep_minutes"] * 60_000
+                 remaining = step - milliseconds() % step
+-                poll = 1 if feed.requests and step - remaining < status["decision_delay_ms"] else max(1, config.poll)
++                poll = 1 if feed.collecting and step - remaining < status["decision_delay_ms"] else max(1, config.poll)
+                 time.sleep(min(poll, (remaining + 30) / 1000))
+         finally:
+             if feed is not None:
+diff --git a/monitor/signal_outbox.py b/monitor/signal_outbox.py
+index f34c8c6..2eebdc8 100644
+--- a/monitor/signal_outbox.py
++++ b/monitor/signal_outbox.py
+@@ -4,6 +4,9 @@ import json
+ from decimal import Decimal, localcontext
+
+
++from research_profile import SMA_PRESET
++
++
+ SWEEP_BRACKET = "sweep_wick_3r"
+
+
+@@ -95,7 +98,8 @@ def record(db, spec, signal, variants):
+         "INSERT OR IGNORE INTO live_signals.decisions VALUES (?,?,?,?,?,?)",
+         (*key, json.dumps(signal, allow_nan=False), json.dumps(variants, allow_nan=False)),
+     )
+-    if stored.rowcount and "paper_execution" not in spec and spec.get("sweep_minutes", 15) == 15:
++    if (stored.rowcount and spec.get("preset") != SMA_PRESET and "paper_execution" not in spec
++            and spec.get("sweep_minutes", 15) == 15):
+         side = signal.get("side")
+         receipt = signal["receipts"].get(side, {})
+         at, end = receipt.get("available_at"), signal["bar_end"]
+diff --git a/monitor/sma_market.py b/monitor/sma_market.py
+new file mode 100644
+index 0000000..b2cf3ea
+--- /dev/null
++++ b/monitor/sma_market.py
+@@ -0,0 +1,152 @@
++"""Forward-only acquisition of the same native, fixed-origin 2h series as the SMA Factory."""
++from concurrent.futures import ThreadPoolExecutor
++from functools import lru_cache
++from itertools import chain
++import gzip
++import hashlib
++import json
++import time
++
++from market import CandleRequests, CapturePending
++import sma_crossover as sma
++
++
++@lru_cache(maxsize=8)
++def factory_seed(path, expected_hash, symbol):
++    """Use the exact historical observations which the Factory approved, including revisions."""
++    try:
++        with path.open("rb") as handle:
++            if hashlib.file_digest(handle, "sha256").hexdigest() != expected_hash:
++                raise sma.CandleError("factory_sma_history_digest_mismatch")
++            handle.seek(0)
++            with gzip.open(handle, "rt", encoding="utf-8") as stream:
++                pages = json.load(stream)
++        rows = []
++        received = 0
++        for page in pages:
++            data = page["response"]["result"]
++            if data["symbol"] != symbol or data.get("category") != "linear":
++                raise sma.CandleError("factory_sma_history_identity_mismatch")
++            received = max(received, int(page["received_at_ms"]))
++            rows.extend(data["list"])
++        return sorted(rows, key=lambda row: int(row[0])), received
++    except sma.CandleError:
++        raise
++    except (OSError, EOFError, KeyError, IndexError, ValueError, TypeError) as exc:
++        raise sma.CandleError("factory_sma_history_unavailable") from exc
++
++
++class SmaHistory:
++    def __init__(self, db):
++        self.db = db
++        self.archive_root = None
++        db.execute("""CREATE TABLE IF NOT EXISTS observed_bars_2h(
++            symbol TEXT, opened INTEGER, payload TEXT, received INTEGER, PRIMARY KEY(symbol,opened))""")
++        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sma-klines")
++        self.candles = CandleRequests(120)
++        self.jobs = {}
++        self.cursors = {}
++        self.failures = {}
++
++    def close(self):
++        self.candles.close()
++        self.pool.shutdown(wait=False, cancel_futures=True)
++
++    def _store(self, symbol, first, end, result):
++        page, started, received, server_at = result
++        if page.get("symbol") != symbol or page.get("category", "linear") != "linear":
++            raise sma.CandleError("incorrect_sma_candle_market")
++        rows = sorted(page["list"], key=lambda item: int(item[0]))
++        sma.candle_frame(rows, expected_start_ms=first, expected_end_ms=end, now_ms=min(started,server_at))
++        with self.db:
++            self.db.executemany("INSERT OR IGNORE INTO observed_bars_2h VALUES(?,?,?,?)",
++                                ((symbol,int(row[0]),json.dumps(row),received) for row in rows))
++
++    def ensure(self, symbol, anchor, end):
++        """Poll existing work before enqueuing the first missing, contiguous page."""
++        if end <= anchor:
++            return True
++        job = self.jobs.get(symbol)
++        if job:
++            first, until, future = job
++            if not future.done():
++                return False
++            del self.jobs[symbol]
++            try:
++                self._store(symbol, first, until, future.result())
++                self.failures.pop(symbol, None)
++            except Exception as err:
++                self.failures[symbol] = (first, time.monotonic(), getattr(err, "reason", "bybit_kline_request_failed"))
++        # A position uses a moving anchor for catch-up; retain a single continuous
++        # range per symbol, reuse it across campaigns only where it overlaps.
++        left, cursor = self.cursors.get(symbol, (anchor, anchor))
++        if not left <= anchor <= cursor:
++            left = cursor = anchor
++        if cursor < end:
++            for opened, in self.db.execute("""SELECT opened FROM observed_bars_2h WHERE symbol=?
++                    AND opened>=? AND opened<? ORDER BY opened""", (symbol,cursor,end)):
++                if opened != cursor:
++                    break
++                cursor += sma.STEP_MS
++        self.cursors[symbol] = (left,cursor)
++        if cursor >= end:
++            return True
++        fail = self.failures.get(symbol)
++        if not fail or fail[0] != cursor or time.monotonic() - fail[1] >= 10:
++            count = min((end-cursor)//sma.STEP_MS, 1000)
++            until = cursor + count * sma.STEP_MS
++            self.jobs[symbol] = (cursor,until,self.pool.submit(self.candles.fetch,symbol,until,count))
++        return False
++
++    def rows(self, symbol, first, end, now):
++        return [(json.loads(payload), observed) for payload,observed in self.db.execute(
++            """SELECT payload,received FROM observed_bars_2h
++               WHERE symbol=? AND opened>=? AND opened<? AND received<=? ORDER BY opened""",
++            (symbol,first,end,now))]
++
++    def signal(self, spec, now, clock):
++        symbol, anchor = spec["symbol"], spec["history_start_ms"]
++        end = now // sma.STEP_MS * sma.STEP_MS
++        deadline = end + 1000 * spec["entry_window_seconds"]
++        def identity(label):
++            return hashlib.sha256(json.dumps([spec["campaign_id"],symbol,end,label]).encode()).hexdigest()
++
++        def unavailable(reason):
++            return dict(outcome="UNAVAILABLE", reasons=[reason], event_id=None, bar_end=end, features={},
++                        available_at=clock())
++
++        if not self.ensure(symbol,spec["history_end_ms"],end):
++            if now <= deadline:
++                raise CapturePending(symbol)
++            long = unavailable(self.failures.get(symbol,(None,None,"sma_history_unavailable_by_deadline"))[2])
++        elif now > deadline:
++            long = unavailable("decision_deadline_missed")
++        else:
++            try:
++                cut = spec["history_end_ms"]
++                if end <= cut:
++                    raise sma.CandleError("sma_bar_in_factory_period")
++                path = (self.archive_root / spec["campaign_id"] / "public_data"
++                        / f"{symbol}.sweep-120m.{anchor}-{cut}.json.gz")
++                seed, received = factory_seed(path, spec["signal_klines_sha256"], symbol)
++                if received > now:
++                    raise sma.CandleError("factory_sma_history_not_yet_available")
++                rows = self.rows(symbol,cut,end,now)
++                frame = sma.candle_frame(chain(seed,(row for row,_ in rows)), now_ms=now,
++                                         expected_start_ms=anchor, expected_end_ms=end)
++                long = sma.evaluate(symbol,frame,end-sma.STEP_MS,nominal=spec["fixed_quote_usdt"])[end-sma.STEP_MS]
++                long["available_at"] = clock()
++                if long["available_at"] > deadline:
++                    long = unavailable("decision_deadline_missed")
++                else:
++                    long["features"]["bar_received_ms"] = rows[-1][1]
++            except sma.CandleError as err:
++                long = unavailable(err.reason)
++        event = long["event_id"]
++        long.update(id=event or identity(long["reasons"]), valid_until=deadline+1, evidence_ids=[event] if event else [])
++        long["features"].update(strategy_id=sma.STRATEGY_ID, strategy_version=sma.VERSION,
++                                exit_mode=sma.EXIT_POLICY, evaluated_ms=long["available_at"])
++        short = dict(id=identity("short_disabled"),outcome="DISABLED", reasons=["long_only_strategy"],
++                     available_at=long["available_at"],valid_until=deadline+1,evidence_ids=[],features={})
++        return dict(bar_end=end,timeframe="2h",sweep_minutes=120,side="long" if long["outcome"]=="PASS" else None,
++                    bybit_reference_price=long["features"].get("reference_price"),receipts=dict(long=long,short=short))
+diff --git a/monitor/sma_paper.py b/monitor/sma_paper.py
+new file mode 100644
+index 0000000..7a494e0
+--- /dev/null
++++ b/monitor/sma_paper.py
+@@ -0,0 +1,106 @@
++"""Paper ledger integration for the QuantInsight SMA close-processed bracket."""
++from decimal import Decimal
++from functools import lru_cache
++import re
++
++import paper_orders
++import sma_crossover as sma
++from research_profile import SMA_PRESET, SYMBOL_PATTERN
++
++
++@lru_cache(maxsize=4096)
++def approved_definition(symbol, nominal):
++    strategy = sma.native_strategy(symbol,nominal)
++    return strategy.name, strategy.model_dump(mode="json")
++
++
++def matches_approval(row, profile):
++    if not re.fullmatch(SYMBOL_PATTERN, row["symbol"]) or "paper_execution" in row:
++        return False
++    name, definition = approved_definition(row["symbol"], profile["fixedQuoteUsdt"])
++    return (row["rule_version"] == row["preset"] == SMA_PRESET and
++            row["source"] == "quantinsight.registry/" + SMA_PRESET and
++            row["timeframe"] == "2h" and row["sweep_minutes"] == 120 and row["rule_hash"] == sma.rule_hash() and
++            row["exit_mode"] == sma.EXIT_POLICY and
++            row["hold_bars"] is None and row["warmup_bars"] == sma.warmup_bars() and
++            row["strategy_parameters"] == profile["strategyParameters"] == sma.parameters() and
++            type(row["history_start_ms"]) is int and row["history_start_ms"] % sma.STEP_MS == 0 and
++            type(row["history_end_ms"]) is int and row["history_end_ms"] % sma.STEP_MS == 0 and
++            row["history_end_ms"] > row["history_start_ms"] and
++            re.fullmatch(r"[0-9a-f]{64}", row["signal_klines_sha256"]) is not None and
++            all(Decimal(str(row[k])).is_finite() and Decimal(str(row[k])) >= 0
++                for k in ("minimum_quantity", "minimum_notional_usdt")) and
++            row["strategy_id"] == name and row["strategy_def"] == definition and
++            row["fee_bps"] == profile["feeBps"] and row["slippage_bps"] == profile["slippageBps"] and
++            ("symbols" not in profile or row["symbol"] in profile["symbols"]))
++
++
++def open_fill(db, position, receipt, at):
++    spec = position["spec"]
++    state = sma.new_bracket(receipt)
++    position.update(sma_bracket=state, entry_event_id=state["event_id"], exit_policy=sma.EXIT_POLICY,
++                    stop_price=state["active_stop"], target_price=state["take_profit"],
++                    breakeven_trigger=state["breakeven_trigger"], bracket_active=False, breakeven_active=False)
++    entry = paper_orders.ticket(spec, state["event_id"], "entry", "market", "long", position["quantity"], at)
++    paper_orders.filled(db, entry, Decimal(position["quantity"]), at, Decimal(position["entry_price"]))
++    position["entry_order_id"] = entry["order_id"]
++
++
++def advance(db, position, history, now):
++    state = position["sma_bracket"]
++    end = now // sma.STEP_MS * sma.STEP_MS
++    first = state["last_bar_open_ms"] + sma.STEP_MS
++    if first >= end:
++        return None
++    if not history.ensure(position["symbol"],first,end):
++        if position["symbol"] in history.failures:
++            raise ValueError(history.failures[position["symbol"]][2])
++        return None
++    spec, qty = position["spec"], Decimal(position["quantity"])
++    for bar, received in history.rows(position["symbol"],first,end,now):
++        old = state
++        state, hit = sma.advance_bracket(state,int(bar[0]),*bar[1:5])
++        if state["armed"] and not old["armed"]:
++            for leg, value in (("stop",state["active_stop"]),("target",state["take_profit"])):
++                ticket = paper_orders.ticket(spec,state["event_id"],leg,"market","long",qty,
++                                            int(bar[0])+sma.STEP_MS-1,trigger=value)
++                paper_orders.write(db,ticket)
++                position[leg + "_order_id"] = ticket["order_id"]
++        if old["armed"] and state["active_stop"] != old["active_stop"]:
++            ticket = paper_orders.load(db,position["stop_order_id"])
++            ticket.update(trigger_price=state["active_stop"],updated_ms=int(bar[0])+sma.STEP_MS-1)
++            paper_orders.write(db,ticket)
++        position.update(sma_bracket=state,bracket_active=state["armed"],stop_price=state["active_stop"],
++                        breakeven_active=state["breakeven_active"])
++        if hit:
++            leg = "target" if hit["reason"].startswith("take_profit") else "stop"
++            sibling = "stop" if leg == "target" else "target"
++            price = Decimal(hit["price"]) * (1 - Decimal(str(spec["slippage_bps"]))/10000)
++            ticket = paper_orders.load(db,position[leg+"_order_id"])
++            ticket.update(observed_at_ms=now, time_basis=hit["time_basis"])
++            paper_orders.filled(db,ticket,qty,hit["at_ms"],price)
++            paper_orders.finish(db,paper_orders.load(db,position[sibling+"_order_id"]),
++                                "cancelled",hit["at_ms"],reason="other_exit_filled")
++            return {**hit, "price":price,"observed_at_ms":now}
++
++
++def funding_until_close(st, p, quote, hit):
++    """Charge settlements only for processed exposure, including across offline catch-up.
++
++    An already active stop may have exited early in a closed bar. Charging to the
++    latest ticker before replaying that bar would include funding after the exit.
++    """
++    state = p["sma_bracket"]
++    until = hit["at_ms"] if hit else state["last_bar_open_ms"] + sma.STEP_MS - 1
++    # An intrabar hit has unknown tick time; the reference uses the opening stamp.
++    # Funding due at that opening belongs to the position carried into the bar.
++    if until < p["next_funding"]:
++        return
++    st["funding"].append({"symbol":p["symbol"],"from":p["next_funding"],"until":until,
++                          "signed_qty":p["quantity"],"opened_ms":p["opened_ms"],
++                          "strategy_id":p["strategy_id"],"campaign_id":p["campaign_id"],
++                          "require_first":p.get("next_funding_known",True)})
++    # The live next funding prediction is safe only once we've processed up to
++    # this ticker. Otherwise the next settlement is discovered in the interval.
++    p["next_funding_known"] = until >= quote["at"]
++    p["next_funding"] = quote["next_funding"] if p["next_funding_known"] else until+1
+diff --git a/monitor/test_sma_monitor.py b/monitor/test_sma_monitor.py
+new file mode 100644
+index 0000000..09b84a5
+--- /dev/null
++++ b/monitor/test_sma_monitor.py
+@@ -0,0 +1,234 @@
++"""Offline Paper replay through the Monitor's real approval, signal and wallet ledgers."""
++from contextlib import nullcontext
++from decimal import Decimal
++import gzip
++import hashlib
++import json
++from pathlib import Path
++import sqlite3
++from tempfile import TemporaryDirectory
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++
++import numpy as np
++
++import market
++import paper
++import sma_crossover as sma
++from research_profile import DEFAULT_PROFILE, SMA_DEFAULTS, SMA_PRESET, campaign_id, normalize_profile
++
++FIRST = 1735689600000
++STEP = sma.STEP_MS
++SYMBOL = "BTCUSDT"
++PROFILE = normalize_profile({**DEFAULT_PROFILE, **SMA_DEFAULTS, "feeBps": 4, "slippageBps": 7})
++WALLET = "00-paper-wallet"
++
++
++def reference_rows():
++    closes = np.r_[np.linspace(200,100,1150),np.linspace(100.2,200,150)]
++    return [[str(FIRST+i*STEP),str(c),str(c+1),str(c-1),str(c),"20",str(20*c)] for i,c in enumerate(closes)]
++
++
++def seed_archive(rows, cut):
++    data = [{"received_at_ms":cut, "response":{"result":{
++        "symbol":SYMBOL, "category":"linear", "list":[r for r in rows if int(r[0]) < cut][::-1]}}}]
++    return gzip.compress(json.dumps(data).encode(),mtime=0)
++
++
++def approved_snapshot(profile):
++    """A prior, finite-PF approval. This particular one-trade forward replay is not its OOS."""
++    catalog = '0'*64
++    campaign = campaign_id(catalog, profile)
++    model = sma.native_strategy(SYMBOL,profile["fixedQuoteUsdt"])
++    cut = FIRST + 1100*STEP
++    sha = hashlib.sha256(seed_archive(reference_rows(),cut)).hexdigest()
++    row = dict(symbol=SYMBOL,history_end_ms=cut,signal_klines_sha256=sha, strategy_id=model.name, strategy_def=model.model_dump(mode="json"),
++               campaign_id=campaign, rule_version=SMA_PRESET, preset=SMA_PRESET,
++               source="quantinsight.registry/"+SMA_PRESET,timeframe="2h",sweep_minutes=120,exit_mode=sma.EXIT_POLICY,
++               hold_bars=None,warmup_bars=sma.warmup_bars(),strategy_parameters=sma.parameters(),
++               history_start_ms=FIRST,rule_hash=sma.rule_hash(),ledger_complete=True,outcome="PASS",
++               net_gains_usdt="20",net_losses_usdt="10",max_drawdown_fraction=[1,100],trades=2,
++               fixed_quote_usdt=profile["fixedQuoteUsdt"],fee_bps=profile["feeBps"],slippage_bps=profile["slippageBps"],
++               tick_size="0.0001",quantity_step="0.00001",minimum_quantity="0.00001",minimum_notional_usdt="1")
++    return {"campaign_id":campaign,"profile":{"research_profile":profile,"rule_version":SMA_PRESET,
++            "catalog_id":catalog,"history_start_ms":FIRST,"sweep_minutes":120,"timeframe":"2h"},"approved":[row]}
++
++
++class ReplayWallet:
++    """Real wallet/decision SQL paths; only time, public candles and tickers are fixtures."""
++    def __init__(self, path, profile, snapshot, candles, *, wallet_id=WALLET):
++        self.path = Path(path)
++        self.path.mkdir(exist_ok=True,parents=True)
++        self.wallet_id = wallet_id
++        self.db = sqlite3.connect(self.path / (wallet_id + ".sqlite3"))
++        self.feed_db = sqlite3.connect(self.path / "observations.sqlite3")
++        self.feed = market.Feed(self.feed_db)
++        self.policy = {**paper.DEFAULT,"intent":"start","paperEntries":True,"paperWalletId":wallet_id,
++                       "researchProfile":profile}
++        self.gate = SimpleNamespace(policy=lambda:self.policy,lock=nullcontext)
++        (self.path/"factory.json").write_text(json.dumps(snapshot))
++        spec = snapshot["approved"][0]
++        symbol = spec["symbol"]
++        cut, anchor = spec["history_end_ms"], spec["history_start_ms"]
++        archive = (self.path/"campaigns"/spec["campaign_id"]/"public_data"/
++                   f"{symbol}.sweep-120m.{anchor}-{cut}.json.gz")
++        if not archive.exists():
++            archive.parent.mkdir(parents=True, exist_ok=True)
++            archive.write_bytes(seed_archive(candles,cut))
++        self.feed.sma_history
++        with self.feed_db:
++            self.feed_db.executemany("INSERT OR IGNORE INTO observed_bars_2h VALUES (?,?,?,?)",
++                ((symbol,int(row[0]),json.dumps(row),int(row[0])+STEP) for row in candles if int(row[0]) >= cut))
++
++    def close(self):
++        if self.feed_db is not None:
++            self.feed.close()
++            self.feed_db.close()
++            self.db.close()
++            self.feed_db = None
++
++    def state(self):
++        return paper.ledger(self.db)
++
++    def cycle(self, now, price):
++        quote = {"at":now,"event":now,"last":str(price),"mark":str(price),"next_funding":now+365*24*3600_000}
++        with (patch.object(paper,"milliseconds",return_value=now),patch.object(market,"milliseconds",return_value=now),
++              patch.object(paper,"quote",return_value=quote),patch.object(market.CandleRequests,"fetch",side_effect=AssertionError("missing fixture"))):
++            return paper.cycle(self.db,self.feed,self.path,self.gate,self.wallet_id)
++
++
++class SmaPaperTest(unittest.TestCase):
++    def test_native_signal_market_fill_bracket_dedup_and_recovery(self):
++        rows = reference_rows()
++        reference = sma.evaluate(SYMBOL,sma.candle_frame(rows),FIRST+1000*STEP)
++        event, = (r for r in reference.values() if r["outcome"]=="PASS")
++        end = event["bar_end"]
++        self.assertEqual(paper.iso(end-1),"2025-04-08T21:59:59+00:00")
++        self.assertAlmostEqual(float(event["features"]["planned_initial_stop"]),112.275168,places=5)
++        snapshot = approved_snapshot(PROFILE)
++        signal_price = float(event["features"]["reference_price"])
++        with TemporaryDirectory() as tmp:
++            def wallet():
++                w = ReplayWallet(tmp,PROFILE,snapshot,rows)
++                self.addCleanup(w.close)
++                return w
++            account = wallet()
++            self.assertEqual(account.cycle(end-100,signal_price)["approved_count"],1)
++            opened = account.cycle(end+100,signal_price)
++            self.assertEqual(opened["errors"],[])
++            pos, = opened["positions"]
++            self.assertEqual(pos["entry_event_id"],event["event_id"])
++            recorded, = opened["observations"]
++            self.assertEqual(recorded["receipts"]["short"]["outcome"],"DISABLED")
++            self.assertEqual(recorded["receipts"]["long"]["available_at"],end+100)
++            self.assertEqual(account.db.execute("SELECT COUNT(*) FROM live_signals.live_signal_events").fetchone()[0],0)
++            self.assertFalse(pos["bracket_active"])
++            self.assertAlmostEqual(float(pos["entry_price"]),signal_price*1.0007,places=8)
++            self.assertAlmostEqual(float(pos["stop_price"]),signal_price-4,places=8)
++            account.close()
++            account = wallet()
++            repeat = account.cycle(end+200,signal_price)
++            self.assertEqual(len(repeat["fills"]),1)
++            self.assertEqual(len(repeat["observations"]),1)
++            self.assertEqual(repeat["sma_crossover_protocol"],1)
++            first = account.cycle(end+STEP+100,rows[(end-FIRST)//STEP][4])
++            self.assertTrue(first["positions"][0]["bracket_active"])
++            self.assertEqual({s["purpose"] for s in first["orders"]}, {"entry","stop","target"})
++            # A stopped process catches up chronologically, regardless of a different latest ticker.
++            last = account.cycle(FIRST+len(rows)*STEP+100,rows[-1][4])
++            self.assertEqual(last["errors"],[])
++            self.assertEqual(last["positions"],[])
++            trade, = last["trades"]
++            self.assertEqual(trade["entry_event_id"],event["event_id"])
++            self.assertEqual(trade["exit_reason"],"take_profit")
++            self.assertAlmostEqual(float(trade["exit_price"]),(signal_price+12)*.9993,places=8)
++            self.assertEqual({s["purpose"]:s["status"] for s in last["orders"]},
++                             {"entry":"filled","stop":"cancelled","target":"filled"})
++            self.assertEqual(len(last["fills"]),2)
++            self.assertEqual(account.db.execute("SELECT COUNT(*) FROM live_signals.live_signal_events").fetchone()[0],0)
++
++    def test_recovery_accounts_for_funding_only_until_protection_fill(self):
++        snapshot, rows = approved_snapshot(PROFILE), reference_rows()
++        end = 1744149600000
++        with TemporaryDirectory() as tmp:
++            account = ReplayWallet(tmp,PROFILE,snapshot,rows)
++            try:
++                account.cycle(end-100,116)
++                qty = Decimal(account.cycle(end+100,116)["positions"][0]["quantity"])
++                st = account.state()
++                due = end+2*STEP
++                st["positions"][SYMBOL]["next_funding"] = due
++                with account.db:
++                    paper.save(account.db,st)
++                def settlements(path, **params):
++                    self.assertEqual(path,"funding/history")
++                    times = [due, end+35*STEP]
++                    return ({"list":[{"symbol":SYMBOL,"fundingRateTimestamp":str(t)} for t in times
++                                     if params["startTime"] <= t <= params["endTime"]]},None,None,None)
++                with patch.object(market,"public",side_effect=settlements), patch.object(
++                        paper,"funding_record",return_value=(Decimal(".001"),Decimal(100))) as record:
++                    last = account.cycle(end+40*STEP+100,140)
++                    self.assertEqual(last["errors"],[])
++                    self.assertEqual(last["trades"][0]["exit_reason"],"take_profit")
++                    self.assertEqual(Decimal(last["trades"][0]["funding_usdt"]),-qty*Decimal(".1"))
++                    again = account.cycle(end+40*STEP+200,140)
++                    self.assertEqual(again["cash_usdt"], last["cash_usdt"])
++                    self.assertEqual(again["pending_funding_count"],0)
++                    record.assert_called_once_with(SYMBOL,due)
++            finally:
++                account.close()
++
++    def test_two_wallets_enroll_independently_and_verified_seed_is_required(self):
++        rows, snapshot = reference_rows(), approved_snapshot(PROFILE)
++        # The exact UTC close from the independent, registered reference.
++        end = 1744149600000
++        with TemporaryDirectory() as tmp:
++            accounts = [ReplayWallet(tmp,PROFILE,snapshot,rows,wallet_id=name) for name in ("first","second")]
++            try:
++                for account in accounts:
++                    self.assertEqual(account.cycle(end-100,116)["approved_count"],1)
++                receipts = []
++                for account in accounts:
++                    mark = account.cycle(end+100,116)
++                    self.assertEqual(mark["errors"],[])
++                    receipts.append(mark["positions"][0]["entry_event_id"])
++                    self.assertEqual(len(account.cycle(end+200,116)["fills"]),1)
++                self.assertEqual(receipts[0],receipts[1])
++            finally:
++                for account in accounts:
++                    account.close()
++        with TemporaryDirectory() as tmp:
++            account = ReplayWallet(tmp,PROFILE,snapshot,rows)
++            try:
++                archive, = (Path(tmp)/"campaigns").rglob("*.json.gz")
++                archive.write_bytes(b"corrupt")
++                account.cycle(end-100,116)
++                status = account.cycle(end+100,116)
++                self.assertEqual(status["fills"],[])
++                receipt = status["observations"][0]["receipts"]["long"]
++                self.assertEqual(receipt["outcome"],"UNAVAILABLE")
++                self.assertEqual(receipt["reasons"],["factory_sma_history_digest_mismatch"])
++            finally:
++                account.close()
++
++    def test_admission_requires_paper_approved_definition_and_matching_policy(self):
++        snapshot = approved_snapshot(PROFILE)
++        row = snapshot["approved"][0]
++        self.assertTrue(paper.approval(row,snapshot["campaign_id"],PROFILE))
++        for invalid in ({"exit_mode":"sweep_wick_3r"},{"rule_hash":"old"},{"rule_version":"sweep"},
++                        {"slippage_bps":100},{"hold_bars":2},{"strategy_def":{}},{"sweep_minutes":15}):
++            self.assertFalse(paper.approval({**row,**invalid},snapshot["campaign_id"],PROFILE),invalid)
++        with TemporaryDirectory() as tmp:
++            account = ReplayWallet(tmp,PROFILE,snapshot,reference_rows())
++            try:
++                account.policy["paperEntries"] = False
++                status = account.cycle(FIRST+1001*STEP+10,100)
++                self.assertEqual(status["approved_count"],0)
++                self.assertEqual(status["fills"],[])
++            finally:
++                account.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/ops/control.py b/ops/control.py
+index 5222b7c..563e5f3 100644
+--- a/ops/control.py
++++ b/ops/control.py
+@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ from ops.control_state import ControlGate, MONITOR_ACTIONS, active_lock, atomic_json, read_json, valid_monitor_execution
+ from monitor.wallets import NAME as WALLET_NAME, selection as wallet_selection, selection_lock as wallet_selection_lock
+ from ops.cpu_list import physical_cpus, select_cpus
+-from research_profile import DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
++from research_profile import SMA_PRESET, DEFAULT_PROFILE, LIVE_POLICY_VERSION, campaign_id, capabilities, normalize_profile, same_profile
+
+ PROJECT = Path(__file__).resolve().parents[1]
+
+@@ -279,7 +279,7 @@ def reconcile(root, policy, launch=ensure_unit):
+                         errors[role] = "Worker service: " + ", ".join(health)
+             except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                 errors[role] = str(exc)[:320]
+-    atomic_json(root / "control-runtime.json", dict(monitor_control_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
++    atomic_json(root / "control-runtime.json", dict(monitor_control_protocol=1, sma_crossover_protocol=1, sweep_timeframe_protocol=1, revision=policy["revision"], research_protocol=1, campaign_run_protocol=1, sweep_bracket_protocol=1, paper_execution_protocol=1, position_slots_protocol=1, technical_search_protocol=1, research_window_protocol=2, execution_policy_protocol=1, live_policy_version=LIVE_POLICY_VERSION, errors=errors,
+                 heartbeat=datetime.now(timezone.utc).isoformat()))
+
+
+@@ -371,6 +371,9 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+
+     def validate(old):
+         if monitor_command:
++            if (command["action"] == "configure-monitor" and
++                    (old.get("researchProfile") or {}).get("preset") == SMA_PRESET):
++                return 409, "A política de saída da SMA Crossover pertence à versão aprovada."
+             factory = read_json(root / "factory.json")
+             if (old["intent"] is None or (old["lastCommand"] or {}).get("action") == "reset" or
+                     obj["campaignId"] != factory.get("campaign_id") or not snapshot_matches(old, factory)):
+@@ -401,8 +404,9 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+             paper = command["profile"].get("paperExecution")
+             wallet = command.get("paperWalletId")
+             two_hour_sweep = command["profile"].get("timeframe") == "2h"
++            sma = command["profile"]["preset"] == SMA_PRESET
+             if two_hour_sweep and (not command.get("paperEntries", True) or not wallet):
+-                return 400, "Select a Paper wallet for 2h Liquidity Sweep research."
++                return 400, "Select a Paper wallet for 2h research."
+             if (paper or wallet) and not command.get("paperEntries", True):
+                 return 400, "Paper execution requires a Paper destination."
+             if paper and not wallet:
+@@ -435,6 +439,8 @@ def dispatch(root, verb, obj, *, manager=check_manager, ensure=ensure_unit):
+                 if not active_lock(root / lockfile):
+                     continue
+                 info = read_json(root / heartbeat)
++                if sma and info.get("sma_crossover_protocol") != 1:
++                    return 409, f"The running {name} must load the SMA Crossover Paper preset."
+                 if two_hour_sweep and info.get("sweep_timeframe_protocol") != 1:
+                     return 409, f"The running {name} must load support for 2h Paper sweeps."
+                 if (paper or wallet) and info.get("paper_execution_protocol") != 1:
+diff --git a/research_profile.py b/research_profile.py
+index 015c1c6..ce201c0 100644
+--- a/research_profile.py
++++ b/research_profile.py
+@@ -13,6 +13,19 @@ SLIPPAGE_BPS = 2
+ LIVE_POLICY_VERSION = 2
+ DEFAULT_MAX_LEVERAGE = 10
+ MAX_POSITION_LIMIT = 256
++SMA_PRESET = "sma_crossover_long_rsima@1.0.0"
++SMA_EXIT_MODE = "sma_atr_delayed_v1"
++SMA_PARAMETERS = {
++    "short_sma_length": 50, "long_sma_length": 100, "rsi_length": 14, "rsi_ma_length": 200,
++    "atr_length": 14, "stop_atr_mult": 2.0, "risk_reward": 3.0, "use_breakeven": True,
++    "breakeven_value": 1.0,
++}
++SMA_DEFAULTS = {
++    "preset": SMA_PRESET, "timeframe": "2h", "exitMode": SMA_EXIT_MODE, "strategyParameters": SMA_PARAMETERS,
++    "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS,
++}
++SELECTED_UNIVERSE = "selected_crypto_usdt_perpetuals"
++SYMBOL_PATTERN = r"^[A-Z0-9][A-Z0-9-]{0,51}USDT$"
+ FIXED = {
+     "intent": "start_research_and_paper",
+     "preset": PRESET,
+@@ -164,10 +177,44 @@ def research_options(raw):
+     return options
+
+
++def sma_options(raw):
++    if raw.get("preset") != SMA_PRESET:
++        return {}
++    fields = {key: raw.pop(key, default) for key, default in SMA_DEFAULTS.items() if key != "preset"}
++    params = fields["strategyParameters"]
++    if (fields["timeframe"] != "2h" or fields["exitMode"] != SMA_EXIT_MODE or
++            not isinstance(params, dict) or params != SMA_PARAMETERS or
++            any(isinstance(v, bool) != isinstance(SMA_PARAMETERS[k], bool) for k, v in params.items())):
++        raise ValueError("Use the canonical SMA Crossover 1.0.0 parameters, 2h bars and original delayed ATR bracket.")
++    fields["strategyParameters"] = dict(SMA_PARAMETERS)
++    if raw.keys() & {"technicalSearch", "riskRewardMultiple", "requireLeverage10x"}:
++        raise ValueError("The canonical long-only SMA preset requires its registered signal and ATR bracket.")
++    policy = raw.get("paperExecution")
++    if policy is not None:
++        policy = paper_policy(policy)
++        if any(policy.get(key, "market") != "market" for key in ("entryMode", "exitMode", "stopMode")):
++            raise ValueError("The canonical SMA Paper profile uses market fills and the original protection timing.")
++        if policy.get("positionSizing", "fixed_notional") != "fixed_notional" or policy.get("leverage", 1) != 1 or "maxSpreadBps" in policy:
++            raise ValueError("Use a fixed USDT notional at 1× for canonical SMA Paper replay.")
++    for name in ("feeBps", "slippageBps"):
++        fields[name] = checked_number(fields[name], 0)
++        if fields[name] >= 10_000:
++            raise ValueError(f"{name} must be below 10000 bps.")
++    if raw.get("symbolUniverse") == SELECTED_UNIVERSE:
++        symbols = raw.pop("symbols", None)
++        if (not isinstance(symbols, list) or not 1 <= len(symbols) <= 1024 or
++                any(not isinstance(sym, str) or not re.fullmatch(SYMBOL_PATTERN, sym) for sym in symbols) or
++                len(set(symbols)) != len(symbols)):
++            raise ValueError("Supply distinct Bybit Linear USDT contract symbols for the selected universe.")
++        fields["symbols"] = sorted(symbols)
++    return fields
++
++
+ def normalize_profile(raw):
+     if isinstance(raw, dict):
+         raw = {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **raw}
+-    options = research_options(raw) if isinstance(raw, dict) else {}
++    sma = sma_options(raw) if isinstance(raw, dict) else {}
++    options = {**sma, **research_options(raw)} if isinstance(raw, dict) else {}
+     if isinstance(raw, dict) and "runId" in raw:
+         run_id = raw.pop("runId")
+         if not isinstance(run_id, str) or str(UUID(run_id)) != run_id:
+@@ -181,9 +228,14 @@ def normalize_profile(raw):
+         live_policy["livePolicyVersion"] = version
+     if not isinstance(raw, dict) or raw.keys() != DEFAULT_PROFILE.keys():
+         raise ValueError("Research profile fields must match the capability manifest.")
+-    if any(raw[k] != v for k, v in FIXED.items()):
++    fixed = dict(FIXED)
++    if sma:
++        fixed["preset"] = SMA_PRESET
++        if "symbols" in sma:
++            fixed["symbolUniverse"] = SELECTED_UNIVERSE
++    if any(raw[k] != v for k, v in fixed.items()):
+         raise ValueError("Unsupported research intent, preset, venue or universe.")
+-    result = dict(FIXED)
++    result = dict(fixed)
+     for name, (low, high) in LIMITS.items():
+         value = raw[name]
+         if type(value) not in (float, int):
+@@ -217,7 +269,8 @@ def campaign_id(catalog_id, profile):
+     if not isinstance(catalog_id, str) or not re.fullmatch("[0-9a-f]{64}", catalog_id):
+         raise ValueError("Invalid content hash of the pinned Bybit catalog.")
+     normalized = normalize_profile(profile)
+-    prefix = f"bybit-{catalog_id[:16]}-{PRESET}"
++    preset_slug = normalized["preset"].replace("@", "-v")
++    prefix = f"bybit-{catalog_id[:16]}-{preset_slug}"
+     if normalized == DEFAULT_PROFILE:
+         return prefix + "-pf12"
+     # Retain the historical digest for all profiles with legacy window values.
+@@ -235,11 +288,24 @@ def capabilities():
+     return {
+         "version": 1, "executionRoutingVersion": 1, "algoMakerPolicyVersion": 1, "campaignRunVersion": 1,
+         "paperExecutionVersion": 1,
+-        "defaults": defaults,
++        "defaults": defaults, "presetDefaults": {SMA_PRESET: SMA_DEFAULTS},
++        "registeredStrategies": {SMA_PRESET: {
++            "destinations": ["paper"], "directions": ["long"], "warmupBars": 1000,
++            "signal": "SMA50 crosses above SMA100 with RSI14 above its 200-bar mean; previous RSI mean required.",
++            "protection": "2 ATR from signal close; 3R target; breakeven to signal close at 1R. First bracket at next 2h close.",
++            "universe": "Bybit Linear USDT catalog or explicit symbols. Funding from recorded settlements.",
++        }},
+         "profileSchema": {
+             "type": "object", "additionalProperties": False, "required": list(defaults),
+             "properties": {
+                 **{k: {"type": "string", "const": v} for k, v in FIXED.items()},
++                "preset": {"type": "string", "enum": [PRESET, SMA_PRESET]},
++                "symbolUniverse": {"type": "string", "enum": [FIXED["symbolUniverse"], SELECTED_UNIVERSE]},
++                "symbols": {"type": "array", "minItems": 1, "maxItems": 1024, "uniqueItems": True,
++                            "items": {"type": "string", "pattern": SYMBOL_PATTERN}},
++                "strategyParameters": {"type": "object", "const": SMA_PARAMETERS},
++                "feeBps": {"type": "number", "minimum": 0, "exclusiveMaximum": 10000},
++                "slippageBps": {"type": "number", "minimum": 0, "exclusiveMaximum": 10000},
+                 "livePolicyVersion": {"type": "integer", "const": LIVE_POLICY_VERSION},
+                 **{k: {"type": "number", "minimum": lo, "maximum": hi, "multipleOf": 0.000001}
+                    for k, (lo, hi) in LIMITS.items()},
+@@ -250,21 +316,21 @@ def capabilities():
+                 "drawdownComparison": {"type": "string", "enum": ["lt", "lte"]},
+                 "technicalSearch": TECHNICAL_SCHEMA,
+                 "timeframe": {"type": "string", "enum": list(TIMEFRAME_MINUTES),
+-                              "description": "Intervalo dos candles LAST fechados para o sweep: 15m (padrão) ou 2h em Paper. As saídas por barras usam o mesmo intervalo."},
++                              "description": "Candles Bybit LAST fechados. O Sweep usa 15m por padrão e admite 2h em Paper. O preset SMA Crossover exige 2h."},
+                 "paperExecution": PAPER_SCHEMA,
+                 "riskRewardMultiple": {"type": "number", "exclusiveMinimum": 0,
+                                        "description": "Múltiplo do risco até o alvo fixo do sweep em Paper."},
+-                "exitMode": {"type": "string", "const": EXIT_MODE,
+-                             "description": "Stop no pavio do sweep e alvo a partir do fill. Padrão 3R. Em Paper riskRewardMultiple escolhe o múltiplo."},
++                "exitMode": {"type": "string", "enum": [EXIT_MODE, SMA_EXIT_MODE],
++                             "description": "sweep_wick_3r usa o pavio do Sweep e o preço do fill. sma_atr_delayed_v1 usa ATR do candle SMA e ativa a proteção no fechamento seguinte."},
+                 "requireLeverage10x": {"type": "boolean"},
+                 "factoryCpuCores": {"type": "integer", "minimum": 1, "maximum": 8},
+             },
+         },
+-        "universe": "Todos os perpétuos cripto Bybit Linear liquidados em USDT do catálogo datado.",
+-        "signal": "Liquidity Sweep direcional. Compra após pavio atravessar a zona inferior e fechar acima; venda simétrica.",
++        "universe": "Perpétuos cripto Bybit Linear USDT do catálogo datado. O preset SMA também aceita lista explícita de contratos.",
++        "signal": "O preset padrão usa Liquidity Sweep direcional. registeredStrategies descreve as entradas e direções dos outros presets.",
+         "zoneSource": "Pivôs de preço confirmados e sobrepostos da QuantInsight, em candles nativos Bybit LAST do timeframe de sinal solicitado.",
+         "zonePriority": "Priorizar número de pivôs sobrepostos; desempatar por distância à abertura do candle.",
+-        "unsupported": ["heatmap de volume monetário de liquidações", "universos e mercados alternativos", "mercados sem dados disponíveis no worker"],
++        "unsupported": ["heatmap de volume monetário de liquidações", "mercados fora de Bybit Linear USDT", "mercados sem dados disponíveis no worker"],
+         "inherited": {"priceBasis": "LAST", "timeframe": "15m", "holdBars": [8, 16], "maxLeverage": DEFAULT_MAX_LEVERAGE,
+                       "warmupDays": 4, "feeBps": FEE_BPS, "slippageBps": SLIPPAGE_BPS},
+         "exits": "Na ausência de exitMode, as variantes saem após 8 ou 16 barras. sweep_wick_3r usa a mínima LAST do candle de sinal para stop da compra ou máxima para venda, alvo fixo de 3R a partir da entrada executada e cancelamento da proteção restante. No replay, gaps usam a abertura e conflito intrabar usa stop primeiro.",
+diff --git a/sma_crossover.py b/sma_crossover.py
+new file mode 100644
+index 0000000..18a9202
+--- /dev/null
++++ b/sma_crossover.py
+@@ -0,0 +1,226 @@
++"""Shared QuantInsight/AlgoMaker contract for the canonical 2h paper SMA crossover."""
++from decimal import Decimal
++from functools import lru_cache
++import hashlib
++import json
++import math
++import time
++
++
++from research_profile import SMA_EXIT_MODE as EXIT_POLICY, SMA_PARAMETERS, SMA_PRESET
++
++STRATEGY_ID, VERSION = SMA_PRESET.split("@")
++STEP_MS = 2 * 60 * 60_000
++COLUMN = "qi_sma_crossover_long_rsima_v1_2h"
++OHLC = ("open", "high", "low", "close")
++
++
++@lru_cache(maxsize=1)
++def _registry():
++    from quantinsight.strategies import build_builtin_strategy_registry
++    return build_builtin_strategy_registry()
++
++
++def parameters():
++    registered = _registry().definition(STRATEGY_ID, VERSION).validate_parameters()
++    if registered != SMA_PARAMETERS:
++        raise ValueError("Installed QuantInsight SMA defaults differ from the pinned campaign profile")
++    return registered
++
++
++@lru_cache(maxsize=1)
++def warmup_bars():
++    return _registry().backtest_warmup_bars(STRATEGY_ID, VERSION, parameters())
++
++
++@lru_cache(maxsize=1)
++def rule_hash():
++    payload = {"strategy": STRATEGY_ID, "version": VERSION, "parameters": parameters(),
++               "exitPolicy": EXIT_POLICY, "timeframe": "2h", "priceBasis": "LAST", "side": "long",
++               "warmupBars": warmup_bars()}
++    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
++
++
++def native_strategy(symbol, nominal):
++    from mm_engine.strategy.ast import IndicatorDecl, RiskConfig, StrategyDef, all_of, cmp_gt, const, ref
++    from quantinsight.structure_flow.algomaker import _column_reader, _register_specs
++
++    _register_specs([(COLUMN.upper(), _column_reader(COLUMN, rule_hash()), [])],
++                    "Confirmed long setup from QuantInsight SMA crossover 1.0.0")
++    return StrategyDef(
++        name=f"{symbol}:{STRATEGY_ID}@{VERSION}", long_only=True,
++        indicators=[IndicatorDecl(id=COLUMN, code=COLUMN.upper())],
++        entry_long=all_of(cmp_gt(ref(COLUMN, "valid"), const(.5)), cmp_gt(ref(COLUMN), const(.5))),
++        risk=RiskConfig(sizing="fixed_quote", fixed_quote=nominal),
++    )
++
++
++class CandleError(ValueError):
++    def __init__(self, reason):
++        self.reason = reason
++        super().__init__(reason)
++
++
++def candle_frame(rows, *, now_ms=None, expected_start_ms=None, expected_end_ms=None):
++    """Decode chronological native Bybit LAST rows; exclusive ends use the UTC exchange clock."""
++    import pandas as pd
++
++    marks, prices = [], []
++    observed = time.time_ns() // 1_000_000 if now_ms is None else now_ms
++    for row in rows:
++        try:
++            stamp = int(str(row[0]))
++            values = [float(n) for n in row[1:6]]
++            op, hi, lo, cl, vol = values
++        except (TypeError, KeyError, IndexError, ValueError, OverflowError):
++            raise CandleError("missing_or_invalid_ohlcv") from None
++        if (not all(map(math.isfinite, values)) or min(op, cl) < lo or max(op, cl) > hi
++                or lo <= 0 or vol < 0):
++            raise CandleError("missing_or_invalid_ohlcv")
++        if stamp % STEP_MS or (marks and stamp != marks[-1] + STEP_MS):
++            raise CandleError("incomplete_contiguous_2h_history")
++        if stamp + STEP_MS > observed:
++            raise CandleError("candle_still_open")
++        marks.append(stamp)
++        prices.append(values)
++    if (not marks or (expected_start_ms is not None and marks[0] != expected_start_ms) or
++            (expected_end_ms is not None and marks[-1] + STEP_MS != expected_end_ms)):
++        raise CandleError("incomplete_contiguous_2h_history")
++    index = pd.to_datetime(marks, unit="ms", utc=True)
++    frame = pd.DataFrame(prices, index=index, columns=(*OHLC, "volume"))
++    frame["close_time"] = index + pd.Timedelta(milliseconds=STEP_MS - 1)
++    frame["is_closed"] = True
++    return frame
++
++
++def _request(symbol, **kwargs):
++    from quantinsight.exchange_types import Exchange, ExchangeProduct
++    from quantinsight.market_data.models import InstrumentIdentity
++    from quantinsight.strategies import StrategyMarketContext, StrategyRunRequest
++
++    context = StrategyMarketContext(
++        instrument=InstrumentIdentity(exchange=Exchange.BYBIT, product=ExchangeProduct.PERPETUALS, symbol=symbol),
++        timeframe="2h",
++    )
++    return StrategyRunRequest(strategy_id=STRATEGY_ID, strategy_version=VERSION,
++                              parameters=parameters(), context=context, **kwargs)
++
++
++def _millis(stamp):
++    from pandas import Timestamp
++    # Timestamp.value is in nanoseconds independent of the DatetimeIndex's resolution.
++    return Timestamp(stamp).value // 1_000_000
++
++
++def evaluate(symbol, frame, start_ms, *, available_at_ms=None, nominal=250):
++    """Evaluate every eligible 2h bar from the same fixed indicator seed used in training.
++
++    The registry supplies the setup event, indicator metadata and planned risk. AlgoMaker
++    consumes its explicit validity and event columns. No fills are generated here.
++    """
++    from mm_engine.strategy.evaluator import evaluate_strategy
++    from quantinsight.strategies import StrategyRunMode
++
++    out = _registry().run(_request(symbol, mode=StrategyRunMode.SIGNALS), frame)
++    opened = [_millis(stamp) for stamp in frame.index]
++    events = {_millis(signal.time) + 1 - STEP_MS: signal for signal in out.signals}
++    native = frame[[*OHLC, "volume"]].reset_index(drop=True)
++    native["timestamp"] = opened
++    native[COLUMN] = [int(stamp in events) for stamp in opened]
++    required = warmup_bars()
++    native[COLUMN + "_valid"] = [i >= required for i in range(len(frame))]
++    flags = evaluate_strategy(native_strategy(symbol, nominal), native)["entry_long"]
++    plotted = {plot.id: {_millis(point.time):
++                         float(point.value) for point in plot.points} for plot in out.plots}
++    receipts = {}
++    for i, stamp in enumerate(opened):
++        if stamp < start_ms:
++            continue
++        end = stamp + STEP_MS
++        ready = bool(native[COLUMN + "_valid"].iat[i])
++        event = events.get(stamp) if ready else None
++        confirmed = bool(flags.iloc[i])
++        if confirmed != (event is not None):
++            raise RuntimeError("SMA registry receipt diverges from the native AlgoMaker entry")
++        features = {k: points[stamp] for k, points in plotted.items() if stamp in points}
++        if i:
++            for key, points in plotted.items():
++                if opened[i-1] in points:
++                    features[key + "_previous"] = points[opened[i-1]]
++        if i == len(opened) - 1:
++            features.update(out.execution_metadata["live_indicators"])
++        if event:
++            features.update(event.metadata)
++        features["reference_price"] = str(event.price) if event else str(native.close.iat[i])
++        features["confirmed_at_ms"] = end - 1
++        receipts[stamp] = {
++            "outcome": "PASS" if confirmed else "FAIL" if ready else "UNAVAILABLE",
++            "event_id": event.event_id if event else None,
++            "reasons": [] if confirmed else ["sma_long_setup_absent" if ready else "insufficient_sma_warmup"],
++            "bar_end": end, "confirmed_at_ms": end - 1,
++            "available_at": available_at_ms if available_at_ms is not None else end,
++            "features": features,
++        }
++    return receipts
++
++
++def backtest(symbol, frame, start_ms, execution):
++    """Public QuantInsight oracle: execution starts flat after the canonical warmup."""
++    import pandas as pd
++    from quantinsight.strategies import StrategyRunMode
++
++    start = pd.to_datetime(start_ms, utc=True, unit="ms")
++    if len(frame.loc[frame.index < start]) < warmup_bars():
++        raise CandleError("insufficient_sma_warmup")
++    return _registry().run(_request(symbol, mode=StrategyRunMode.BACKTEST, execution=execution,
++                                    backtest_start_time=start.to_pydatetime()), frame)
++
++
++def new_bracket(receipt):
++    if receipt["outcome"] != "PASS" or not receipt["event_id"]:
++        raise ValueError("A confirmed SMA setup is required")
++    f = receipt["features"]
++    return {"version": EXIT_POLICY, "event_id": receipt["event_id"],
++            "last_bar_open_ms": receipt["bar_end"] - STEP_MS, "armed": False, "breakeven_active": False,
++            "reference_price": str(f["reference_price"]), "initial_stop": str(f["planned_initial_stop"]),
++            "active_stop": str(f["planned_initial_stop"]), "take_profit": str(f["planned_take_profit"]),
++            "breakeven_trigger": str(f["planned_breakeven_trigger"])}
++
++
++def advance_bracket(state, open_ms, opening, high, low, close):
++    """Apply one closed candle to a persisted long bracket; emit an unslipped exit."""
++    if state["version"] != EXIT_POLICY:
++        raise ValueError("Unknown SMA protection policy")
++    previous = state["last_bar_open_ms"]
++    if open_ms <= previous or state.get("closed"):
++        return state, None
++    if open_ms != previous + STEP_MS:
++        raise CandleError("missing_sma_protection_bar")
++    op, hi, lo, cl = (Decimal(str(x)) for x in (opening, high, low, close))
++    if not all(x.is_finite() and x > 0 for x in (op, hi, lo, cl)) or lo > min(op, cl) or hi < max(op, cl):
++        raise CandleError("missing_or_invalid_ohlcv")
++    next_state = {**state, "last_bar_open_ms": open_ms}
++    stop, target = Decimal(state["active_stop"]), Decimal(state["take_profit"])
++    be = state["breakeven_active"]
++
++    def exit_at(price, reason, basis):
++        return {**next_state, "closed": True}, {"price": str(price), "reason": reason, "time_basis": basis,
++                "at_ms": open_ms + STEP_MS - 1 if basis == "bar_close" else open_ms}
++
++    if state["armed"]:
++        if op <= stop:
++            return exit_at(op, "breakeven_gap" if be else "stop_gap", "bar_open")
++        if op >= target:
++            return exit_at(op, "take_profit_gap", "bar_open")
++        if lo <= stop:
++            return exit_at(stop, "breakeven" if be else "stop_loss", "bar_intrabar_unknown")
++        if hi >= target:
++            return exit_at(target, "take_profit", "bar_intrabar_unknown")
++    if not be and hi >= Decimal(state["breakeven_trigger"]):
++        next_state.update(breakeven_active=True, active_stop=state["reference_price"])
++    next_state["armed"] = True
++    if cl <= Decimal(next_state["active_stop"]):
++        return exit_at(cl, "breakeven_close" if next_state["breakeven_active"] else "stop_close", "bar_close")
++    if cl >= target:
++        return exit_at(cl, "take_profit_close", "bar_close")
++    return next_state, None
+diff --git a/test_sma_crossover.py b/test_sma_crossover.py
+new file mode 100644
+index 0000000..4fec8f0
+--- /dev/null
++++ b/test_sma_crossover.py
+@@ -0,0 +1,141 @@
++"""Closed-bar and protection parity with the pinned QuantInsight SMA strategy."""
++import json
++import unittest
++
++import numpy as np
++import pandas as pd
++from quantinsight.backtest.ohlc_bracket import BracketBacktestConfig, BracketSetup, run_ohlc_bracket_backtest
++
++from sma_crossover import (CandleError, STEP_MS, advance_bracket, backtest, candle_frame, evaluate,
++                           native_strategy, new_bracket, parameters, warmup_bars)
++
++FIRST = pd.Timestamp("2025-01-01", tz="UTC").value // 1_000_000
++CONFIRMED = pd.Timestamp("2025-04-08T21:59:59.999Z").value // 1_000_000
++
++
++def fixture(prices):
++    return [[FIRST + i * STEP_MS, c, c + 1, c - 1, c, 100] for i, c in enumerate(prices)]
++
++
++class CrossoverTests(unittest.TestCase):
++    def test_registry_fixture_gate_anchor_and_truncation(self):
++        inputs = fixture(np.r_[np.linspace(200, 100, 1150), np.linspace(100.2, 200, 150)])
++        frame = candle_frame(inputs)
++        start = FIRST + 1000 * STEP_MS
++        receipts = evaluate("BTCUSDT", frame, start)
++        self.assertEqual(len(receipts), 300)
++        signal, = [r for r in receipts.values() if r["outcome"] == "PASS"]
++        self.assertEqual(signal["confirmed_at_ms"], CONFIRMED)
++        self.assertEqual(signal["event_id"], "sma_crossover_long_rsima:1.0.0:656024522637367debe165c1146f1718")
++        self.assertEqual(warmup_bars(), 1000)
++        self.assertEqual(parameters()["rsi_ma_length"], 200)
++        strategy = native_strategy("BTCUSDT", 250)
++        self.assertTrue(strategy.long_only)
++        self.assertIsNone(strategy.entry_short)
++        fields = signal["features"]
++        for name, expected in (("reference_price", 116.275168), ("planned_initial_stop", 112.275168),
++                               ("planned_take_profit", 128.275168), ("planned_breakeven_trigger", 120.275168)):
++            self.assertAlmostEqual(float(fields[name]), expected, places=5)
++        key = CONFIRMED + 1 - STEP_MS
++        sliced = frame.loc[:pd.to_datetime(key, unit="ms", utc=True)]
++        latest = evaluate("BTCUSDT", sliced, key, available_at_ms=CONFIRMED + 3001)[key]
++        self.assertEqual(latest["event_id"], signal["event_id"])
++        self.assertEqual(latest["available_at"], CONFIRMED + 3001)
++        np.testing.assert_equal(json.loads(json.dumps(fields)), latest["features"])
++        reference = backtest("BTCUSDT", frame, start, {"force_close_last": False})
++        self.assertEqual(reference.trades[0].setup_event_id, signal["event_id"])
++        self.assertEqual(reference.metrics["closed_trades"], 1)
++        self.assertEqual(reference.trades[0].exit_reason, "take_profit")
++        self.assertFalse(backtest("BTCUSDT", frame, key + STEP_MS, {}).trades)
++        self.assertIsNone(backtest("BTCUSDT", sliced, start, {}).trades[0].exit_time)
++
++    def test_flat_rsi_equals_mean_descending_cross_and_already_above(self):
++        regimes = [
++            (np.ones(1200) * 100, "flat"),
++            (np.r_[np.linspace(100, 200, 1000), np.linspace(199.8, 100, 200)], "cross_down"),
++            (np.linspace(100, 200, 1200), "already_above"),
++        ]
++        for prices, case in regimes:
++            with self.subTest(case=case):
++                rows = fixture(prices)
++                results = evaluate("BTCUSDT", candle_frame(rows), FIRST + 1000 * STEP_MS)
++                self.assertEqual({r["outcome"] for r in results.values()}, {"FAIL"})
++                last = results[rows[-1][0]]["features"]
++                if case == "flat":
++                    self.assertEqual(last["rsi"], last["rsi_ma"])
++                elif case == "cross_down":
++                    self.assertTrue(any(r["features"]["short_sma_previous"] >= r["features"]["long_sma_previous"]
++                                        and r["features"]["short_sma"] < r["features"]["long_sma"]
++                                        for r in results.values()))
++                else:
++                    self.assertGreater(last["short_sma_previous"], last["long_sma_previous"])
++
++    def test_open_missing_and_insufficient_history_are_distinct(self):
++        rows = fixture([100, 101, 102])
++        for source, now, code in [
++            (rows, FIRST + 3 * STEP_MS - 1, "candle_still_open"),
++            ([rows[0], rows[-1]], FIRST + 3 * STEP_MS, "incomplete_contiguous_2h_history"),
++            ([[FIRST, 1, 2, 1, float("nan"), 2]], FIRST + STEP_MS, "missing_or_invalid_ohlcv"),
++        ]:
++            with self.subTest(code=code), self.assertRaisesRegex(CandleError, code):
++                candle_frame(source, now_ms=now)
++        short = evaluate("BTCUSDT", candle_frame(rows), FIRST)
++        self.assertEqual({r["outcome"] for r in short.values()}, {"UNAVAILABLE"})
++        self.assertEqual(short[FIRST]["reasons"], ["insufficient_sma_warmup"])
++
++
++class BracketTests(unittest.TestCase):
++    def test_persisted_bracket_matches_protection_order_fills_fees_and_drawdown(self):
++        # Setup at 100, ATR-risk 4, target 112, BE trigger 104. Exercise the first
++        # unprotected candle separately from gap and conflicting active-order touches.
++        examples = {
++            "first_range_ignored": ([(100, 101, 89, 101)], None),
++            "marketable_close": ([(100, 101, 90, 95)], "stop_close"),
++            "first_close_breakeven": ([(100, 105, 90, 99)], "breakeven_close"),
++            "adverse_gap": ([(100, 102, 97, 101), (90, 103, 88, 99)], "stop_gap"),
++            "both_touched": ([(100, 102, 97, 101), (101, 115, 95, 100)], "stop_loss"),
++            "take_profit": ([(100, 102, 96, 101), (101, 113, 99, 111)], "take_profit"),
++            "favorable_gap": ([(100, 102, 96, 101), (115, 116, 113, 114)], "take_profit_gap"),
++            "breakeven_after_close": ([(100, 103, 97, 101), (101, 105, 98, 103), (102, 103, 99, 101)], "breakeven"),
++        }
++        for name, (bars, reason) in examples.items():
++            with self.subTest(name=name):
++                rows = [[FIRST, 100, 101, 99, 100, 1]]
++                rows.extend([FIRST + i * STEP_MS, *bar, 1] for i, bar in enumerate(bars, 1))
++                frame = candle_frame(rows)
++                setup = BracketSetup(bar_time=frame.index[0], event_id="test", reference_price=100,
++                                     risk_distance=4, reward_multiple=3, breakeven_multiple=1)
++                config = BracketBacktestConfig(initial_cash=1000, fee_rate=.001, slippage_bps=5)
++                reference = run_ohlc_bracket_backtest(frame, [setup], config)
++                state = new_bracket({"event_id": "test", "outcome": "PASS", "bar_end": FIRST + STEP_MS,
++                                     "features": {"reference_price": "100", "planned_initial_stop": 96,
++                                     "planned_take_profit": 112, "planned_breakeven_trigger": 104}})
++                entry = 100 * 1.0005
++                qty = 1000 / (entry * 1.001)
++                entry_fee = qty * entry * .001
++                values = [qty * 100]
++                exit_fill = None
++                for row in rows[1:]:
++                    # Simulate restoring from the wallet between every candle.
++                    state, outcome = advance_bracket(json.loads(json.dumps(state)), row[0], *row[1:5])
++                    self.assertEqual(advance_bracket(state, row[0], *row[1:5]), (state, None))
++                    if outcome:
++                        exit_fill = float(outcome["price"]) * .9995
++                        self.assertEqual(outcome["reason"], reason)
++                        self.assertEqual(reference.trades[0].exit_reason, reason)
++                        self.assertAlmostEqual(exit_fill, reference.fills[-1].price)
++                        self.assertEqual(outcome["time_basis"], reference.fills[-1].time_basis)
++                        self.assertEqual(outcome["at_ms"], reference.fills[-1].event_time.value // 1_000_000)
++                        values.append(qty * exit_fill * .999)
++                    else:
++                        values.append(qty * row[4])
++                if reason is None:
++                    self.assertIsNone(exit_fill)
++                    self.assertIsNone(reference.trades[0].exit_time)
++                else:
++                    self.assertIsNotNone(exit_fill)
++                    pnl = qty * (exit_fill - entry) - entry_fee - qty * exit_fill * .001
++                    self.assertAlmostEqual(pnl, reference.trades[0].net_pnl)
++                np.testing.assert_allclose(values, reference.equity_curve.values, rtol=1e-12)
++                dd = np.array(values) / np.maximum.accumulate(values) - 1
++                np.testing.assert_allclose(dd, reference.drawdown.values, atol=1e-12)

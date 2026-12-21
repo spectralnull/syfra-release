@@ -1,0 +1,67 @@
+{
+  "date": "2026-12-20",
+  "timeZone": "America/Sao_Paulo",
+  "host": "Linux x86_64",
+  "python": "3.11.18",
+  "node": "v22.22.1",
+  "sources": {
+    "quantinsight-lite": {
+      "revision": "a1fbbbc7b9066ee126f4c817a625556f726a071f",
+      "inputCount": 98
+    },
+    "syfra": {
+      "revision": "1ddf272ccda3c34040f6c4ca21508993c6dc6b22",
+      "inputCount": 386
+    },
+    "zustmme": {
+      "revision": "4f0e63a7c98094020fb1d70803eab8ca20513589",
+      "inputCount": 65
+    }
+  },
+  "package": {
+    "file": "Syfra-mac-8fa3a72db3e8.zip",
+    "sha256": "16d1f91875778948cfbdc916303584cf808baec656785b6b6cf3111f7a3c6d64",
+    "runtimeSha256": "d19b9ac86764b533cf2ab76d3a5e9c752e478e55868e804dbdde2577525bde16",
+    "files": 347,
+    "identicalRebuild": true
+  },
+  "algoMaker": {
+    "version": "0.0.223",
+    "wheelSha256": "6bc15eb31cacd74b91b37ee6d16f32d24c03168535bdb98224f3ba0ce6f004cc",
+    "verifiedUniversal2Modules": 16,
+    "binaryRun": "Linux x86_64",
+    "nativeRun": "pending"
+  },
+  "quantInsight": "lite",
+  "dependencies": {
+    "arm64": 54,
+    "x86_64": 54,
+    "check": "resolution only"
+  },
+  "tests": {
+    "contracts": 8,
+    "pool": 1,
+    "serverAndChromium": 1,
+    "executionAndControl": 68,
+    "factory": 5,
+    "monitor": 4
+  },
+  "syfra": {
+    "typecheck": "pass",
+    "documentation": 2,
+    "integrity": "pass",
+    "validationId": "12f7e9b2c4f9b1b3e3a31736eef899ffaf9a376b1e0f2bd49a789872846fc3c5"
+  },
+  "smoke": "Temporary Paper wallet, replayed request, consent and origin checks, no exchange credentials",
+  "pending": [
+    "Swift compilation",
+    "native WebKit window",
+    "macOS launchd and Seatbelt",
+    "native agent sign-in",
+    "native motor and license",
+    "sleep and resume"
+  ],
+  "economic": "not applicable",
+  "operational": "pending macOS acceptance",
+  "financialAuthorization": "none"
+}

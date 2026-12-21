@@ -1,0 +1,2346 @@
+diff --git a/diagnostics/messages.py b/diagnostics/messages.py
+index 8ebfc7ef1dee99c143efe9e2d098388722f0dfbe..9e197e2e20e3423a8db6fa7abfc77ad5c96e9ff4 100644
+--- a/diagnostics/messages.py
++++ b/diagnostics/messages.py
+@@ -75,6 +75,9 @@ PAPER_REASONS = {
+     "funding_pending": "The wallet is waiting for funding reconciliation.",
+     "stale_position_mark": "An existing position has a stale mark price.",
+     "entry_window_expired": "The entry deadline expired.",
++    "chase_window_expired": "The paper Chase expired and its remaining quantity was cancelled.",
++    "ioc_unfilled": "The paper IOC found no executable volume at its limit.",
++    "ioc_remainder_cancelled": "The paper IOC filled partially and its remaining quantity was cancelled.",
+     "quote_unavailable": "An executable paper quote was unavailable.",
+     "quote_before_signal": "The quote predates the signal.",
+     "funding_due": "The quote crossed a funding settlement boundary.",
+diff --git a/execution/account_worker.py b/execution/account_worker.py
+index 13d5e5ce8744dd17a8b4c0d83d2211a6784b8974..380ef67bedaf043450d77cc46bba64fb025e5755 100644
+--- a/execution/account_worker.py
++++ b/execution/account_worker.py
+@@ -6,7 +6,7 @@ from .store import ExecutionError
+ 
+ BYBIT_FEATURES = frozenset({
+     "account_runtime_worker", "allocation_worker", "bybit_chase_worker", "bybit_entry_spread_cap_worker",
+-    "bybit_market_entry_worker", "manual_gtc_worker", "monitor_margin_worker", "policy_worker",
++    "monitor_methods_worker", "bybit_market_entry_worker", "manual_gtc_worker", "monitor_margin_worker", "policy_worker",
+     "position_close_worker", "position_slots_worker", "research_leverage_worker", "research_worker",
+     "sweep_bracket_worker", "technical_worker", "ticket_worker",
+ })
+diff --git a/execution/allocation.py b/execution/allocation.py
+index bb3fd022ee689a22030ccf281ba0ba89463a99e1..01e3056824093b5a0684a9bfc2f8fbf977c89341 100644
+--- a/execution/allocation.py
++++ b/execution/allocation.py
+@@ -126,7 +126,7 @@ def _margin_occupied(entry, quantity, snap, native, position=None):
+     return max(estimated, quantity * money(entry["reserved"]) / ordered)
+ 
+ 
+-def exposure(db, ident, snap, *, managed=None, current=None, exclude_chase_root=None):
++def exposure(db, ident, snap, *, managed=None, current=None, exclude_chase_root=None, include_chase_credit=True):
+     from .engine import active_orders, attributed
+     from .position_view import order_origin
+ 
+@@ -137,18 +137,19 @@ def exposure(db, ident, snap, *, managed=None, current=None, exclude_chase_root=
+     entries = {client for pos in managed.values() for client in pos["entry_fills"]}
+     entries.update(o["client_id"] for o in current if o["purpose"] == "entry")
+     margin = _margin_entries(db, ident, entries)
+-    for pos in managed.values():
++    lot_used = {}
++    for root, pos in managed.items():
+         native = positions.get(pos["symbol"])
+         fills = pos["entry_fills"]
+         origin = order_origin(pos["receipt"])
+         if fills and all(client in margin for client in fills):
+-            for client, filled in fills.items():
+-                remaining = abs(pos["net"]) * filled / pos["entry_qty"]
+-                used[origin] += _margin_occupied(margin[client], remaining, snap, native, pos)
+-            continue
+-        # Match historical cash-backed sizing as well as a higher current mark.
+-        mark = money(native["markPrice"], positive=True) if native is not None else D(0)
+-        used[origin] += abs(pos["net"]) * max(pos["cost"], mark)
++            lot_used[root] = sum((_margin_occupied(margin[client], abs(pos["net"]) * filled / pos["entry_qty"],
++                                                   snap, native, pos) for client, filled in fills.items()), D(0))
++        else:
++            # Match historical cash-backed sizing as well as a higher current mark.
++            mark = money(native["markPrice"], positive=True) if native is not None else D(0)
++            lot_used[root] = abs(pos["net"]) * max(pos["cost"], mark)
++        used[origin] += lot_used[root]
+     for order in current:
+         if order["purpose"] != "entry":
+             continue
+@@ -163,23 +164,19 @@ def exposure(db, ident, snap, *, managed=None, current=None, exclude_chase_root=
+                                                                     positions.get(order["symbol"]))
+         else:
+             used[order_origin(order["receipt"])] += money(order["reserved"]) * pending / qty
+-    # A confirmed zero-fill cancel frees exchange margin before its authorized
++    # A terminal cancel frees the remaining exchange margin before its authorized
+     # replacement is reserved. Keep this capital in the Monitor's share until
+     # the next leg owns it, or the plan ends. Only that plan can use this credit.
+-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_chase_plans'").fetchone():
++    if include_chase_credit and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='monitor_chase_plans'").fetchone():
+         for row in db.execute(
+             """SELECT p.root, original.reserved FROM monitor_chase_plans p
+                JOIN orders original ON original.client_id=p.root
+                JOIN orders leaf ON leaf.client_id=p.leaf
+                WHERE original.account=? AND p.state='replacing' AND p.cancel_ack=1
+-                 AND leaf.status='cancelled' AND NOT EXISTS (
+-                   SELECT 1 FROM monitor_chase_legs l JOIN orders o USING(client_id)
+-                   JOIN fills f ON f.account=o.account AND f.symbol=o.symbol AND f.order_id=o.venue_id
+-                   WHERE l.root=p.root
+-                 )""", (ident,),
++                 AND leaf.status='cancelled'""", (ident,),
+         ):
+             if row["root"] != exclude_chase_root:
+-                used["monitor"] += money(row["reserved"])
++                used["monitor"] += max(D(0), money(row["reserved"]) - lot_used.get(row["root"], D(0)))
+     return used
+ 
+ 
+diff --git a/execution/bingx.py b/execution/bingx.py
+index abad9bc06e442b2216ecf98459b721f800c9732a..258ca48488c5452174301236a7fe0d8d462c1b17 100644
+--- a/execution/bingx.py
++++ b/execution/bingx.py
+@@ -553,8 +553,8 @@ class BingX(Venue):
+         if price is not None:
+             params.update(price=format(decimal(price), "f"), timeInForce=time_in_force)
+         if sweep_stop is not None:
+-            if reduce_only or time_in_force != "IOC":
+-                raise VenueError("BingX sweep stop requires an opening MARKET or IOC limit order")
++            if reduce_only or (time_in_force == "GTC" and not allow_market_entry):
++                raise VenueError("BingX sweep stop requires an admitted opening order")
+             stop = format(decimal(sweep_stop, positive=True), "f")
+             # The nested stopPrice must be a JSON number. Preserve the exact decimal
+             # when signing and transmitting, even for sub-cent contract ticks.
+diff --git a/execution/bingx_sweep.py b/execution/bingx_sweep.py
+index 0197d147614b27e3a44892989574578ba365b365..eec38e8b3046782e8386ba1cc16f3c25d4801f9f 100644
+--- a/execution/bingx_sweep.py
++++ b/execution/bingx_sweep.py
+@@ -2,7 +2,7 @@
+ from .external_closes import require_sweep_ownership
+ from .order_identity import cancel_order, read_order
+ from .store import ExecutionError, dispatch_lock, money, transaction
+-from .sweep_bracket import ProtectionPending, target_price
++from .sweep_bracket import ProtectionPending, cancel_resting_target, entry_leaf, managed_targets, service_target, target_price
+ 
+ 
+ def reserve_target(db, account, entry, pos, price, qty, at):
+@@ -111,7 +111,7 @@ def protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+ 
+ 
+ def _protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+-    from . import engine
++    from . import engine, monitor_methods
+ 
+     entry, sym, net = bracket["entry"], pos["symbol"], pos["net"]
+     state = state_for(db, entry)
+@@ -122,20 +122,23 @@ def _protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+         raise ExecutionError("BingX sweep awaiting exclusive position reconciliation.", 409)
+     require_sweep_ownership(db, account["id"], sym, entry, snap.get("positionSnapshotMs"))
+     root = db.execute("SELECT * FROM orders WHERE client_id=?", (entry,)).fetchone()
++    leaf = entry_leaf(db, entry)
++    methods = monitor_methods.for_entry(db, entry)
++    custom_legs = managed_targets(db, entry) if methods else []
+     position = next(p for p in snap["positions"] if p["symbol"] == sym)
+     pid = position_id(position.get("positionId"))
+     if state["position_id"] and pid != state["position_id"]:
+         raise ExecutionError("BingX sweep position identity changed.", 409)
+     legs = target_orders(db, entry)
+-    known = {o["client_id"] for o in legs}
++    known = {o["client_id"] for o in (*legs, *custom_legs, leaf)}
+     if any(r["symbol"] == sym and r["client_id"] != entry and r["client_id"] not in known for r in pending):
+         raise ProtectionPending("Awaiting reconciliation of the pending BingX position order.", 409)
+-    owned = {r["venue_id"] for r in (*legs, root) if r["venue_id"]}
++    owned = {r["venue_id"] for r in (*legs, *custom_legs, root, leaf) if r["venue_id"]}
+     others = [o for o in snap["openOrders"] if o["symbol"] == sym and str(o["orderId"]) not in owned]
+     stop = money(bracket["stop"], positive=True)
+     stop_order = None
+     if others:
+-        evidence = stop_evidence(db, venue, root, state, others[0], stop, pid) if len(others) == 1 else None
++        evidence = stop_evidence(db, venue, leaf, state, others[0], stop, pid) if len(others) == 1 else None
+         if not evidence:
+             raise ExecutionError("Conflicting BingX sweep stop or unrecognized order on the contract.", 409)
+         stop_order = others[0]
+@@ -146,7 +149,9 @@ def _protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+             bind_stop(db, entry, stop_order, pid)
+         else:
+             db.execute("UPDATE bingx_sweep_protection SET missing_since=NULL WHERE entry=?", (entry,))
+-    if root["status"] not in engine.FINAL or money(root["filled"]) != pos["entry_qty"]:
++    if methods and stop_order and leaf["status"] == "partial" and money(leaf["filled"]) == pos["entry_qty"]:
++        return  # Stop coverage was verified above for the entire reconciled exposure.
++    if leaf["status"] not in engine.FINAL or money(leaf["filled"]) != pos["entry_qty"]:
+         raise ProtectionPending("BingX sweep awaiting final entry fills for the 3R target.", 409)
+     tick = money(bracket["tick"], positive=True)
+     average = pos["entry_value"] / pos["entry_qty"]
+@@ -168,14 +173,20 @@ def _protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+             raise ProtectionPending("Awaiting BingX confirmation of the attached sweep stop.", 409)
+         if target is not None and at - state["missing_since"] < 5000:
+             raise ProtectionPending("Awaiting BingX confirmation of the attached sweep stop.", 409)
+-        active = [o for o in legs if o["status"] not in engine.FINAL]
++        active = [o for o in (*legs, *custom_legs) if o["status"] not in engine.FINAL]
+         if active:
+             for order in active:
+-                cancel_target(db, venue, order)
++                if order in custom_legs:
++                    cancel_resting_target(db, venue, order)
++                else:
++                    cancel_target(db, venue, order)
+             raise ProtectionPending("BingX protective exit awaiting target cancellation.", 409)
+         clean = {**snap, "openOrders": [o for o in snap["openOrders"] if o is not stop_order]}
+         engine.reduce_position(db, account["id"], clean, venue, entry, pos, actual, pending, at)
+         raise ProtectionPending("BingX sweep stop unavailable or invalid at the fill. Awaiting reduce-only exit.", 409)
++    if methods:
++        db.execute("UPDATE sweep_brackets SET confirmed=coalesce(confirmed,?) WHERE entry=?", (at, entry))
++        return service_target(db, account, venue, root, pos, target, methods["exit"]["mode"], at)
+     if legs:
+         order = legs[0]
+         receipt = None
+@@ -229,7 +240,8 @@ def retire_flat(db, account, snap, venue, positions, pending, at):
+     problems = []
+     for state in entries:
+         entry, sym = state["entry"], state["symbol"]
+-        if entry in positions or state["status"] not in FINAL:
++        chasing = db.execute("SELECT 1 FROM monitor_chase_plans WHERE root=? AND state<>'done'", (entry,)).fetchone()
++        if entry in positions or state["status"] not in FINAL or chasing:
+             continue
+         try:
+             with dispatch_lock(db, account["id"]):
+@@ -241,7 +253,7 @@ def retire_flat(db, account, snap, venue, positions, pending, at):
+                 stop = money(state["stop"], positive=True)
+                 candidates = [o for o in snap["openOrders"] if o["symbol"] == sym and
+                               (state["stop_id"] == str(o["orderId"]) or native_stop(o, state, stop))]
+-                root = db.execute("SELECT * FROM orders WHERE client_id=?", (entry,)).fetchone()
++                root = entry_leaf(db, entry)
+                 if not state["stop_id"] and candidates:
+                     matches = [o for o in candidates if belongs(db, venue, root, state, o, stop)]
+                     if len(matches) != 1:
+diff --git a/execution/bybit.py b/execution/bybit.py
+index 529327d941603c56c39090444c41e107277b411e..0768ddb01724af4230c0094710f6bfd9a7b1036f 100644
+--- a/execution/bybit.py
++++ b/execution/bybit.py
+@@ -353,8 +353,8 @@ class Bybit(Venue):
+         if price is not None:
+             params.update(price=format(decimal(price), "f"), timeInForce=time_in_force)
+         if sweep_stop is not None:
+-            if price is None or reduce_only or market_slippage is not None or time_in_force != "IOC":
+-                raise VenueError("Sweep stop requires a Bybit opening IOC limit order")
++            if price is None or reduce_only or market_slippage is not None or (time_in_force == "GTC" and entry_expires_at is None):
++                raise VenueError("Sweep stop requires an admitted Bybit opening limit order")
+             params.update(stopLoss=format(decimal(sweep_stop, positive=True), "f"), slTriggerBy="LastPrice",
+                           tpslMode="Full", slOrderType="Market")
+         if market_slippage is not None:
+@@ -378,12 +378,15 @@ class Bybit(Venue):
+         return self._lookup_order(symbol, "orderId", native_id)
+ 
+     def set_sweep_bracket(self, symbol, stop, target):
+-        self.call("POST", "position/trading-stop", {
++        params = {
+             "category": "linear", "symbol": symbol, "positionIdx": 0, "tpslMode": "Full",
+             "stopLoss": format(decimal(stop, positive=True), "f"), "slTriggerBy": "LastPrice",
+-            "slOrderType": "Market", "takeProfit": format(decimal(target, positive=True), "f"),
+-            "tpTriggerBy": "LastPrice", "tpOrderType": "Market",
+-        })
++            "slOrderType": "Market",
++        }
++        if target is not None:
++            params.update(takeProfit=format(decimal(target, positive=True), "f"),
++                          tpTriggerBy="LastPrice", tpOrderType="Market")
++        self.call("POST", "position/trading-stop", params)
+ 
+     def sweep_last_price(self, symbol):
+         query = urlencode({"category": "linear", "symbol": symbol})
+diff --git a/execution/campaign_policy.py b/execution/campaign_policy.py
+index 8d915fdfa425199d349263c5f564989567ca6332..90bb5c1d0ac0e7957eba99327dbb34af37874268 100644
+--- a/execution/campaign_policy.py
++++ b/execution/campaign_policy.py
+@@ -275,7 +275,7 @@ def funded_policy(policy, available):
+ 
+ 
+ @contextmanager
+-def bound_selection(db, account, factory, *, bar_end=None):
++def bound_selection(db, account, factory, *, bar_end=None, already_admitted=False):
+     bound = db.execute("SELECT policy_ref FROM policy_subscriptions WHERE account=?", (account,)).fetchone()
+     research = db.execute("SELECT * FROM research_subscriptions WHERE account=?", (account,)).fetchone()
+     legacy = bound is None and research is None
+@@ -301,12 +301,14 @@ def bound_selection(db, account, factory, *, bar_end=None):
+                                             reviewed_margin=json.loads(row["policy"] or "{}").get("reviewedMarginUsdt"))
+             if proposal["policyRef"] != bound["policy_ref"]:
+                 raise SelectionChanged("A autorização não corresponde à política atual do AlgoMaker.", 409)
++        methods = None
+         if research:
+-            require_selection(
++            methods = require_selection(
+                 factory,
+                 research["request_id"],
+                 research["campaign"],
+                 research["control_revision"],
+                 bar_end=bar_end,
++                **({"already_admitted": True} if already_admitted else {}),
+             )
+-        yield
++        yield methods
+diff --git a/execution/engine.py b/execution/engine.py
+index 1bc1e51f78d20af7ae54fc40c80033720ac52524..a55692286cda5a48bc1a7ebff8dc73c0895ac7f5 100644
+--- a/execution/engine.py
++++ b/execution/engine.py
+@@ -767,7 +767,7 @@ def entry_reserve_rate(leverage, fee):
+ 
+ 
+ def entry_terms(policy, inst, dest, bybit, snap, buying, at, room, *, execution_venue=None, note_spread=None,
+-                passive_chase=False, market_slippage=None, market_order=False):
++                passive_chase=False, market_slippage=None, market_order=False, plain_gtc=False):
+     max_age = policy["maxQuoteAgeMs"]
+     bids, asks = quote(dest, at, max_age, source=QUOTE_SOURCE.get(execution_venue))
+     bid, ask = bids[0][0], asks[0][0]
+@@ -802,9 +802,9 @@ def entry_terms(policy, inst, dest, bybit, snap, buying, at, room, *, execution_
+         bound = min(bound, best + distance) if buying else max(bound, best - distance)
+     limit = (bound / tick).to_integral_value(rounding=ROUND_DOWN if buying else ROUND_UP) * tick
+     if passive_chase:
+-        if execution_venue != "bingx":
+-            raise ExecutionError("Passive GTC Chase requires a BingX campaign.")
+         limit, worst = monitor_chase_prices(bid, ask, tick, buying, slip)
++        if plain_gtc:
++            limit = bid if buying else ask
+         if min(limit, worst) <= 0:
+             raise ExecutionError("Passive entry price is below the minimum tick.")
+     fee = money(snap["takerFee"])
+@@ -906,7 +906,8 @@ def reserve_order(
+ 
+ def dispatch(db, venue, client, *, time_in_force="IOC", market_slippage=None, entry_expires_at=None):
+     order = db.execute("SELECT * FROM orders WHERE client_id=?", (client,)).fetchone()
+-    bracket = db.execute("SELECT stop FROM sweep_brackets WHERE entry=?", (client,)).fetchone()
++    root = (order["parent"] or client) if order["purpose"] == "entry" else client
++    bracket = db.execute("SELECT stop FROM sweep_brackets WHERE entry=?", (root,)).fetchone()
+     try:
+         native_id = venue.place(
+             order["symbol"],
+@@ -945,7 +946,7 @@ def dispatch(db, venue, client, *, time_in_force="IOC", market_slippage=None, en
+         if bracket and stop_id:
+             # Only the POST acknowledgement contains the native child ID.
+             db.execute("UPDATE bingx_sweep_protection SET stop_id=?,position_id=? WHERE entry=?",
+-                       (str(stop_id), getattr(native_id, "sweep_position_id", None), client))
++                       (str(stop_id), getattr(native_id, "sweep_position_id", None), root))
+ 
+ 
+ def current_subscription(db, original, observe):
+@@ -1031,16 +1032,22 @@ def available_entry_room(db, ident, policy, snap, sym, bar):
+ 
+ 
+ def process_signal(db, account, seq, event, signals, factory, venue, clock, require_stream, *, observe=False, refresh_stream=None):
+-    from . import monitor_chase
++    from . import monitor_chase, monitor_methods
+ 
+     ident = account["id"]
+     policy = json.loads(account["policy"])
+     s = eligible(event, account, clock())
++    methods = None
++    if db.execute("SELECT 1 FROM research_subscriptions WHERE account=?", (ident,)).fetchone():
++        with bound_selection(db, ident, factory, bar_end=event["bar_end_ms"]) as selected:
++            methods = monitor_methods.validate(selected)
++    entry_method = methods["entry"] if methods else None
+     bracket = event.get("exit_mode") == sweep_bracket.MODE
+     if policy.get("exitMode") != event.get("exit_mode") or (bracket and (
+         account["venue"] not in ("bybit", "bingx")
+-        or account["venue"] == "bybit" and policy.get("bybitEntryMode") is not None
+-        or account["venue"] == "bingx" and policy.get("bingxEntryMode") not in (None, "market")
++        or account["venue"] == "bybit" and (
++            entry_method["mode"] == "market" if methods else policy.get("bybitEntryMode") is not None)
++        or account["venue"] == "bingx" and not methods and policy.get("bingxEntryMode") not in (None, "market")
+     )):
+         raise ExecutionError("Signal exit does not match the authorized execution policy.")
+     exit_due = 0 if bracket else event["bar_end_ms"] + BAR * s["hold_bars"]
+@@ -1077,6 +1084,10 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+     buying = event["side"] == "long"
+     passive_chase = account["venue"] == "bingx" and policy.get("bingxEntryMode") == "passive_gtc_chase"
+     market_entry = policy.get(account["venue"] + "EntryMode") == "market"
++    if methods:
++        passive_chase = entry_method["mode"] in monitor_methods.RESTING
++        market_entry = entry_method["mode"] == "market"
++    plain_gtc = bool(methods and entry_method["mode"] == "limit_gtc")
+     bybit_entry = account["venue"] == "bybit" and not observe
+     destination_source = QUOTE_SOURCE[account["venue"]]
+ 
+@@ -1099,7 +1110,7 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+               entry_transaction(db, account, event, f"signal:{seq}", dest) as note_spread):
+             at = require_current()
+             if passive_chase:
+-                monitor_chase.require_time(expires, at)
++                monitor_chase.require_time(expires, at, lead=0 if methods else monitor_chase.CANCEL_LEAD_MS)
+             room = available_entry_room(db, ident, policy, snap, sym, bar)
+             books = [(dest, destination_source)]
+             if ref is not None:
+@@ -1113,7 +1124,7 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+             qty, bound_price, reserved = entry_terms(
+                 policy, inst, dest, ref, snap, buying, at, room,
+                 execution_venue=account["venue"], note_spread=note_spread, passive_chase=passive_chase,
+-                market_slippage=market_slippage, market_order=market_entry,
++                market_slippage=market_slippage, market_order=market_entry, plain_gtc=plain_gtc,
+             )
+             if bracket:
+                 stop = money(event["sweep_stop_price"], positive=True)
+@@ -1123,6 +1134,8 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+                 # An invalid risk or an already crossed stop cannot open this position.
+                 book_side = dest["bids"] if buying else dest["asks"]
+                 sweep_bracket.target_price(book_side[0][0], stop, buying, tick)
++                if passive_chase:
++                    sweep_bracket.target_price(bound_price, stop, buying, tick)
+             limit = None if market_entry else bound_price
+             if observe:
+                 method = "market" if market_entry else ("passive GTC" if passive_chase else "IOC")
+@@ -1164,6 +1177,8 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+                 at=at,
+                 monitor_margin=margin_terms,
+             )
++            if methods:
++                db.execute("INSERT INTO monitor_order_methods VALUES(?,?,?)", (client, encode(methods), expires))
+             if bracket:
+                 db.execute("INSERT INTO sweep_brackets(entry,stop,tick) VALUES(?,?,?)", (client, str(stop), str(tick)))
+                 if account["venue"] == "bingx":
+@@ -1171,7 +1186,7 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+                                (client, policy.get("bingxExitMode", "fixed")))
+             if passive_chase:
+                 monitor_chase.reserve(db, account=account, client=client, event=event, expires=expires, instrument=inst,
+-                                      book=dest, buying=buying, policy=policy)
++                                      book=dest, buying=buying, policy=policy, reference=ref)
+             log_decision(db, ident, seq, event, at, "entry reserved", s["strategy_id"])
+             if bybit_entry:
+                 # Both dispatch locks are held. An ageing quote rolls back the order,
+@@ -1186,7 +1201,9 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+     with ExitStack() as locks:
+         def lock_dispatch():
+             locks.enter_context(dispatch_lock(db, ident))
+-            locks.enter_context(bound_selection(db, ident, factory, bar_end=bar))
++            current = locks.enter_context(bound_selection(db, ident, factory, bar_end=bar))
++            if methods != current:
++                raise ExecutionError("Os métodos de execução do Monitor mudaram antes do envio.", 409)
+ 
+         for attempt in range(1, ENTRY_QUOTE_ATTEMPTS + 1):
+             eligible(event, account, clock())
+@@ -1222,7 +1239,7 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+                 if ref is not None:
+                     quote(ref, at, policy["maxQuoteAgeMs"], source="Bybit reference")
+                 if passive_chase:
+-                    monitor_chase.require_time(expires, clock())
++                    monitor_chase.require_time(expires, clock(), lead=0 if methods else monitor_chase.CANCEL_LEAD_MS)
+             except Exception as exc:
+                 # Dispatch was durably reserved, but no request left the process.
+                 with transaction(db):
+@@ -1231,18 +1248,21 @@ def process_signal(db, account, seq, event, signals, factory, venue, clock, requ
+                         "UPDATE decisions SET reason=? WHERE account=? AND seq=?", (safe_error(exc), ident, seq)
+                     )
+                 raise
++        post_deadline = expires if methods or bybit_entry or market_entry or bracket else None
++        if methods and passive_chase:
++            post_deadline = db.execute("SELECT expires FROM monitor_chase_plans WHERE root=?", (client,)).fetchone()[0]
+         dispatch(db, venue, client, time_in_force="GTC" if passive_chase else "IOC",
+-                 market_slippage=market_slippage, entry_expires_at=expires if bybit_entry or market_entry or bracket else None)
++                 market_slippage=market_slippage, entry_expires_at=post_deadline)
+         db.execute("UPDATE decisions SET reason='entry dispatched' WHERE account=? AND seq=?", (ident, seq))
+     if bracket:
+-        # Install the fill-derived target promptly. The accepted IOC already carries its native stop.
++        # Reconcile the fill-derived target promptly. The entry already carries its native stop.
+         try:
+             reconcile(db, account, venue, clock, backfill=False)
+         except Exception as exc:
+             # The receipt and cursor already record the dispatch. An account-level
+             # recovery must not reclassify a submitted order as a rejected signal.
+             raise sweep_bracket.ProtectionPending(safe_error(exc), 409) from exc
+-    if passive_chase:
++    if passive_chase and not plain_gtc:
+         monitor_chase.first_follow_up(db, account, venue, clock, factory, signals, require_stream, client=client,
+                                      refresh_stream=refresh_stream)
+ 
+@@ -1302,6 +1322,7 @@ def reduce_position(db, ident, snap, venue, entry, pos, actual, pending, at):
+ 
+ 
+ def reduce_due(db, account, snap, venue, clock):
++    from . import monitor_methods
+     ident = account["id"]
+     at = clock()
+     pending = active_orders(db, ident)
+@@ -1324,9 +1345,28 @@ def reduce_due(db, account, snap, venue, clock):
+                 problems.append(f"{pos['symbol']}: {safe_error(exc)}")
+         elif 0 < pos["due"] <= at:
+             try:
+-                reduce_position(db, ident, snap, venue, entry, pos, actual, pending, at)
++                if monitor_methods.for_entry(db, entry):
++                    with dispatch_lock(db, ident):
++                        managed = monitor_methods.working_orders(db, entry)
++                        clients = {row["client_id"] for row in managed}
++                        native = {row["venue_id"] for row in managed if row["venue_id"]}
++                        sym, net = pos["symbol"], pos["net"]
++                        if (not net or (net > 0) != (pos["side"] == "buy") or actual.get(sym) != net
++                                or not account["uid"] or snap.get("accountId") != account["uid"]
++                                or snap.get("oneWay") is not True
++                                or any(r["symbol"] == sym and r["client_id"] not in clients for r in pending)
++                                or any(r["symbol"] == sym and str(r["orderId"]) not in native for r in snap["openOrders"])):
++                            raise ExecutionError("Exit due. Awaiting exclusive position and order reconciliation.", 409)
++                        root = db.execute("SELECT * FROM orders WHERE client_id=?", (entry,)).fetchone()
++                        monitor_methods.exit_position(db, ident, root, venue, abs(net), net < 0, at)
++                else:
++                    reduce_position(db, ident, snap, venue, entry, pos, actual, pending, at)
+             except Exception as exc:  # noqa: BLE001 -- a failed reduction must not starve other exits
+                 problems.append(f"{pos['symbol']}: {safe_error(exc)}")
++    try:
++        sweep_bracket.retire_managed_targets(db, account, snap, venue, positions, pending)
++    except Exception as exc:
++        problems.append(safe_error(exc))
+     if account["venue"] == "bingx":
+         from .bingx_sweep import retire_flat
+         try:
+@@ -1523,7 +1563,7 @@ def cycle_account(db, config, signals, factory, venue_factory, clock=now_ms, *,
+         observe = account["mode"] == "observe" and watching(db, ident)
+         ticket_dispatch.expire(db, account, clock())
+         ticket_work = ticket_dispatch.pending(db, ident)
+-        chase_work = account["venue"] == "bingx" and monitor_chase.pending(db, ident)
++        chase_work = monitor_chase.pending(db, ident)
+         legacy_due = legacy_signal_orders.cancellations(db, account, clock()) if account["venue"] == "bingx" else []
+         stream_needed = account["venue"] == "bingx" and (writable or observe or ticket_work)
+         if not stream_needed and account["venue"] == "bingx":
+@@ -1591,6 +1631,7 @@ def cycle_account(db, config, signals, factory, venue_factory, clock=now_ms, *,
+                 run(db, account, venue, clock, action="open")
+         if (not writable and not observe) or not current_subscription(db, account, observe):
+             return
++        admission_paused = False
+         selection_changed = campaign(factory) != account["campaign"]
+         if not selection_changed:
+             try:
+@@ -1600,7 +1641,9 @@ def cycle_account(db, config, signals, factory, venue_factory, clock=now_ms, *,
+                 # Reconciliation and scheduled exits have finished. Wait for a resumed campaign.
+                 if account["venue"] == "bybit":
+                     quote_retries.retire(db, account, clock(), paused=True)
+-                return
++                if not chase_work:
++                    return
++                admission_paused = True
+             except SelectionChanged:
+                 selection_changed = True
+         if selection_changed:
+@@ -1641,6 +1684,8 @@ def cycle_account(db, config, signals, factory, venue_factory, clock=now_ms, *,
+         if chase_work and not observe:
+             monitor_chase.advance(db, account, venue, clock, factory, signals, require_stream,
+                                   refresh_stream=refresh_stream)
++        if admission_paused:
++            return
+ 
+         # Only a flat, reconciled live account may idle here. Exits, open orders
+         # and changes to the private stream always return to normal reconciliation.
+@@ -1698,7 +1743,7 @@ def cycle_account(db, config, signals, factory, venue_factory, clock=now_ms, *,
+                         raise
+ 
+ 
+-def projection(db, configs, clock=now_ms, *, factory=None, factory_for=None):
++def projection(db, configs, clock=now_ms, *, factory=None, factory_for=None, account_id=None):
+     from . import position_close
+     from .manual_chase import worker_ready as chase_worker_ready
+     from .history_visibility import hidden_manual_history
+@@ -1715,12 +1760,20 @@ def projection(db, configs, clock=now_ms, *, factory=None, factory_for=None):
+     target_tif = ("(SELECT 'GTC' FROM bingx_sweep_targets t WHERE t.client_id=o.client_id)"
+                   if db.execute("SELECT 1 FROM sqlite_master WHERE name='bingx_sweep_targets' AND type='table'").fetchone()
+                   else "NULL")
++    exit_tif = ("(SELECT l.tif FROM monitor_exit_legs l WHERE l.client_id=o.client_id)"
++                if db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_exit_legs' AND type='table'").fetchone()
++                else "NULL")
+     venue_status = ("(SELECT venue_status FROM bybit_terminal_receipts WHERE client_id=o.client_id)"
+                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='bybit_terminal_receipts' AND type='table'").fetchone()
+                     else "NULL")
+     spread_threshold = worker_warning_threshold(db, meta["heartbeat"])
+     states = []
+-    persisted = {r["id"]: r for r in db.execute("SELECT * FROM accounts ORDER BY id")}
++    if account_id is None:
++        account_rows = db.execute("SELECT * FROM accounts ORDER BY id")
++    else:
++        account_rows = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,))
++        configs = {account_id: configs[account_id]} if account_id in configs else {}
++    persisted = {r["id"]: r for r in account_rows}
+     # Read-only clients can inspect a pre-observation ledger before the worker migrates it.
+     watch_schema = (
+         db.execute(
+@@ -1811,7 +1864,7 @@ def projection(db, configs, clock=now_ms, *, factory=None, factory_for=None):
+             db, f"""SELECT o.*,e.receipt AS entry_receipt,{venue_status} AS venue_status,
+                    CASE WHEN o.price IS NULL THEN NULL
+                         WHEN o.purpose='entry' THEN coalesce({manual_tif},{chase_tif},'IOC')
+-                        ELSE coalesce({manual_tif},{target_tif}) END AS time_in_force FROM orders o
++                        ELSE coalesce({manual_tif},{target_tif},{exit_tif}) END AS time_in_force FROM orders o
+                    LEFT JOIN orders e ON e.account=o.account AND e.symbol=o.symbol AND e.purpose='entry'
+                      AND e.client_id=coalesce(o.parent,o.client_id)
+                    WHERE o.account=? AND o.client_id NOT IN (SELECT value FROM json_each(?))
+diff --git a/execution/external_closes.py b/execution/external_closes.py
+index de239203dcde075edf258fb26265f84681e44466..60949ec8b9bfdf2a91c3964f3d900e1f156c51b3 100644
+--- a/execution/external_closes.py
++++ b/execution/external_closes.py
+@@ -14,7 +14,7 @@ def require_sweep_ownership(db, account, symbol, entry, through):
+     first = db.execute(
+         """SELECT min(f.time) FROM fills f JOIN orders o
+            ON o.account=f.account AND o.symbol=f.symbol AND o.venue_id=f.order_id
+-           WHERE o.account=? AND o.symbol=? AND o.client_id=? AND o.purpose='entry'""",
++           WHERE o.account=? AND o.symbol=? AND coalesce(o.parent,o.client_id)=? AND o.purpose='entry'""",
+         (account, symbol, entry),
+     ).fetchone()[0]
+     if first is None:
+@@ -24,7 +24,7 @@ def require_sweep_ownership(db, account, symbol, entry, through):
+            WHERE f.account=? AND f.symbol=? AND f.time>=? AND (
+              f.time>? OR (NOT EXISTS (
+                SELECT 1 FROM orders o WHERE o.account=f.account AND o.symbol=f.symbol AND o.venue_id=f.order_id
+-               AND (o.client_id=? OR (o.parent=? AND o.purpose='exit')))
++               AND (o.client_id=? OR o.parent=?))
+              AND NOT EXISTS (
+                SELECT 1 FROM external_close_fills x WHERE x.account=f.account AND x.symbol=f.symbol
+                AND x.fill_id=f.id AND x.entry_id=?)))
+diff --git a/execution/factory_start.py b/execution/factory_start.py
+index bd2521aca3123d00843b38812eaf3f69e3a84d40..78e453a033c1cc11d879f86cb32f776680d64c7b 100644
+--- a/execution/factory_start.py
++++ b/execution/factory_start.py
+@@ -13,14 +13,14 @@ from research.account_runtime import runtime_root
+ 
+ from .campaign_policy import read_proposal, selected_request, with_execution_terms
+ from .campaign_runtime import require_runtime_worker
+-from .account_worker import account_heartbeat
++from .account_worker import account_heartbeat, current_feature
+ from .allocation import require_allocation
+ from .research_binding import require_selection, research_target, selection_lock
+ from .service_scope import other_shared_account_active
+ from .spread_audit import require_entry_worker
+ from .store import (
+     ExecutionError, account_binding, campaign, encode, external_db, factory_header, host_accounts,
+-    matches_registration, open_ledger,
++    matches_registration, now_ms, open_ledger,
+ )
+ 
+ 
+@@ -81,7 +81,8 @@ def check_target(db, registry, target, factory, campaign_id, starting, resume, *
+         if receipt["campaignId"] != campaign_id:
+             raise ExecutionError("The research receipt belongs to another campaign.", 409)
+         if resume:
+-            require_selection(factory, request_id, campaign_id, receipt["revision"])
++            # Starting the account worker also services exits while new Monitor entries are paused.
++            require_selection(factory, request_id, campaign_id, receipt["revision"], already_admitted=True)
+         if not starting:
+             _, profile = factory_header(factory)
+             exit_mode = (profile.get("research_profile") or {}).get("exitMode")
+@@ -106,6 +107,38 @@ def check_target(db, registry, target, factory, campaign_id, starting, resume, *
+     return row["mode"]
+ 
+ 
++def monitor_control_status(root, live, target):
++    """Offer controls only for the selected research destination and its current worker."""
++    unavailable = {"monitorCampaignId": None}
++    try:
++        config = host_accounts(live / "accounts.json").get(target["accountId"])
++        if not config or (config["venue"], config["environment"]) != (target["venue"], target["environment"]):
++            return unavailable
++        with closing(open_ledger(live, read_only=True)) as db:
++            db.execute("BEGIN")
++            row = db.execute("SELECT * FROM accounts WHERE id=?", (config["id"],)).fetchone()
++            if (not row or not matches_registration(row, config) or not account_binding(row) or
++                    row["mode"] not in ("live", "observe") or
++                    not current_feature(db, config, "monitor_methods_worker", now_ms())):
++                return unavailable
++            factory = runtime_root(root, target, live=live) / "factory.json"
++            request_id, selected_live = selected_request(factory)
++            if not selected_live:
++                return unavailable
++            receipt = research_target(factory, request_id, row)
++            campaign_id, profile = factory_header(factory)
++            if receipt["campaignId"] != campaign_id:
++                return unavailable
++            if row["mode"] == "live":
++                binding = db.execute("SELECT request_id FROM research_subscriptions WHERE account=?", (config["id"],)).fetchone()
++                if row["campaign"] != campaign_id or not binding or binding[0] != request_id:
++                    return unavailable
++            bracket = (profile.get("research_profile") or {}).get("exitMode") == "sweep_wick_3r"
++            return {"monitorCampaignId": campaign_id, "bybitBracket": config["venue"] == "bybit" and bracket}
++    except (OSError, KeyError, ValueError, TypeError, sqlite3.Error, ExecutionError):
++        return unavailable
++
++
+ def perform(operation, root, live, command, status=None, start=None, check_scope=None):
+     from functools import partial
+     from .service_scope import check_unit_scope, service_venue, start_scoped_unit
+@@ -113,7 +146,9 @@ def perform(operation, root, live, command, status=None, start=None, check_scope
+     venue = service_venue(live, command.get("executionTarget"))
+     status = status or partial(service_status, root, live, venue)
+     if operation == "status":
+-        return {"state": status()}
++        state = status()
++        target = command.get("executionTarget")
++        return {"state": state, **(monitor_control_status(root, live, target) if target and state == "active" else {})}
+     state = status()
+     check_scope = check_scope or partial(check_unit_scope, venue=venue)
+     start = start or partial(start_scoped_unit, venue=venue)
+diff --git a/execution/monitor_chase.py b/execution/monitor_chase.py
+index 1d5256dcd31d7ce72f12639b8db54a55918b1f59..61a82f784ba7ea24e6e65e6420f3b1ee6412c86d 100644
+--- a/execution/monitor_chase.py
++++ b/execution/monitor_chase.py
+@@ -1,11 +1,11 @@
+-"""Durable, signal-scoped BingX GTC entries. No manual ticket enters this path."""
++"""Durable, signal-scoped Monitor GTC entries. No manual ticket enters this path."""
+ 
+ import json
+ import time
+-from decimal import Decimal, ROUND_DOWN
++from decimal import Decimal, ROUND_DOWN, ROUND_UP
+ 
+-from . import engine
+-from .allocation import bucket_room, margin_account, require_allocation
++from . import engine, monitor_methods
++from .allocation import bucket_room, exposure, margin_account, require_allocation
+ from .bingx_diagnostics import STREAM_CHANGED
+ from .campaign_policy import bound_selection
+ from .order_identity import cancel_order, read_order
+@@ -24,9 +24,11 @@ CHANGED = "Autorização ou seleção da campanha mudou. Cancelamento do Chase s
+ 
+ PLAN = """SELECT p.*,o.client_id,o.account,o.symbol,o.signal_symbol,o.bar,o.side,o.status,o.qty,o.price,
+     o.filled,o.venue_id,o.campaign,o.receipt,o.due,o.strategy,o.mapping,
+-    original.qty AS original_qty, original.reserved AS original_reserve
++    original.qty AS original_qty, original.reserved AS original_reserve, a.venue,
++    m.methods, m.signal_deadline, b.entry AS bracket_entry, (SELECT count(*)-1 FROM monitor_chase_legs l WHERE l.root=p.root) AS attempts
+     FROM monitor_chase_plans p JOIN orders o ON o.client_id=p.leaf
+-    JOIN orders original ON original.client_id=p.root"""
++    JOIN orders original ON original.client_id=p.root JOIN accounts a ON a.id=o.account
++    LEFT JOIN monitor_order_methods m ON m.entry=p.root LEFT JOIN sweep_brackets b ON b.entry=p.root"""
+ 
+ 
+ def pending_symbols(db, ident):
+@@ -38,21 +40,33 @@ def pending(db, ident):
+     return bool(pending_symbols(db, ident))
+ 
+ 
+-def require_time(expires, at):
+-    if at >= expires - CANCEL_LEAD_MS:
++def require_time(expires, at, *, lead=CANCEL_LEAD_MS):
++    if at >= expires - lead:
+         raise ExecutionError("Prazo restante insuficiente para abrir uma GTC do Monitor.", 409)
+ 
+ 
+-def reserve(db, *, account, client, event, expires, instrument, book, buying, policy):
++def reserve(db, *, account, client, event, expires, instrument, book, buying, policy, reference=None):
+     """Called in the original signal's reservation transaction."""
+-    if account["venue"] != "bingx" or policy.get("bingxEntryMode") != MODE:
++    methods = monitor_methods.for_entry(db, client)
++    if not methods and (account["venue"] != "bingx" or policy.get("bingxEntryMode") != MODE):
+         raise ExecutionError("A campanha precisa autorizar o Chase passivo na BingX.")
+     _, bound = engine.monitor_chase_prices(
+         money(book["bids"][0][0], positive=True), money(book["asks"][0][0], positive=True), money(instrument["tick"], positive=True),
+         buying, money(policy["maxSlippageBps"]) / 10000,
+     )
++    if account["venue"] == "bybit":
++        levels = reference["asks"] if buying else reference["bids"]
++        best = money(levels[0][0], positive=True)
++        basis = money(policy["maxBasisBps"]) / 10000
++        tick = money(instrument["tick"], positive=True)
++        reference_bound = best * (1 + basis if buying else 1 - basis)
++        reference_bound = (reference_bound / tick).to_integral_value(rounding=ROUND_DOWN if buying else ROUND_UP) * tick
++        bound = min(bound, reference_bound) if buying else max(bound, reference_bound)
+     created = db.execute("SELECT created FROM orders WHERE client_id=?", (client,)).fetchone()[0]
+-    require_time(expires, created)
++    require_time(expires, created, lead=0 if methods else CANCEL_LEAD_MS)
++    if methods and methods["entry"]["mode"] in monitor_methods.CHASE:
++        # Never extend the signal deadline. A shorter operator timeout starts at reservation.
++        expires = min(expires, created + 1000 * methods["entry"]["expirySeconds"])
+     db.execute("""INSERT INTO monitor_chase_plans(root,leaf,uid,boundary,policy,available,expires,bound,checked,state)
+                   VALUES(?,?,?,?,?,?,?,?,?,'following')""",
+                (client, client, account["uid"], account["boundary"], account["policy"], event["available_at_ms"],
+@@ -81,8 +95,42 @@ def _finish(db, p, reason):
+     _mark(db, p, "done", reason)
+ 
+ 
++def _cutoff(p):
++    return p["expires"] if p["methods"] else p["expires"] - CANCEL_LEAD_MS
++
++
++def _interval(p):
++    interval = FIRST_REPRICE_MS if p["leaf"] == p["root"] else REPRICE_MS
++    if p["methods"]:
++        timeout = json.loads(p["methods"])["entry"].get("expirySeconds")
++        if timeout:
++            interval = min(interval, timeout * 500)
++    return interval
++
++
++def _can_replace_partial(p):
++    return bool(p["methods"] and not p["bracket_entry"]
++                and json.loads(p["methods"])["entry"]["mode"] in monitor_methods.CHASE)
++
++
++def _confirmed_chain(db, p, snap, managed):
++    """Require every leg's reconciled fill count and the venue's exclusive net lot to agree."""
++    own = managed.get(p["root"])
++    fills = own["entry_fills"] if own else {}
++    expected = {row["client_id"]: money(row["filled"]) for row in db.execute(
++        """SELECT o.client_id,o.filled FROM monitor_chase_legs l JOIN orders o USING(client_id) WHERE l.root=?""",
++        (p["root"],)) if money(row["filled"])}
++    filled = sum(expected.values(), Decimal(0))
++    net = filled if p["side"] == "buy" else -filled
++    if (fills != expected or filled > money(p["original_qty"])
++            or (own and (own["net"] != net or own["entry_qty"] != filled))
++            or engine.confirmed_positions(snap).get(p["symbol"], Decimal(0)) != net):
++        raise ExecutionError("Aguardando a conciliação dos fills e da posição para reajustar o saldo.", 409)
++    return filled
++
++
+ def _owns(account, p):
+-    return account and account["uid"] == p["uid"] and account["venue"] == "bingx" and account["id"] == p["account"]
++    return account and account["uid"] == p["uid"] and account["venue"] == p["venue"] and account["id"] == p["account"]
+ 
+ 
+ def _bound(account, p):
+@@ -100,7 +148,7 @@ def _cancel(db, account, root, venue, clock, stop=None):
+         at = clock()
+         if not _bound(actual, p):
+             stop = CHANGED
+-        elif at >= p["expires"] - CANCEL_LEAD_MS:
++        elif at >= _cutoff(p):
+             stop = stop or EXPIRED
+         if stop and p["state"] != "stopping":
+             _mark(db, p, "stopping", stop)
+@@ -108,7 +156,8 @@ def _cancel(db, account, root, venue, clock, stop=None):
+         if state not in ("stopping", "replacing"):
+             return
+         if p["status"] in engine.FINAL:
+-            if state == "stopping" or p["status"] != "cancelled" or money(p["filled"]) > 0 or not p["cancel_ack"]:
++            if (state == "stopping" or p["status"] != "cancelled" or not p["cancel_ack"]
++                    or money(p["filled"]) and not _can_replace_partial(p)):
+                 _finish(db, p, stop or p["reason"])
+             return
+         if at < p["checked"] + RETRY_CANCEL_MS and not (stop and p["state"] != "stopping"):
+@@ -119,7 +168,21 @@ def _cancel(db, account, root, venue, clock, stop=None):
+         if not native or native["status"] not in ("open", "partial"):
+             return
+         if money(native["filledQty"]) > 0:
+-            _mark(db, p, "stopping", PARTIAL)
++            if state == "replacing" and _can_replace_partial(p):
++                snap = margin_account(db, p["account"], venue, [p["symbol"]])
++                engine.verify_account(actual, snap, write=True)
++                try:
++                    if money(native["filledQty"]) != money(p["filled"]):
++                        raise ExecutionError("Aguardando os fills parciais da corretora.", 409)
++                    _confirmed_chain(db, p, snap, engine.attributed(db, p["account"]))
++                except ExecutionError as exc:
++                    _mark(db, p, "following", str(exc))
++                    return  # Leave the working order in the book until evidence agrees.
++            elif p["methods"] and state == "replacing":
++                _mark(db, p, "following", "Fill parcial. Saldo da ordem mantido até a expiração.")
++                return
++            else:
++                _mark(db, p, "stopping", PARTIAL)
+         cancel_order(venue, p["symbol"], p["leaf"], str(native["orderId"]))
+         db.execute("UPDATE monitor_chase_plans SET cancel_ack=1,cancel_error=NULL WHERE root=? AND leaf=?", (root, p["leaf"]))
+         return True
+@@ -137,7 +200,7 @@ def _try_cancel(db, account, p, venue, clock, reason=None):
+ 
+ def cancel_expiring(db, account, venue, clock):
+     for p in _rows(db, account["id"]):
+-        if clock() >= p["expires"] - CANCEL_LEAD_MS or p["state"] == "stopping":
++        if clock() >= _cutoff(p) or p["state"] == "stopping":
+             _try_cancel(db, account, p, venue, clock, p["reason"] if p["state"] == "stopping" else EXPIRED)
+ 
+ 
+@@ -145,9 +208,9 @@ def cancel_ineligible(db, account, venue, clock, factory):
+     cancelled = False
+     for p in _rows(db, account["id"]):
+         reason = None
+-        if clock() >= p["expires"] - CANCEL_LEAD_MS:
++        if clock() >= _cutoff(p):
+             reason = EXPIRED
+-        elif money(p["filled"]) and p["status"] != "filled":
++        elif not p["methods"] and money(p["filled"]) and p["status"] != "filled":
+             reason = PARTIAL
+         elif not _bound(account, p):
+             reason = CHANGED
+@@ -155,7 +218,7 @@ def cancel_ineligible(db, account, venue, clock, factory):
+             try:
+                 if campaign(factory) != p["campaign"]:
+                     raise ExecutionError(CHANGED)
+-                with bound_selection(db, account["id"], factory, bar_end=p["bar"]):
++                with bound_selection(db, account["id"], factory, bar_end=p["bar"], already_admitted=True):
+                     pass
+             except ExecutionError as exc:
+                 reason = str(exc)
+@@ -170,20 +233,20 @@ def cancel_ineligible(db, account, venue, clock, factory):
+ def _quote(venue, p, policy, clock, book=None):
+     if book is None:
+         book = venue.book(p["symbol"])
+-    bids, asks = engine.quote(book, clock(), policy["maxQuoteAgeMs"], source="BingX execution")
++    bids, asks = engine.quote(book, clock(), policy["maxQuoteAgeMs"], source=engine.QUOTE_SOURCE[p["venue"]])
+     if book["time"] < p["available"]:
+         raise ExecutionError("A cotação do Chase antecede a disponibilidade do sinal.")
+     bid, ask = bids[0][0], asks[0][0]
+     spread = (ask - bid) * 20000 / (ask + bid)
+-    cap = policy.get("bingxEntrySpreadCapBps")
++    cap = policy.get("bingxEntrySpreadCapBps") if p["venue"] == "bingx" else policy["maxSpreadBps"]
+     if cap is not None and spread > Decimal(cap):
+-        raise ExecutionError(f"BingX execution bid/ask spread exceeds limit. Observed {spread:.4f} bps, maximum {Decimal(cap):.4f} bps.")
++        raise ExecutionError(f"{engine.QUOTE_SOURCE[p['venue']]} bid/ask spread exceeds limit. Observed {spread:.4f} bps, maximum {Decimal(cap):.4f} bps.")
+     bound = money(p["bound"], positive=True)
+     return book, min(bid, bound) if p["side"] == "buy" else max(ask, bound)
+ 
+ 
+ def _require_current(db, p, factory, signals, clock, require_stream):
+-    if clock() >= p["expires"] - CANCEL_LEAD_MS:
++    if clock() >= _cutoff(p):
+         raise ExecutionError(EXPIRED)
+     if not _bound(engine.account_for(db, p["account"]), p) or campaign(factory) != p["campaign"]:
+         raise ExecutionError(CHANGED)
+@@ -197,24 +260,25 @@ def _has_fill(db, root):
+         WHERE l.root=? LIMIT 1""", (root,)).fetchone() is not None
+ 
+ 
+-def _confirmed_unfilled(db, venue, p):
+-    if not p["cancel_ack"] or p["status"] != "cancelled" or money(p["filled"]):
++def _confirmed_cancel(db, venue, p):
++    if not p["cancel_ack"] or p["status"] != "cancelled":
+         return False
+     native = read_order(db, venue, p)
+-    if not native or not p["venue_id"] or native["status"] != "cancelled" or money(native["filledQty"]):
++    if not native or not p["venue_id"] or native["status"] != "cancelled" or money(native["filledQty"]) != money(p["filled"]):
+         return False
+-    return not _has_fill(db, p["root"])
++    return _can_replace_partial(p) or not (money(p["filled"]) or _has_fill(db, p["root"]))
+ 
+ 
+ def _replacement(db, account, p, venue, clock, factory, signals, require_stream, book=None, refresh_stream=None):
+-    if not _confirmed_unfilled(db, venue, p):
+-        _finish(db, p, "Reposição encerrada. Cancelamento sem fills não confirmado.")
++    if not _confirmed_cancel(db, venue, p):
++        if not p["methods"] or (not _can_replace_partial(p) and (money(p["filled"]) or _has_fill(db, p["root"]))):
++            _finish(db, p, "Reposição encerrada. Cancelamento sem fills não confirmado.")
+         return
+     policy = json.loads(p["policy"])
+     inst = engine.instruments(venue, [p["signal_symbol"]])[p["signal_symbol"]]
+     if inst["symbol"] != p["symbol"] or inst["version"] != p["mapping"]:
+         raise ExecutionError("O contrato autorizado para o Chase mudou.")
+-    if clock() >= p["expires"] - CANCEL_LEAD_MS:
++    if clock() >= _cutoff(p):
+         raise ExecutionError(EXPIRED)
+     try:
+         require_stream()
+@@ -233,21 +297,33 @@ def _replacement(db, account, p, venue, clock, factory, signals, require_stream,
+         book = None
+     book, price = _quote(venue, p, policy, clock, book)
+     tick = money(inst["tick"], positive=True)
++    bracket = db.execute("SELECT stop FROM sweep_brackets WHERE entry=?", (p["root"],)).fetchone()
++    if bracket:
++        buying = p["side"] == "buy"
++        engine.sweep_bracket.target_price(price, bracket["stop"], buying, tick)
++        best = book["bids" if buying else "asks"][0][0]
++        engine.sweep_bracket.target_price(best, bracket["stop"], buying, tick)
+     if price % tick:
+         raise ExecutionError("Preço do Chase incompatível com o tick da BingX.")
+-    with dispatch_lock(db, account["id"]), bound_selection(db, account["id"], factory, bar_end=p["bar"]):
++    with dispatch_lock(db, account["id"]), bound_selection(db, account["id"], factory, bar_end=p["bar"], already_admitted=True):
+         fresh = _get(db, p["root"])
+         if fresh["leaf"] != p["leaf"] or fresh["state"] != "replacing" or fresh["status"] != "cancelled":
+             return
+         # A fresh private reconciliation may just have imported a delayed fill on any leg.
+-        if money(fresh["filled"]) or _has_fill(db, fresh["root"]):
++        if not _can_replace_partial(fresh) and (money(fresh["filled"]) or _has_fill(db, fresh["root"])):
+             _finish(db, fresh, "Fill confirmado na ordem anterior. Reposição encerrada.")
+             return
+         _require_current(db, p, factory, signals, clock, require_stream)
+-        venue.require_current_pair(p["signal_symbol"], inst)
++        if p["venue"] == "bingx":
++            venue.require_current_pair(p["signal_symbol"], inst)
+         engine.consistent(db, account["id"], snap, allow_external=True, entry_symbol=p["symbol"])
++        managed = engine.attributed(db, account["id"])
++        filled = _confirmed_chain(db, fresh, snap, managed) if _can_replace_partial(fresh) else Decimal(0)
++        own = managed.get(p["root"])
+         others = set(pending_symbols(db, account["id"])) - {p["symbol"]}
+-        for item in (*engine.active_orders(db, account["id"]), *engine.attributed(db, account["id"]).values()):
++        for item in (*engine.active_orders(db, account["id"]), *managed.values()):
++            if filled and item is own:
++                continue
+             if (item["symbol"] == p["symbol"] or
+                     ("status" in item.keys() and item["status"] in ("dispatching", "unknown", "awaiting-fills"))):
+                 raise ExecutionError("Outra posição ou ordem ocupa o contrato do Chase.")
+@@ -259,16 +335,24 @@ def _replacement(db, account, p, venue, clock, factory, signals, require_stream,
+                            exclude_chase_root=p["root"])
+         if margin_slot or policy.get("splitPositionBudget"):
+             room = min(room, require_allocation(db, account, "monitor") / policy["maxPositions"])
+-        cap_qty, _, cap_reserve = engine.entry_terms(policy, inst, book, None, snap, p["side"] == "buy",
+-                                                     clock(), room, execution_venue="bingx", passive_chase=True)
++        reference = book if p["venue"] == "bybit" and account["env"] == "mainnet" else (
++            venue.signal_book(p["signal_symbol"]) if p["venue"] == "bybit" else None)
++        cap_qty, _, cap_reserve = engine.entry_terms(policy, inst, book, reference, snap, p["side"] == "buy",
++                                                     clock(), room, execution_venue=p["venue"], passive_chase=True)
+         root_qty = money(p["original_qty"], positive=True)
+         root_budget = money(p["original_reserve"], positive=True)
++        occupied = Decimal(0)
++        if filled:
++            occupied = exposure(db, p["account"], snap, managed={p["root"]: own}, current=(),
++                                include_chase_credit=False)["monitor"]
+         fee = money(snap["takerFee"])
+         reserve_rate = engine.entry_reserve_rate(leverage if margin_slot else Decimal(1), fee)
+         latest_unit_cost = max(cap_reserve / cap_qty, price * reserve_rate)
+         unit_cost = max(root_budget / root_qty, latest_unit_cost)
+         step = money(inst["step"], positive=True)
+-        qty = (min(root_qty, cap_qty, root_budget / unit_cost, room / unit_cost) / step).to_integral_value(rounding=ROUND_DOWN) * step
++        remaining = min(root_qty - filled, money(p["qty"]) - money(p["filled"]))
++        permitted = min(remaining, cap_qty, (root_budget - occupied) / unit_cost, room / unit_cost)
++        qty = (permitted / step).to_integral_value(rounding=ROUND_DOWN) * step
+         if qty <= 0 or qty < money(inst["minQty"]) or qty * price < money(inst["minNotional"]):
+             raise ExecutionError("Quantidade restante do Chase abaixo do mínimo ou da margem disponível.")
+         with transaction(db):
+@@ -287,8 +371,8 @@ def _replacement(db, account, p, venue, clock, factory, signals, require_stream,
+                           reason=NULL,checked=? WHERE root=?""", (child, clock(), p["root"]))
+         try:
+             _require_current(db, p, factory, signals, clock, require_stream)
+-            engine.quote(book, clock(), policy["maxQuoteAgeMs"], source="BingX execution")
+-            if clock() >= p["expires"] - CANCEL_LEAD_MS:
++            engine.quote(book, clock(), policy["maxQuoteAgeMs"], source=engine.QUOTE_SOURCE[p["venue"]])
++            if clock() >= _cutoff(p):
+                 raise ExecutionError(EXPIRED)
+         except Exception as exc:
+             with transaction(db):
+@@ -297,7 +381,12 @@ def _replacement(db, account, p, venue, clock, factory, signals, require_stream,
+                     db.execute("""UPDATE monitor_chase_plans SET leaf=?,state='replacing',cancel_ack=1,reason=?
+                                   WHERE root=? AND leaf=?""", (p["leaf"], engine.safe_error(exc), p["root"], child))
+             raise
+-        engine.dispatch(db, venue, child, time_in_force="GTC")
++        engine.dispatch(db, venue, child, time_in_force="GTC", entry_expires_at=p["expires"] if p["methods"] else None)
++        if p["methods"]:
++            after = clock()
++            if after < p["expires"]:
++                renewed = min(p["signal_deadline"], after + 1000 * json.loads(p["methods"])["entry"]["expirySeconds"])
++                db.execute("UPDATE monitor_chase_plans SET expires=? WHERE root=? AND leaf=?", (renewed, p["root"], child))
+ 
+ 
+ def advance(db, account, venue, clock, factory, signals, require_stream, *, only_root=None, refresh_stream=None):
+@@ -327,11 +416,16 @@ def advance(db, account, venue, clock, factory, signals, require_stream, *, only
+             if p["status"] in engine.FINAL:
+                 _finish(db, p, "Ordem concluída na corretora.")
+                 continue
+-            if p["status"] == "partial" or money(p["filled"]):
+-                _try_cancel(db, account, p, venue, clock, PARTIAL)
++            if (p["status"] == "partial" or money(p["filled"])) and not _can_replace_partial(p):
++                # Keep the fill-backed lot and its native stop on the same order. Never
++                # cancel/reopen a partially filled entry to manufacture another bracket.
++                if not p["methods"]:
++                    _try_cancel(db, account, p, venue, clock, PARTIAL)
++                continue
++            if p["methods"] and p["attempts"] >= monitor_methods.attempts(json.loads(p["methods"])["entry"]):
+                 continue
+-            interval = FIRST_REPRICE_MS if p["leaf"] == p["root"] else REPRICE_MS
+-            if p["status"] != "open" or clock() - p["checked"] < interval:
++            interval = _interval(p)
++            if p["status"] not in ("open", "partial") or clock() - p["checked"] < interval:
+                 continue
+             book, price = _quote(venue, p, json.loads(p["policy"]), clock)
+             if price == money(p["price"]):
+@@ -342,7 +436,7 @@ def advance(db, account, venue, clock, factory, signals, require_stream, *, only
+                               WHERE root=? AND leaf=? AND state='following'""", (p["root"], p["leaf"]))
+             _try_cancel(db, account, p, venue, clock)
+             latest = _get(db, p["root"])
+-            if latest["state"] == "replacing" and latest["cancel_ack"] and clock() < p["expires"] - CANCEL_LEAD_MS:
++            if latest["state"] == "replacing" and latest["cancel_ack"] and clock() < _cutoff(p):
+                 # The cancel ACK alone is insufficient. Use a native terminal reread and
+                 # reconciled zero cumulative fills before creating the new client ID.
+                 engine.reconcile_orders(db, account["id"], venue, zero_fill_symbol=p["symbol"])
+@@ -364,12 +458,12 @@ def first_follow_up(db, account, venue, clock, factory, signals, require_stream,
+     if not p or p["state"] != "following":
+         return
+     now = clock()
+-    next_book = max(now, p["checked"] + FIRST_REPRICE_MS)
+-    if next_book >= p["expires"] - CANCEL_LEAD_MS:
++    next_book = max(now, p["checked"] + _interval(p))
++    if next_book >= _cutoff(p):
+         return  # The expiry watcher still owns cancellation of the resting order.
+     remaining = next_book - clock()
+     if remaining > 0:
+         time.sleep(remaining / 1000)
+-    if clock() >= p["expires"] - CANCEL_LEAD_MS:
++    if clock() >= _cutoff(p):
+         return
+     advance(db, account, venue, clock, factory, signals, require_stream, only_root=client, refresh_stream=refresh_stream)
+diff --git a/execution/monitor_chase_deadlines.py b/execution/monitor_chase_deadlines.py
+index d8f6164491c4951b91ef97a660b334eb038122e3..94d762673aba51fe5b8c45e940f864116be33e43 100644
+--- a/execution/monitor_chase_deadlines.py
++++ b/execution/monitor_chase_deadlines.py
+@@ -6,36 +6,47 @@ from threading import Thread
+ 
+ from .bingx import SERVER_TIME
+ from .engine import safe_error
+-from .store import ExecutionError, matches_registration, now_ms, open_ledger, record_account_error, worker_accounts
++from .monitor_methods import cancel_expired
++from .store import ExecutionError, dispatch_lock, matches_registration, now_ms, open_ledger, record_account_error, worker_accounts
+ 
+ 
+ PENDING_ACCOUNTS = """
+-    SELECT DISTINCT o.account FROM monitor_chase_plans p
+-    JOIN orders o ON o.client_id=p.root JOIN accounts a ON a.id=o.account WHERE p.state<>'done' AND a.venue='bingx'
++    SELECT DISTINCT account FROM (
++        SELECT o.account FROM monitor_chase_plans p JOIN orders o ON o.client_id=p.root WHERE p.state<>'done'
++        UNION ALL SELECT o.account FROM monitor_exit_plans p JOIN orders o ON o.client_id=p.leaf
++        WHERE p.state<>'done' AND p.expires IS NOT NULL AND o.status NOT IN ('filled','cancelled','rejected')
++    ) WHERE 1
+ """
+ 
+ 
+-def watch_account(root, ident, venue_factory, stop):
++def watch_account(root, ident, venue_factory, stop, *, dedicated=False):
+     from .monitor_chase import cancel_expiring
+ 
+     with closing(open_ledger(root)) as db:
+         venue = binding = None
+-        while not stop.is_set() and db.execute(PENDING_ACCOUNTS + " AND o.account=?", (ident,)).fetchone():
++        while not stop.is_set() and db.execute(PENDING_ACCOUNTS + " AND account=?", (ident,)).fetchone():
+             try:
+                 account = db.execute("SELECT * FROM accounts WHERE id=?", (ident,)).fetchone()
+-                config = worker_accounts(root / "accounts.json").get(ident)
+-                if not account or not matches_registration(account, config) or account["venue"] != "bingx" or not account["uid"]:
+-                    raise ExecutionError("Verifique a conta BingX vinculada à ordem GTC do Monitor.", 409)
++                config = worker_accounts(root / "accounts.json", dedicated=dedicated).get(ident)
++                if not config:
++                    return
++                if not account or not matches_registration(account, config) or not account["uid"]:
++                    raise ExecutionError("Verifique a conta vinculada à ordem GTC do Monitor.", 409)
+                 if venue is None or binding != (config, account["uid"]):
+                     # Authenticate this adapter even when recovering a plan after a restart.
+                     # This path can cancel its recorded orders while admission is suspended.
+                     venue = venue_factory(config, allow_writes=True)
+-                    venue.call(SERVER_TIME, public=True)
+-                    uid = venue.call("account/v1/uid")["uid"]
+-                    if venue.identity(uid) != account["uid"]:
++                    if account["venue"] == "bingx":
++                        venue.call(SERVER_TIME, public=True)
++                        uid = venue.identity(venue.call("account/v1/uid")["uid"])
++                    else:
++                        uid = venue.account([])["accountId"]
++                    if uid != account["uid"]:
+                         raise ExecutionError("Credentials belong to a different account.", 409)
+                     binding = (config, account["uid"])
+                 cancel_expiring(db, account, venue, now_ms)
++                with dispatch_lock(db, ident):
++                    cancel_expired(db, account, venue, now_ms())
+             except Exception as exc:  # isolate a venue failure and retry the outstanding cancellation
+                 venue = binding = None
+                 reason = safe_error(exc)
+@@ -46,13 +57,15 @@ def watch_account(root, ident, venue_factory, stop):
+                 stop.wait(0.25)
+ 
+ 
+-def start_deadline_watchers(db, root, venue_factory, stop, threads):
++def start_deadline_watchers(db, root, venue_factory, stop, threads, *, dedicated=False):
+     for ident in list(threads):
+         if not threads[ident].is_alive():
+             del threads[ident]
+-    for (ident,) in db.execute(PENDING_ACCOUNTS):
+-        if ident not in threads:
++    pending = [r[0] for r in db.execute(PENDING_ACCOUNTS)]
++    configs = worker_accounts(root / "accounts.json", dedicated=dedicated) if pending else {}
++    for ident in pending:
++        if ident in configs and ident not in threads:
+             thread = Thread(target=watch_account, args=(root, ident, venue_factory, stop),
+-                            name="syfra-gtc-expiry", daemon=True)
++                            kwargs={"dedicated": dedicated}, name="syfra-gtc-expiry", daemon=True)
+             thread.start()
+             threads[ident] = thread
+diff --git a/execution/monitor_methods.py b/execution/monitor_methods.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e0c3677f80e300c9854ae5f6bab52ce384a9e33
+--- /dev/null
++++ b/execution/monitor_methods.py
+@@ -0,0 +1,172 @@
++"""Fill-backed execution methods captured when the Monitor reserves an entry."""
++import json
++from decimal import ROUND_DOWN
++
++from .order_identity import cancel_order, read_order
++from .store import ExecutionError, money, transaction
++
++RESTING = {"limit_gtc", "chase_once", "chase_continuous"}
++CHASE = {"chase_once", "chase_continuous"}
++MODES = RESTING | {"market", "ioc"}
++MAX_INTEGER = 2**53 - 1
++
++
++def validate(methods):
++    if methods is None:
++        return None
++    if not isinstance(methods, dict) or set(methods) != {"entry", "exit"}:
++        raise ExecutionError("Métodos de execução do Monitor inválidos.")
++    for leg in methods.values():
++        if not isinstance(leg, dict) or not isinstance(leg.get("mode"), str) or leg["mode"] not in MODES:
++            raise ExecutionError("Método de ordem do Monitor inválido.")
++        required = {"mode"}
++        if leg["mode"] in CHASE:
++            required.add("expirySeconds")
++        if leg["mode"] == "chase_continuous":
++            required.add("maxAttempts")
++        if set(leg) != required or any(type(leg[k]) is not int or not 1 <= leg[k] <= MAX_INTEGER
++                                      for k in required - {"mode"}):
++            raise ExecutionError("Janela ou quantidade de reajustes inválida.")
++    return methods
++
++
++def for_entry(db, client_id):
++    row = db.execute("SELECT methods FROM monitor_order_methods WHERE entry=?", (client_id,)).fetchone()
++    return validate(json.loads(row[0])) if row else None
++
++
++def attempts(leg):
++    return leg.get("maxAttempts", 1) if leg["mode"] in CHASE else 0
++
++
++def working_orders(db, entry):
++    return db.execute("""SELECT o.* FROM orders o JOIN monitor_exit_legs l USING(client_id)
++        WHERE l.entry=? AND o.status NOT IN ('filled','cancelled','rejected')""", (entry,)).fetchall()
++
++
++def _cancel(db, venue, order, *, before_cancel=None):
++    native = read_order(db, venue, order)
++    if native and native["status"] in ("open", "partial"):
++        if (native.get("reduceOnly") is not True or str(native.get("orderType")).upper() != "LIMIT"
++                or native.get("timeInForce") != "GTC"):
++            raise ExecutionError("Aguardando a identidade da ordem GTC reduce-only na corretora.", 409)
++        if before_cancel:
++            before_cancel()
++        cancel_order(venue, order["symbol"], order["client_id"], str(native["orderId"]))
++        return True
++    return False
++
++
++def cancel_expired(db, account, venue, at):
++    """Cancel only a verified, already-working exit; no exchange fills are inferred here."""
++    from .engine import FINAL
++    rows = db.execute("""SELECT o.*,p.entry AS plan_entry FROM monitor_exit_plans p
++                         JOIN orders o ON o.client_id=p.leaf WHERE o.account=? AND p.expires<=?
++                         AND p.uid=? AND p.state<>'done'""", (account["id"], at, account["uid"])).fetchall()
++    for row in rows:
++        if row["status"] not in FINAL:
++            _cancel(db, venue, row)
++        else:
++            db.execute("UPDATE monitor_exit_plans SET state='done' WHERE entry=?", (row["plan_entry"],))
++
++
++def exit_position(db, ident, entry_row, venue, qty, buying, at, *, target_bound=None):
++    """Call under the account dispatch lock, after verifying exclusive, reconciled lot ownership.
++
++    A venue cancellation must be terminal in both the ledger and the native lookup before
++    a replacement. A stopped/expired plan remains recorded even if the exit trigger persists.
++    """
++    from . import engine
++    entry, symbol = entry_row["client_id"], entry_row["symbol"]
++    method = for_entry(db, entry)["exit"]
++    mode = method["mode"]
++    account = engine.account_for(db, ident)
++    if account["mode"] not in ("live", "draining") or entry_row["account"] != ident:
++        return
++    plan = db.execute("SELECT * FROM monitor_exit_plans WHERE entry=?", (entry,)).fetchone()
++    leaf = None
++    if plan:
++        if plan["uid"] != account["uid"]:
++            raise ExecutionError("A conta da ordem de saída do Monitor mudou.", 409)
++        if plan["state"] == "done":
++            return
++        leaf = db.execute("SELECT * FROM orders WHERE client_id=?", (plan["leaf"],)).fetchone()
++        if plan["expires"] is not None and at >= plan["expires"]:
++            if leaf["status"] not in engine.FINAL:
++                _cancel(db, venue, leaf)
++            else:
++                db.execute("UPDATE monitor_exit_plans SET state='done' WHERE entry=?", (entry,))
++            return
++        if leaf["status"] in engine.FINAL:
++            if leaf["status"] != "filled":
++                if plan["state"] != "replacing" or leaf["status"] != "cancelled":
++                    db.execute("UPDATE monitor_exit_plans SET state='done' WHERE entry=?", (entry,))
++                    return
++                native = read_order(db, venue, leaf)
++                if (not native or native["status"] != "cancelled"
++                        or money(native["filledQty"]) != money(leaf["filled"])):
++                    return  # Wait for native terminal evidence or the existing expiry.
++        elif plan["state"] == "replacing":
++            if leaf["status"] in ("open", "partial") and at - plan["updated"] >= 750:
++                _cancel(db, venue, leaf, before_cancel=lambda: db.execute(
++                    "UPDATE monitor_exit_plans SET updated=? WHERE entry=?", (at, entry)))
++            return
++        elif (leaf["status"] not in ("open", "partial") or plan["attempts"] >= attempts(method)
++              or at - plan["updated"] < min(2000, method.get("expirySeconds", 4) * 500)):
++            return
++
++    inst = venue.exit_instrument(symbol, entry_row["mapping"])
++    if not inst["canClose"] or inst["symbol"] != symbol or str(inst["version"]) != entry_row["mapping"]:
++        raise ExecutionError("O contrato da saída do Monitor mudou.", 409)
++    step = money(inst["step"], positive=True)
++    cap = inst.get("maxMarketQty", inst["maxQty"]) if mode == "market" else inst["maxQty"]
++    qty = min(qty, money(cap, positive=True)) if cap is not None else qty
++    qty = (qty / step).to_integral_value(rounding=ROUND_DOWN) * step
++    if qty <= 0 or qty < money(inst["minQty"]):
++        raise ExecutionError("Saldo da posição abaixo do mínimo da corretora.", 409)
++    price = target_bound if mode == "limit_gtc" else None
++    if mode != "market" and price is None:
++        book = venue.book(symbol)
++        now = venue.clock()
++        bids, asks = engine.quote(book, now, json.loads(account["policy"])["maxQuoteAgeMs"],
++                                  source=engine.QUOTE_SOURCE[account["venue"]])
++        if mode == "ioc":
++            price = asks[0][0] if buying else bids[0][0]
++        else:
++            price = bids[0][0] if buying else asks[0][0]
++        if target_bound is not None:
++            price = min(price, target_bound) if buying else max(price, target_bound)
++        if plan and plan["expires"] is not None and now >= plan["expires"]:
++            return
++    if price is not None and price % money(inst["tick"], positive=True):
++        raise ExecutionError("Preço de saída fora do passo de cotação do contrato.", 409)
++    if leaf and leaf["status"] not in engine.FINAL:
++        if price != money(leaf["price"]):
++            # A crash or a missing cancel ACK must not forget this repricing intent.
++            _cancel(db, venue, leaf, before_cancel=lambda: db.execute(
++                "UPDATE monitor_exit_plans SET state='replacing',updated=? WHERE entry=?", (at, entry)))
++        return
++
++    tif = "GTC" if mode in RESTING else "IOC"
++    with transaction(db):
++        number = db.execute("SELECT count(*) FROM monitor_exit_legs WHERE entry=?", (entry,)).fetchone()[0]
++        client = engine.client_id(entry, "monitor-exit", number)
++        engine.reserve_order(db, client=client, account=ident, signal_symbol=entry_row["signal_symbol"], symbol=symbol,
++                             campaign_id=entry_row["campaign"], receipt=entry_row["receipt"], strategy=entry_row["strategy"],
++                             bar=entry_row["bar"], due=0, purpose="exit", parent=entry,
++                             side="buy" if buying else "sell", qty=qty, price=price, reserved=0,
++                             mapping=entry_row["mapping"], at=at)
++        expires = min(2**63 - 1, at + 1000 * method["expirySeconds"]) if mode in CHASE else None
++        reprices = (plan["attempts"] + int(plan["state"] == "replacing")) if plan else 0
++        db.execute("""INSERT INTO monitor_exit_plans(entry,leaf,uid,expires,attempts,state,updated)
++                      VALUES(?,?,?,?,?,'working',?) ON CONFLICT(entry) DO UPDATE SET
++                      leaf=excluded.leaf,attempts=excluded.attempts,state='working',updated=excluded.updated""",
++                   (entry, client, account["uid"], expires, reprices, at))
++        db.execute("INSERT INTO monitor_exit_legs VALUES(?,?,?)", (client, entry, tif))
++    engine.dispatch(db, venue, client, time_in_force=tif)
++    if plan and plan["state"] == "replacing" and mode in CHASE:
++        after = venue.clock()
++        if after < plan["expires"]:
++            renewed = min(2**63 - 1, after + 1000 * method["expirySeconds"])
++            db.execute("UPDATE monitor_exit_plans SET expires=?,updated=? WHERE entry=? AND leaf=?",
++                       (renewed, after, entry, client))
+diff --git a/execution/research_binding.py b/execution/research_binding.py
+index 3994b88bb82845d9d013f9bac7a503016480399c..1c144de523f7e6d727185a21c237ab18e985b196 100644
+--- a/execution/research_binding.py
++++ b/execution/research_binding.py
+@@ -89,7 +89,7 @@ def selection_lock(factory, *, exclusive=False, wait_seconds=0):
+         yield
+ 
+ 
+-def require_selection(factory, request_id, campaign_id, revision, *, bar_end=None):
++def require_selection(factory, request_id, campaign_id, revision, *, bar_end=None, already_admitted=False):
+     """Read the observed Factory and its selected research command under selection_lock."""
+     if campaign(factory) != campaign_id:
+         raise SelectionChanged("The observed Factory campaign differs from the research receipt.", 409)
+@@ -126,10 +126,16 @@ def require_selection(factory, request_id, campaign_id, revision, *, bar_end=Non
+                 raise SelectionChanged("The research selection changed. Authorize the current campaign.", 409)
+             if policy.get("intent") == "pause":
+                 raise ResearchPaused("Resume the research campaign before opening new live positions.", 409)
++            if not already_admitted and policy.get("monitorPaused"):
++                raise ResearchPaused("Monitor paused for this campaign.", 409)
+             if policy.get("intent") != "start":
+                 raise ExecutionError("Research controller receipt or current selection unavailable.", 409)
+-            if bar_end is not None and bar_end <= policy["resumeAfterMs"]:
++            cutoff = policy["resumeAfterMs"]
++            if not already_admitted:
++                cutoff = max(cutoff, policy.get("monitorResumeAfterMs", 0))
++            if bar_end is not None and bar_end <= cutoff:
+                 raise ExecutionError("Signal closed before research admission resumed.", 409)
++            return policy.get("monitorExecution")
+     except ExecutionError:
+         raise
+     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+diff --git a/execution/signal_outcomes.py b/execution/signal_outcomes.py
+index 1b6aebb4c5d211cbb2aad3fb00754c7726f2fb30..1b73f1a6282b8a9253840aa09212cebe43634883 100644
+--- a/execution/signal_outcomes.py
++++ b/execution/signal_outcomes.py
+@@ -71,7 +71,8 @@ def paper_order_outcome(db, order_id, campaign, symbol, strategy, side):
+     mode, status = order.get("mode"), order.get("status")
+     fields = dict(strategyId=strategy, symbol=symbol, at=timestamp(order.get("updated_ms")),
+                   orderStatus=status, orderQuantity=order.get("quantity"), limitPrice=order.get("limit_price"),
+-                  orderType="Market" if mode == "market" else "Limit", timeInForce=None if mode == "market" else "GTC")
++                  orderType="Market" if mode == "market" else "Limit",
++                  timeInForce={"market": None, "ioc": "IOC"}.get(mode, "GTC"))
+     if status == "cancelled":
+         return result("cancelled", PAPER_REASONS.get(order.get("reason"), "Ordem paper cancelada."), **fields)
+     if status == "open":
+@@ -301,7 +302,7 @@ def live_outcomes(db, seq, venue, account, campaign, symbol, bar, side, receipt)
+ 
+ 
+ def execution_outcomes(root, live_dir, signal_db, campaign, symbol, bar_end, entry_key,
+-                       original, strategies, venue, account):
++                       original, strategies, venue, account, *, environment=None):
+     """Project a single verified original; all connections remain read-only."""
+     side = original.get("side")
+     receipts = original.get("receipts")
+@@ -338,6 +339,10 @@ def execution_outcomes(root, live_dir, signal_db, campaign, symbol, bar_end, ent
+             db.execute("BEGIN")
+             if venue == "paper":
+                 return paper_outcomes(db, campaign, symbol, bar_end, entry_key, original, strategies, side_id)
++            if environment is not None and not db.execute(
++                "SELECT 1 FROM accounts WHERE id=? AND venue=? AND env=?", (account, venue, environment)
++            ).fetchone():
++                return [result("unavailable", "O ledger não corresponde à conta selecionada.")]
+             seq += sequence_offset(root)
+             outcomes = live_outcomes(db, seq, venue, account, campaign, symbol, bar_end, side, receipt)
+             if venue == "bingx" and any(item["status"] != "no_record" for item in outcomes):
+diff --git a/execution/signal_tape.py b/execution/signal_tape.py
+index 6bc3aae7426138e956f1fe9d5271ef4186421776..ef53e169ae698b3a564de03473f28681d4b9bd39 100644
+--- a/execution/signal_tape.py
++++ b/execution/signal_tape.py
+@@ -219,12 +219,12 @@ def detail(db, root, live_dir, campaign, request):
+ 
+         outcomes = execution_outcomes(root, live_dir, db, campaign, event["symbol"], event["barEnd"],
+                                      event["entryKey"], json.loads(row[4]), event["strategies"],
+-                                     request["venue"], request["account"])
++                                     request["venue"], request["account"], environment=request.get("environment"))
+     return {"id": event["id"], "campaignId": campaign,
+             "entryReceiptId": event["entryReceiptId"], "outcomes": outcomes}
+ 
+ 
+-def read_page(root, previous=None, query=None, live_dir=None):
++def read_page(root, previous=None, query=None, live_dir=None, *, expected_campaign=None, expected_wallet=None):
+     request = query or {}
+     view = request.get("view", "detected")
+     monitor = root / "monitor"
+@@ -237,6 +237,9 @@ def read_page(root, previous=None, query=None, live_dir=None):
+         return missing
+     if not isinstance(status, dict):
+         raise ValueError("Invalid Monitor status")
++    if ((expected_wallet is not None and status.get("wallet_id") != expected_wallet)
++            or (expected_campaign is not None and status.get("campaign_id") != expected_campaign)):
++        return missing
+     result["heartbeatAt"] = utc_stamp(status.get("heartbeat_at"))
+     campaign = status.get("campaign_id")
+     if campaign is None:
+diff --git a/execution/store.py b/execution/store.py
+index 553ae53ba614625a0a402e0ce1ef60ae11eadac8..b75c6db69f13f134891041d55f25349aabef3854 100644
+--- a/execution/store.py
++++ b/execution/store.py
+@@ -269,6 +269,7 @@ def open_ledger(root, *, read_only=False):
+     CREATE TABLE IF NOT EXISTS bingx_spread_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
+     CREATE TABLE IF NOT EXISTS bingx_entry_spread_cap_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
+     CREATE TABLE IF NOT EXISTS bybit_entry_spread_cap_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
++    CREATE TABLE IF NOT EXISTS monitor_methods_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
+     CREATE TABLE IF NOT EXISTS monitor_passive_chase_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
+     CREATE TABLE IF NOT EXISTS bybit_market_entry_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
+     CREATE TABLE IF NOT EXISTS research_leverage_worker(id INTEGER PRIMARY KEY, heartbeat INTEGER);
+@@ -319,6 +320,13 @@ def open_ledger(root, *, read_only=False):
+     CREATE TABLE IF NOT EXISTS monitor_margin_entries(
+       client_id TEXT PRIMARY KEY REFERENCES orders(client_id), notional TEXT NOT NULL,
+       leverage TEXT NOT NULL, fee_rate TEXT NOT NULL);
++    CREATE TABLE IF NOT EXISTS monitor_order_methods(
++      entry TEXT PRIMARY KEY REFERENCES orders(client_id), methods TEXT NOT NULL, signal_deadline INTEGER NOT NULL);
++    CREATE TABLE IF NOT EXISTS monitor_exit_plans(
++      entry TEXT PRIMARY KEY REFERENCES orders(client_id), leaf TEXT NOT NULL REFERENCES orders(client_id),
++      uid TEXT NOT NULL, expires INTEGER, attempts INTEGER NOT NULL, state TEXT NOT NULL, updated INTEGER NOT NULL);
++    CREATE TABLE IF NOT EXISTS monitor_exit_legs(
++      client_id TEXT PRIMARY KEY REFERENCES orders(client_id), entry TEXT NOT NULL REFERENCES orders(client_id), tif TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS monitor_chase_plans(
+       root TEXT PRIMARY KEY REFERENCES orders(client_id), leaf TEXT NOT NULL UNIQUE REFERENCES orders(client_id),
+       uid TEXT NOT NULL, boundary INTEGER NOT NULL, policy TEXT NOT NULL, available INTEGER NOT NULL, expires INTEGER NOT NULL, bound TEXT NOT NULL,
+diff --git a/execution/sweep_bracket.py b/execution/sweep_bracket.py
+index 7d8eb7724d35c48027cbe7fcb22f6d871e76c7a7..92c5e93cc1804cc60abbebb77468515610020def 100644
+--- a/execution/sweep_bracket.py
++++ b/execution/sweep_bracket.py
+@@ -34,23 +34,113 @@ def is_native_protection(order, symbol, buying, stop, target):
+             and money(order.get("triggerPrice"), positive=True) == expected)
+ 
+ 
++def entry_leaf(db, entry):
++    """A replacement with fills owns the native stop. The strategy lot keeps its root ID."""
++    return db.execute("""SELECT o.* FROM orders o WHERE o.client_id=coalesce(
++        (SELECT leaf FROM monitor_chase_plans WHERE root=?),?)""", (entry, entry)).fetchone()
++
++
++def managed_targets(db, entry):
++    return db.execute("""SELECT o.* FROM monitor_exit_legs l JOIN orders o USING(client_id)
++                         WHERE l.entry=?""", (entry,)).fetchall()
++
++
++def service_target(db, account, venue, root, pos, target, mode, at):
++    from . import monitor_methods
++
++    # Keep a resting limit at the economic target. Market, IOC and the Chase clock
++    # activate on a confirmed LAST crossing. A restarted worker resumes the same leg.
++    started = db.execute("SELECT 1 FROM monitor_exit_plans WHERE entry=?", (root["client_id"],)).fetchone()
++    if not started and mode != "limit_gtc":
++        last = venue.sweep_last_price(pos["symbol"])
++        if (pos["net"] > 0 and last < target) or (pos["net"] < 0 and last > target):
++            return
++    monitor_methods.exit_position(db, account["id"], root, venue, abs(pos["net"]), pos["net"] < 0,
++                                  at, target_bound=target)
++
++
++def cancel_resting_target(db, venue, order):
++    from .order_identity import cancel_order, read_order
++
++    info = read_order(db, venue, order)
++    if info and info["status"] in ("open", "partial"):
++        if (info.get("reduceOnly") is not True or str(info.get("orderType")).upper() != "LIMIT"
++                or info.get("timeInForce") != "GTC"):
++            raise ExecutionError("Awaiting confirmed identity of the reduce-only target.", 409)
++        cancel_order(venue, order["symbol"], order["client_id"], str(info["orderId"]))
++
++
++def retire_managed_targets(db, account, snap, venue, positions, pending):
++    """Retire resting orders after a confirmed close, including an unfilled bracket entry balance."""
++    from .order_identity import cancel_order, read_order
++    from .store import dispatch_lock
++
++    if not account["uid"] or snap.get("accountId") != account["uid"] or snap.get("oneWay") is not True:
++        return
++    open_symbols = {p["symbol"] for p in snap["positions"]}
++    for order in pending:
++        if order["purpose"] == "entry" and order["price"] is not None:
++            entry = order["parent"] or order["client_id"]
++            stopped = db.execute("""SELECT 1 FROM monitor_order_methods m JOIN sweep_brackets b USING(entry)
++                                    JOIN external_close_fills f ON f.entry_id=b.entry
++                                    WHERE m.entry=? AND f.account=? AND f.symbol=? LIMIT 1""",
++                                 (entry, account["id"], order["symbol"])).fetchone()
++            if stopped:
++                with dispatch_lock(db, account["id"]):
++                    native = read_order(db, venue, order)
++                    if native and native["status"] in ("open", "partial"):
++                        cancel_order(venue, order["symbol"], order["client_id"], str(native["orderId"]))
++            continue
++        entry = order["parent"]
++        if (not entry or entry in positions or order["symbol"] in open_symbols
++                or order["purpose"] != "exit" or order["price"] is None):
++            continue
++        target = db.execute("""SELECT 1 FROM monitor_exit_legs WHERE client_id=? AND tif='GTC'""", (order["client_id"],)).fetchone()
++        if target:
++            with dispatch_lock(db, account["id"]):
++                cancel_resting_target(db, venue, order)
++
++
+ def protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+     if account["venue"] == "bingx":
+         from . import bingx_sweep
+         return bingx_sweep.protect(db, account, snap, venue, bracket, pos, actual, pending, at)
+-    from .engine import FINAL, reduce_position
++    from .store import dispatch_lock
++
++    with dispatch_lock(db, account["id"]):
++        return _protect_bybit(db, account, snap, venue, bracket, pos, actual, pending, at)
++
++
++def _protect_bybit(db, account, snap, venue, bracket, pos, actual, pending, at):
++    from .engine import FINAL, account_for, reduce_position
+     from .external_closes import require_sweep_ownership
++    from .monitor_methods import for_entry
+ 
+     entry, symbol, net = bracket["entry"], pos["symbol"], pos["net"]
+     buying = pos["side"] == "buy"
+     stop, tick = money(bracket["stop"], positive=True), money(bracket["tick"], positive=True)
++    policy = for_entry(db, entry)
++    managed_target = policy and policy["exit"]["mode"] != "market"
++    targets = managed_targets(db, entry) if managed_target else []
++    clients = {o["client_id"] for o in targets}
++    leaf = entry_leaf(db, entry)
++    clients.add(leaf["client_id"])
++    current = account_for(db, account["id"])
++    if (current["mode"] not in ("live", "draining") or current["uid"] != snap.get("accountId")
++            or current["uid"] != account["uid"] or current["env"] != account["env"]):
++        raise ExecutionError("Bybit sweep account identity or admission changed.", 409)
+     if (account["venue"] != "bybit" or snap.get("oneWay") is not True or actual.get(symbol) != net or
+-            ((net > 0) != buying) or any(o["symbol"] == symbol and o["client_id"] != entry for o in pending)):
++            ((net > 0) != buying) or any(o["symbol"] == symbol and o["client_id"] not in clients for o in pending)):
+         raise ExecutionError("Bybit sweep protection awaiting exclusive position reconciliation.", 409)
+     require_sweep_ownership(db, account["id"], symbol, entry, snap.get("positionSnapshotMs"))
+     position = next(p for p in snap["positions"] if p["symbol"] == symbol)
+-    root = db.execute("SELECT status,filled FROM orders WHERE client_id=?", (entry,)).fetchone()
+-    if root["status"] not in FINAL or money(root["filled"]) != pos["entry_qty"]:
++    root = db.execute("SELECT * FROM orders WHERE client_id=?", (entry,)).fetchone()
++    if (policy and leaf["status"] == "partial" and money(leaf["filled"]) == pos["entry_qty"]
++            and money(position.get("stopLoss") or "0") == stop and not money(position.get("takeProfit") or "0")
++            and all(o["symbol"] != symbol or str(o.get("orderId")) == leaf["venue_id"]
++                    or is_native_protection(o, symbol, buying, stop, None) for o in snap["openOrders"])):
++        return  # Remaining entry rests under the same attached full-position stop.
++    if leaf["status"] not in FINAL or money(leaf["filled"]) != pos["entry_qty"]:
+         # Full stop was attached to order/create, including for partial IOC fills.
+         raise ExecutionError("Bybit sweep entry awaiting final fills for its 3R target.", 409)
+     if abs(net) > pos["entry_qty"] or not pos["entry_qty"]:
+@@ -69,17 +159,30 @@ def protect(db, account, snap, venue, bracket, pos, actual, pending, at):
+         db.execute("UPDATE sweep_brackets SET target=? WHERE entry=?", (str(target), entry))
+     native_stop = money(position.get("stopLoss") or "0")
+     native_target = money(position.get("takeProfit") or "0")
+-    open_orders = [o for o in snap["openOrders"] if o["symbol"] == symbol]
+-    if (native_stop not in (0, stop) or native_target not in (0, target) or any(
++    native_ids = {o["venue_id"] for o in targets if o["venue_id"]}
++    open_orders = [o for o in snap["openOrders"] if o["symbol"] == symbol and str(o.get("orderId")) not in native_ids]
++    if (native_stop not in (0, stop) or native_target not in ((0,) if managed_target else (0, target)) or any(
+         not is_native_protection(o, symbol, buying, stop, target) for o in open_orders
+     )):
+         raise ExecutionError("Conflicting Bybit orders or TP/SL on the sweep position.", 409)
++    if managed_target and target is not None:
++        if native_stop == stop:
++            db.execute("UPDATE sweep_brackets SET confirmed=coalesce(confirmed,?) WHERE entry=?", (at, entry))
++            return service_target(db, account, venue, root, pos, target, policy["exit"]["mode"], at)
++        for row in targets:
++            if row["status"] not in FINAL:
++                cancel_resting_target(db, venue, row)
++                raise ProtectionPending("Awaiting target cancellation to restore Bybit sweep protection.", 409)
++        last = venue.sweep_last_price(symbol)
++        if (buying and last > stop) or (not buying and last < stop):
++            venue.set_sweep_bracket(symbol, stop, None)
++            raise ProtectionPending("Awaiting confirmation of the Bybit sweep stop.", 409)
+     if target is not None and (native_stop, native_target) == (stop, target):
+         if bracket["confirmed"] is None:
+             db.execute("UPDATE sweep_brackets SET confirmed=? WHERE entry=?", (at, entry))
+         return
+     db.execute("UPDATE sweep_brackets SET confirmed=NULL WHERE entry=?", (entry,))
+-    if target is not None:
++    if target is not None and not managed_target:
+         last = venue.sweep_last_price(symbol)
+         inside = stop < last < target if buying else target < last < stop
+         if inside:
+@@ -112,7 +215,10 @@ def link_exits(db, account, snap, venue, snapshot_start, through):
+             continue
+         bracket = db.execute("""SELECT b.*,o.status,o.filled FROM sweep_brackets b JOIN orders o ON o.client_id=b.entry
+                                 WHERE b.entry=?""", (entry,)).fetchone()
+-        if not bracket or bracket["status"] not in FINAL or money(bracket["filled"]) != pos["entry_qty"]:
++        if not bracket:
++            continue
++        leaf = entry_leaf(db, entry)
++        if leaf["status"] not in (*FINAL, "partial") or money(leaf["filled"]) != pos["entry_qty"]:
+             continue
+         if sum(p["symbol"] == symbol for p in positions.values()) != 1:
+             continue
+@@ -120,7 +226,7 @@ def link_exits(db, account, snap, venue, snapshot_start, through):
+         if not cursor or cursor[0] < through:
+             continue
+         first = db.execute("""SELECT min(f.time) FROM orders o JOIN fills f ON o.account=f.account AND o.symbol=f.symbol
+-                              AND o.venue_id=f.order_id WHERE o.client_id=?""", (entry,)).fetchone()[0]
++                              AND o.venue_id=f.order_id WHERE coalesce(o.parent,o.client_id)=? AND o.purpose='entry'""", (entry,)).fetchone()[0]
+         evidence = list(db.execute(
+             """SELECT f.id,f.order_id,f.time,json_extract(f.payload,'$.side') AS side,
+                       json_extract(f.payload,'$.qty') AS qty,o.client_id,o.parent,x.entry_id
+@@ -148,7 +254,7 @@ def link_exits(db, account, snap, venue, snapshot_start, through):
+                 order = venue.sweep_exit_order(symbol, native_id)
+                 if account["venue"] == "bingx":
+                     from . import bingx_sweep
+-                    root = db.execute("SELECT * FROM orders WHERE client_id=?", (entry,)).fetchone()
++                    root = leaf
+                     state = bingx_sweep.state_for(db, entry)
+                     if not state or not order or (stop_order and order["orderId"] != stop_order["orderId"]):
+                         break
+diff --git a/execution/tests/test_bingx_sweep_flow.py b/execution/tests/test_bingx_sweep_flow.py
+index a3a90dd63902097ed6330f99bf4a5b95b986b295..f75607f786db1faf2ee78d5705bd3a1d45e5f270 100644
+--- a/execution/tests/test_bingx_sweep_flow.py
++++ b/execution/tests/test_bingx_sweep_flow.py
+@@ -125,6 +125,27 @@ class BingXSweep(unittest.TestCase):
+         self.assertEqual(len(v.calls), 2)
+         self.assertFalse(engine.attributed(s.db, "desk"))
+ 
++    def test_configured_ioc_at_target_expires_once_and_preserves_bingx_stop(self):
++        self.open()
++        s, v = self.s, self.v
++        s.db.execute("INSERT INTO monitor_order_methods(entry,methods,signal_deadline) VALUES(?,?,?)", (self.entry, json.dumps({
++            "entry": {"mode": "market"}, "exit": {"mode": "ioc"}}), s.t + 30_000))
++        v.fill(self.entry, self.qty, "filled")
++        self.assertIsNone(s.cycle()["error"])
++        self.assertEqual(len(v.calls), 1)
++        v.last = D("104")
++        s.cycle()
++        self.assertEqual(len(v.calls), 2)
++        sym, side, qty, price, client, reduce = v.calls[-1]
++        self.assertEqual((sym, side, qty, price, reduce), ("BTC-USDT", "sell", self.qty, D("103"), True))
++        self.assertEqual(v.orders[client]["timeInForce"], "IOC")
++        v.orders[client]["status"] = "cancelled"
++        self.assertIsNone(s.cycle()["error"])
++        self.assertIsNone(s.cycle()["error"])
++        self.assertEqual(len(v.calls), 2)
++        self.assertEqual(v.stop["status"], "open")
++        self.assertEqual(engine.attributed(s.db, "desk")[self.entry]["net"], self.qty)
++
+     def test_market_short_stop_fills_and_cancels_only_confirmed_target(self):
+         self.open(side="short", stop="102")
+         s, v = self.s, self.v
+diff --git a/execution/tests/test_bingx_sweep_transport.py b/execution/tests/test_bingx_sweep_transport.py
+index e53c8ee8cb9a9849c769e29331789fe08d8a5dc7..ee2d1a0de9a0895a67ceb3fb432fd51f138c1bd1 100644
+--- a/execution/tests/test_bingx_sweep_transport.py
++++ b/execution/tests/test_bingx_sweep_transport.py
+@@ -57,6 +57,13 @@ class BingXSweepTransportTests(unittest.TestCase):
+                                        time_in_force=tif, sweep_stop=stop)
+         self.transport.assert_not_called()
+ 
++    def test_gtc_chase_attaches_stop_with_signed_signal_deadline(self):
++        self.adapter.place(self.symbol, "sell", 1, 100, self.client, False, time_in_force="GTC",
++                           sweep_stop=101, entry_expires_at=self.now + 300)
++        params = dict(parse_qsl(self.transport.call_args.args[-1].decode()))
++        self.assertEqual((params["timeInForce"], params["price"], params["recvWindow"]), ("GTC", "100", "299"))
++        self.assertEqual(json.loads(params["stopLoss"])["type"], "STOP_MARKET")
++
+     def test_venue_rejection_of_signed_time_window_never_replays_market_entry(self):
+         self.transport.return_value = {"code": 109400, "msg": "Timestamp for this request is outside of the recvWindow"}
+         with self.assertRaises(BingXEntryExpired):
+diff --git a/execution/tests/test_factory_start.py b/execution/tests/test_factory_start.py
+index 88773ade3c3320b4dc86cb575445abf787a0ba8e..5e0ef0df5ca34e593c1b80f2e513a37a318def2c 100644
+--- a/execution/tests/test_factory_start.py
++++ b/execution/tests/test_factory_start.py
+@@ -58,6 +58,18 @@ class FactoryStartTest(unittest.TestCase):
+         self.fixture.assert_observing()
+         self.start.assert_called_once()
+ 
++    def test_monitor_control_support_tracks_the_account_campaign_and_fresh_worker(self):
++        target = self.check["executionTarget"]
++        def status(destination):
++            return perform("status", self.root, self.live, {"executionTarget": destination},
++                           status=lambda: "active")
++        with patch("execution.factory_start.now_ms", return_value=self.fixture.sim.t):
++            self.assertEqual(status(target)["monitorCampaignId"], "first")
++            self.assertIsNone(status({**target, "environment": "mainnet"})["monitorCampaignId"])
++            self.fixture.sim.db.execute("DELETE FROM monitor_methods_worker")
++            self.assertIsNone(status(target)["monitorCampaignId"])
++        self.start.assert_not_called()
++
+     def test_existing_campaign_resume_checks_the_consented_passive_variant_and_worker(self):
+         f = self.fixture
+         from execution.engine import projection
+diff --git a/execution/tests/test_monitor_methods.py b/execution/tests/test_monitor_methods.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c3e6554c23ab47297592d784f1688166401a7cc
+--- /dev/null
++++ b/execution/tests/test_monitor_methods.py
+@@ -0,0 +1,213 @@
++import unittest
++from contextlib import ExitStack, nullcontext
++from decimal import Decimal as D
++from unittest.mock import patch
++
++from execution import engine, monitor_chase, monitor_methods
++from execution.store import open_ledger
++from execution.tests import test_engine, test_bingx_sweep_flow, test_sweep_bracket
++from execution.tests.test_bybit_monitor_market import MarketVenue
++
++
++def method(mode, *, seconds=15, attempts=2):
++    leg = {"mode": mode}
++    if mode in monitor_methods.CHASE:
++        leg["expirySeconds"] = seconds
++    if mode == "chase_continuous":
++        leg["maxAttempts"] = attempts
++    return leg
++
++
++class MonitorMethodsTests(unittest.TestCase):
++    def setup_sim(self, context, venue, entry, exit_leg):
++        if venue == "bybit":
++            context.enter_context(patch.dict(test_engine.CFG, venue="bybit", environment="mainnet"))
++        sim = test_engine.EngineTest()
++        sim.setUp()
++        context.callback(sim.doCleanups)
++        if venue == "bybit":
++            sim.v = MarketVenue(lambda: sim.t)
++        native_place = sim.v.place
++        def place(symbol, side, qty, price, client, reduce_only, **kwargs):
++            ack = native_place(symbol, side, qty, price, client, reduce_only, **kwargs)
++            sim.v.orders[client].update(reduceOnly=reduce_only, orderType="LIMIT" if price is not None else "MARKET")
++            return ack
++        sim.v.place = place
++        sim.connect_arm()
++        sim.db.execute("INSERT INTO research_subscriptions VALUES('desk','req','first',1)")
++        methods = {"entry": entry, "exit": exit_leg}
++        for module in (engine, monitor_chase):
++            context.enter_context(patch.object(module, "bound_selection", side_effect=lambda *_a, **_k: nullcontext(methods)))
++        context.enter_context(patch("execution.monitor_chase.time.sleep",
++                                    side_effect=lambda s: setattr(sim, "t", sim.t + round(s * 1000))))
++        return sim, methods
++
++    def test_each_venue_dispatches_the_selected_entry_and_exit(self):
++        for venue in ("bybit", "bingx"):
++            for mode in sorted(monitor_methods.MODES):
++                with self.subTest(venue=venue, mode=mode), ExitStack() as ctx:
++                    sim, current_methods = self.setup_sim(ctx, venue, method(mode), method(mode))
++                    sim.add_signal()
++                    view = sim.cycle()
++                    self.assertTrue(sim.v.calls, (view["activity"], view["error"]))
++                    entry = sim.v.calls[-1]
++                    self.assertEqual(entry[3] is None, mode == "market")
++                    expected_tif = "GTC" if mode in monitor_methods.RESTING else ("IOC" if mode == "ioc" else None)
++                    self.assertEqual(sim.v.orders[entry[4]]["timeInForce"], expected_tif)
++                    self.assertEqual(len(sim.v.calls), 2 if mode in monitor_methods.CHASE else 1)
++                    sim.v.fill(entry[4], entry[2], "filled")
++                    sim.cycle()
++                    # The current controller selection can change after entry. Its lot retains its snapshot.
++                    current_methods["exit"] = method("ioc" if mode == "market" else "market")
++                    sim.t += 16 * test_engine.BAR
++                    sim.beat()
++                    view = sim.cycle()
++                    order = sim.v.calls[-1]
++                    self.assertTrue(order[-1], (view["error"], view["activity"]))
++                    self.assertEqual(sim.v.orders[order[4]]["timeInForce"], expected_tif)
++                    self.assertEqual(order[1:3], ("sell", entry[2]))
++
++    def test_capped_exit_chase_resumes_and_expiry_never_reopens(self):
++        for venue in ("bybit", "bingx"):
++            with self.subTest(venue=venue), ExitStack() as ctx:
++                sim, _ = self.setup_sim(ctx, venue, method("ioc"), method("chase_continuous", seconds=8, attempts=1))
++                sim.add_signal()
++                sim.cycle()
++                initial = sim.v.calls[-1]
++                sim.v.fill(initial[4], initial[2], "filled")
++                sim.t += 16 * test_engine.BAR
++                sim.beat()
++                sim.cycle()
++                old = sim.v.calls[-1]
++                p1 = sim.db.execute("SELECT * FROM monitor_exit_plans").fetchone()
++                self.assertEqual(p1["attempts"], 0)
++                def book(symbol):
++                    return {"bids": [[D("101"), D("50")]], "asks": [[D("101.1"), D("50")]],
++                            "time": sim.t, "receivedAt": sim.t}
++                residual = old[2] - D("0.001")
++                sim.v.fill(old[4], D("0.001"), "partial")
++                sim.v.book = book
++                sim.t += 2300
++                native_cancel = sim.v.cancel
++                def lost_ack(symbol, client):
++                    native_cancel(symbol, client)
++                    raise TimeoutError("simulated cancel acknowledgement loss")
++                with patch.object(sim.v, "cancel", side_effect=lost_ack):
++                    sim.cycle()
++                sim.db.close()
++                sim.db = open_ledger(sim.root / "live")
++                sim.cycle()  # native confirmation and replacement reduce-only
++                new = sim.v.calls[-1]
++                self.assertTrue(new[-1])
++                self.assertNotEqual(new[4], old[4])
++                self.assertEqual(new[2], residual)
++                plan = sim.db.execute("SELECT * FROM monitor_exit_plans").fetchone()
++                self.assertEqual(plan["attempts"], 1)
++                self.assertGreater(plan["expires"], p1["expires"])
++                sim.t = plan["expires"]
++                monitor_methods.cancel_expired(sim.db, engine.account_for(sim.db, "desk"), sim.v, sim.t)
++                sim.cycle()
++                sim.cycle()
++                self.assertEqual(sim.v.orders[new[4]]["status"], "cancelled")
++                self.assertEqual(sim.v.calls[-1], new)
++                self.assertEqual(sim.db.execute("SELECT state FROM monitor_exit_plans").fetchone()[0], "done")
++
++    def test_chase_once_renews_only_for_a_reprice_and_never_beyond_signal(self):
++        with ExitStack() as ctx:
++            sim, _ = self.setup_sim(ctx, "bybit", method("chase_once", seconds=1), method("market"))
++            sim.add_signal()
++            start = sim.t
++            sim.cycle()
++            plan = sim.db.execute("SELECT * FROM monitor_chase_plans").fetchone()
++            self.assertEqual(len(sim.v.calls), 2)
++            self.assertEqual(plan["expires"], sim.t + 1000)
++            self.assertGreater(plan["expires"], start + 1000)
++            sim.t = plan["expires"]
++            monitor_chase.cancel_expiring(sim.db, engine.account_for(sim.db, "desk"), sim.v, lambda: sim.t)
++            self.assertEqual(sim.v.orders[plan["leaf"]]["status"], "cancelled")
++            self.assertEqual(len(sim.v.calls), 2)
++
++    def test_chase_replacement_keeps_native_stop_and_one_fill_priced_target(self):
++        for venue, fixture in (("bybit", test_sweep_bracket.SweepTests), ("bingx", test_bingx_sweep_flow.BingXSweep)):
++            with self.subTest(venue=venue), ExitStack() as ctx:
++                case = fixture()
++                case.setUp()
++                ctx.callback(case.doCleanups)
++                sim = case.sim if venue == "bybit" else case.s
++                sim.db.execute("INSERT INTO research_subscriptions VALUES('desk','req','first',1)")
++                methods = {"entry": method("chase_once"), "exit": method("limit_gtc")}
++                for module in (engine, monitor_chase):
++                    ctx.enter_context(patch.object(module, "bound_selection", side_effect=lambda *_a, **_k: nullcontext(methods)))
++                ctx.enter_context(patch("execution.monitor_chase.time.sleep",
++                                        side_effect=lambda sec: setattr(sim, "t", sim.t + round(sec * 1000))))
++                view = case.signal()
++                self.assertEqual(len(sim.v.calls), 2, (view["error"], view["activity"]))
++                first, child = sim.v.calls
++                sim.v.fill(child[4], child[2], "filled")
++                view = sim.cycle()
++                self.assertEqual(len(sim.v.calls), 3, (view["error"], view["activity"]))
++                take_profit = sim.v.calls[-1]
++                self.assertEqual((take_profit[1], take_profit[2], take_profit[3], take_profit[-1]),
++                                 ("sell", child[2], D("103"), True))
++                self.assertEqual(list(engine.attributed(sim.db, "desk")), [first[4]])
++                if venue == "bingx":
++                    self.assertEqual(sim.v.stop["clientId"], child[4])
++                    self.assertEqual(sim.v.stop["status"], "open")
++                else:
++                    self.assertEqual(sim.v.stop, "99")
++
++    def test_continuous_entry_replaces_only_exclusive_reconciled_residual(self):
++        for venue in ("bybit", "bingx"):
++            with self.subTest(venue=venue), ExitStack() as ctx:
++                sim, _ = self.setup_sim(ctx, venue, method("chase_continuous", seconds=20), method("market"))
++                # Allow a partial fill on the first resting leg before the first repricing tick.
++                ctx.enter_context(patch("execution.monitor_chase.first_follow_up"))
++                sim.add_signal()
++                sim.cycle()
++                first = sim.v.calls[0]
++                partial = first[2] / 2
++                sim.v.fill(first[4], partial, "partial")
++                sim.t += 2400
++                # Extra exchange exposure cannot be attributed to the campaign.
++                sim.v.positions[0]["quantity"] += D(1)
++                sim.cycle()
++                self.assertEqual(len(sim.v.calls), 1)
++                self.assertEqual(sim.v.orders[first[4]]["status"], "partial")
++                sim.v.positions[0]["quantity"] -= D(1)
++                for _ in range(3):
++                    view = sim.cycle()
++                self.assertEqual(len(sim.v.calls), 2, (view["activity"], view["error"]))
++                child = sim.v.calls[1]
++                self.assertEqual(sim.v.orders[first[4]]["status"], "cancelled")
++                self.assertGreater(child[2], 0)
++                self.assertLessEqual(child[2], first[2] - partial)
++                self.assertEqual(sim.v.orders[child[4]]["timeInForce"], "GTC")
++                self.assertFalse(child[-1])
++                sim.v.fill(child[4], child[2], "filled")
++                view = sim.cycle()
++                lots = engine.attributed(sim.db, "desk")
++                self.assertEqual(list(lots), [first[4]])
++                self.assertEqual(lots[first[4]]["entry_qty"], partial + child[2])
++                self.assertIsNone(view["error"])
++
++    def test_partially_filled_gtc_remains_until_signal_deadline(self):
++        with ExitStack() as ctx:
++            sim, _ = self.setup_sim(ctx, "bingx", method("limit_gtc"), method("market"))
++            sim.add_signal()
++            sim.cycle()
++            root = sim.v.calls[-1]
++            sim.v.fill(root[4], D("0.001"), "partial")
++            sim.cycle()
++            sim.cycle()
++            self.assertEqual(sim.v.orders[root[4]]["status"], "partial")
++            plan = sim.db.execute("SELECT expires FROM monitor_chase_plans").fetchone()
++            sim.t = plan["expires"]
++            monitor_chase.cancel_expiring(sim.db, engine.account_for(sim.db, "desk"), sim.v, lambda: sim.t)
++            self.assertEqual(sim.v.orders[root[4]]["status"], "cancelled")
++            self.assertEqual(len(sim.v.calls), 1)
++
++    def test_reject_invalid_contract_instead_of_default_execution(self):
++        for bad in ({"mode": "ioc", "expirySeconds": 5}, {"mode": "chase_once"}, {"mode": "market", "maxAttempts": 1},
++                    {"mode": "chase_continuous", "expirySeconds": 1, "maxAttempts": True}):
++            with self.subTest(bad=bad), self.assertRaises(engine.ExecutionError):
++                monitor_methods.validate({"entry": method("market"), "exit": bad})
+diff --git a/execution/tests/test_research_activation.py b/execution/tests/test_research_activation.py
+index a48f60acc842da3eb96e557123f41de8531d9fcd..068aa7b1d38eb2b37dc3f806b5ef4c988f74211c 100644
+--- a/execution/tests/test_research_activation.py
++++ b/execution/tests/test_research_activation.py
+@@ -493,6 +493,27 @@ class ResearchActivationTest(unittest.TestCase):
+         self.assertIn("maximum 4.0000 bps", active["activity"][0]["reason"])
+         self.assertFalse(sim.v.calls)
+ 
++    def test_monitor_pause_and_resume_fence_only_new_entries_for_the_bound_research(self):
++        from execution.research_binding import ResearchPaused, require_selection
++        self.accept()
++        methods = {"entry": {"mode": "ioc"}, "exit": {"mode": "market"}}
++        def append(action, revision, **updates):
++            self.policy.update(revision=revision, **updates)
++            self.selection({"requestId": str(uuid4()), "action": action}, self.policy)
++        def check(bar, **options):
++            return require_selection(self.sim.factory, self.research, "first", 1, bar_end=bar, **options)
++        append("pause-monitor", 2, monitorPaused=True)
++        with self.assertRaises(ResearchPaused):
++            check(60)
++        self.assertIsNone(check(60, already_admitted=True))
++        append("configure-monitor", 3, monitorExecution=methods)
++        with self.assertRaises(ResearchPaused):
++            check(70)
++        append("resume-monitor", 4, monitorPaused=False, monitorResumeAfterMs=110)
++        with self.assertRaisesRegex(ExecutionError, "before research admission"):
++            check(110)
++        self.assertEqual(check(111), methods)
++
+     def test_passive_chase_can_be_authorized_on_the_same_accepted_research_without_changing_the_receipt(self):
+         from execution.campaign_policy import bound_selection
+         sim = self.sim
+diff --git a/execution/tests/test_signal_outcomes.py b/execution/tests/test_signal_outcomes.py
+index 9c90741f2f479c094f150c423cd73d5e2217f204..5d3004ef48868f407f95a892afc49c5f9b8bbf5e 100644
+--- a/execution/tests/test_signal_outcomes.py
++++ b/execution/tests/test_signal_outcomes.py
+@@ -125,6 +125,12 @@ class SignalOutcomeTests(unittest.TestCase):
+             with db:
+                 db.execute("UPDATE paper_orders SET value=?", (json.dumps({**order, **updates}),))
+             self.assertEqual(self.read()[0]["status"], expected)
++        with db:
++            db.execute("UPDATE paper_orders SET value=?", (json.dumps(dict(order, status="cancelled",
++                       mode="ioc", reason="ioc_unfilled")),))
++        outcome = self.read()[0]
++        self.assertEqual((outcome["status"], outcome["timeInForce"]), ("cancelled", "IOC"))
++        self.assertIn("no executable volume", outcome["message"])
+ 
+     def publish(self):
+         envelope = {
+diff --git a/execution/tests/test_sweep_bracket.py b/execution/tests/test_sweep_bracket.py
+index 83f6b4bb89bcc4ed123991ec775e67b05ea0335d..54a2489acad25e69304127590c579f6b5a14547d 100644
+--- a/execution/tests/test_sweep_bracket.py
++++ b/execution/tests/test_sweep_bracket.py
+@@ -109,6 +109,40 @@ class SweepTests(unittest.TestCase):
+         self.assertFalse(engine.attributed(s.db, "desk"))
+         self.assertEqual(s.db.execute("SELECT count(*) FROM external_close_fills").fetchone()[0], 2)
+ 
++    def test_custom_gtc_target_keeps_native_stop_and_retires_after_stop_fill(self):
++        qty = self.open()
++        db, v = self.sim.db, self.v
++        db.execute("INSERT INTO monitor_order_methods(entry,methods,signal_deadline) VALUES(?,?,?)", (self.client, json.dumps({
++            "entry": {"mode": "ioc"}, "exit": {"mode": "limit_gtc"}}), self.sim.t + 30_000))
++        v.fill(self.client, qty, "filled")
++        self.sim.cycle()
++        self.assertEqual(len(v.calls), 2)
++        sym, side, size, price, client, reduce = v.calls[-1]
++        self.assertEqual((sym, side, size, price, reduce), ("BTCUSDT", "sell", qty, D("103"), True))
++        self.assertEqual(v.orders[client]["timeInForce"], "GTC")
++        v.orders[client].update(reduceOnly=True, orderType="Limit")
++        self.assertEqual((v.stop, v.target), ("99", "0"))
++        self.assertIsNone(self.sim.cycle()["error"])
++        self.native_exit(qty, "StopLoss")
++        self.sim.cycle()
++        self.assertEqual(v.cancellations, [(sym, client)])
++        self.assertIsNone(self.sim.cycle()["error"])
++        self.assertFalse(engine.attributed(db, "desk"))
++
++    def test_native_stop_after_partial_gtc_retires_resting_entry_balance(self):
++        qty = self.open()
++        db, v = self.sim.db, self.v
++        db.execute("INSERT INTO monitor_order_methods(entry,methods,signal_deadline) VALUES(?,?,?)", (
++            self.client, json.dumps({"entry": {"mode": "limit_gtc"}, "exit": {"mode": "ioc"}}), self.sim.t + 30000))
++        v.orders[self.client]["timeInForce"] = "GTC"
++        v.fill(self.client, qty / 2, "partial")
++        self.assertIsNone(self.sim.cycle()["error"])
++        self.native_exit(qty / 2, "StopLoss")
++        self.sim.cycle()
++        self.assertEqual(v.cancellations, [("BTCUSDT", self.client)])
++        self.assertFalse(engine.attributed(db, "desk"))
++        self.assertEqual(len(v.calls), 1)
++
+     def test_stop_triggered_same_millisecond_before_first_reconcile_releases_slot(self):
+         qty = self.open(side="short", stop="102")
+         self.v.fill(self.client, qty, "filled")
+diff --git a/execution/venue_worker.py b/execution/venue_worker.py
+index 8fcd3c4637c299dc25598b1f787ed72315a010f5..9fc45ba0b1d6aad084f29a2ec73aa45587530788 100644
+--- a/execution/venue_worker.py
++++ b/execution/venue_worker.py
+@@ -12,6 +12,7 @@ from pathlib import Path
+ from threading import Event
+ 
+ from .account_worker import publish_account_heartbeat
++from .monitor_chase_deadlines import start_deadline_watchers
+ from .store import ExecutionError, now_ms, open_ledger, record_account_error, worker_accounts
+ from .worker import poll_account, safe_error
+ from .venues import build_venue
+@@ -34,11 +35,12 @@ def run(root, signals, factory, venue, venue_factory, stop):
+             raise ExecutionError("The dedicated Bybit worker is already running.", 409) from None
+         with closing(open_ledger(root)) as db:
+             running, retry_at, backoff = {}, {}, {}
+-            published = {}
++            published, deadline_watchers = {}, {}
+             revision = None
+             try:
+                 with ThreadPoolExecutor(thread_name_prefix="syfra-bybit") as pool:
+                     while not stop.is_set():
++                        start_deadline_watchers(db, root, venue_factory, stop, deadline_watchers, dedicated=True)
+                         accounts = worker_accounts(root / "accounts.json", dedicated=True)
+                         if any(c["venue"] != venue for c in accounts.values()):
+                             raise ExecutionError("Account outside the dedicated Bybit registry.", 409)
+@@ -70,6 +72,9 @@ def run(root, signals, factory, venue, venue_factory, stop):
+                                 running[ident] = pool.submit(poll_registered, root, config, signals, factory, venue_factory)
+                         stop.wait(1)
+             finally:
++                stop.set()
++                for thread in deadline_watchers.values():
++                    thread.join()
+                 for config in published.values():
+                     publish_account_heartbeat(db, config, None)
+ 
+diff --git a/execution/worker.py b/execution/worker.py
+index 22b0ae6dd075da3b46211d801ee58c84428eff19..85f8a27bc102f6e5cdf88416166820520801a11e 100644
+--- a/execution/worker.py
++++ b/execution/worker.py
+@@ -114,6 +114,7 @@ def publish_heartbeat(db, at):
+         db.execute("INSERT OR REPLACE INTO bingx_spread_worker VALUES(1,?)", (at,))
+         db.execute("INSERT OR REPLACE INTO bingx_entry_spread_cap_worker VALUES(1,?)", (at,))
+         db.execute("INSERT OR REPLACE INTO bybit_entry_spread_cap_worker VALUES(1,?)", (at,))
++        db.execute("INSERT OR REPLACE INTO monitor_methods_worker VALUES(1,?)", (at,))
+         db.execute("INSERT OR REPLACE INTO monitor_passive_chase_worker VALUES(1,?)", (at,))
+         db.execute("INSERT OR REPLACE INTO bybit_market_entry_worker VALUES(1,?)", (at,))
+         db.execute("INSERT OR REPLACE INTO research_leverage_worker VALUES(1,?)", (at,))
+diff --git a/research/campaigns.py b/research/campaigns.py
+index 5573c26..ef713c4 100644
+--- a/research/campaigns.py
++++ b/research/campaigns.py
+@@ -231,7 +231,7 @@ def queue_restore(root, cmd, *, confirm_cpu=False):
+ 
+ def activate(root, row, selection, controller, *, runtime=None):
+     """Validate the saved receipt before releasing a different running selection."""
+-    from .service import comparable_profile, receipt_info, submit_profile
++    from .service import comparable_profile, needs_paper_wallet, receipt_info, submit_profile
+ 
+     ident, version = row["id"], row["version"]
+     target = json.loads(row["resolved_target"])
+@@ -244,10 +244,10 @@ def activate(root, row, selection, controller, *, runtime=None):
+         receipt = json.loads(original["receipt"])
+         imported = has_source(db, original["id"])
+     profile = json.loads(row["profile"])
+-    if not paper and ("paperExecution" in profile or "riskRewardMultiple" in profile):
++    if not paper and (needs_paper_wallet(profile) or "riskRewardMultiple" in profile):
+         raise ResearchError("Esta campanha simulada requer a carteira paper original.", 409)
+-    wallet_id = target.get("accountId") if "paperExecution" in profile else None
+-    if "paperExecution" in profile and not wallet_id:
++    wallet_id = target.get("accountId") if needs_paper_wallet(profile) else None
++    if needs_paper_wallet(profile) and not wallet_id:
+         raise ResearchError("O registro da campanha não identifica a carteira paper original.", 409)
+     proof_controller = Controller(base_root(root), runtime) if imported and runtime else controller
+     code, proof = proof_controller("receipt", {"requestId": original["id"]})
+@@ -256,7 +256,8 @@ def activate(root, row, selection, controller, *, runtime=None):
+         raise ResearchError("O controlador não confirmou o perfil salvo.", 409)
+     if receipt.get("model"):
+         code, compiled = controller("prepare", {"profile": profile})
+-        if (code != 200 or compiled.get("model") != receipt["model"] or
++        compatible = compiled.get("compatibleModels", []) if profile.get("timeframe", "15m") == "15m" else []
++        if (code != 200 or (compiled.get("model") != receipt["model"] and receipt["model"] not in compatible) or
+                 comparable_profile(compiled.get("profile")) != comparable_profile(profile)):
+             raise ResearchError("O motor instalado não reproduziu o modelo salvo. Abra uma nova pesquisa.", 409)
+     if imported:
+diff --git a/research/interpreter.py b/research/interpreter.py
+index 0883176..e3e7f13 100644
+--- a/research/interpreter.py
++++ b/research/interpreter.py
+@@ -52,6 +52,11 @@ o método de saída. Inclua os campos pedidos em explicitFields. Uma conta como
+ indicada como destino da execução continua simulada, inclusive quando o texto menciona
+ Monitor live. A carteira é vinculada pelo Syfra. Use estas instruções para o destino Paper.
+ 
++Para o Liquidity Sweep isolado em Paper, consulte timeframe no manifesto do Factory.
++“Candles fechados de 2 horas”, “2h” e “120 minutos” indicam timeframe="2h" no perfil
++e timeframe em explicitFields. A janela de admissão após o fechamento é outro campo,
++entryWindowSeconds. O padrão histórico do sweep é 15m.
++
+ Para uma conta live, quando o manifesto publicar exitMode=sweep_wick_3r, use esse valor e inclua exitMode em
+ explicitFields para o stop no extremo do candle de sweep e o alvo de 3R a partir do fill. A saída
+ é fixa e substitui o prazo em barras. A operação requer sweep isolado e destino live Bybit ou BingX.
+diff --git a/research/mcp.py b/research/mcp.py
+--- a/research/mcp.py
++++ b/research/mcp.py
+@@ -113,9 +113,9 @@
+ 
+ 
+ @contextmanager
+-def endpoint(schema, dispatch, explore=None, *, require_motor=False):
++def endpoint(schema, dispatch, explore=None, *, require_motor=False, motor_factory=OfficialMotor):
+     bearer = secrets.token_urlsafe(32)
+-    motor = OfficialMotor()
++    motor = motor_factory()
+ 
+     def dispatch_from_session(*args):
+         if require_motor and not motor.capabilities_read:
+diff --git a/research/service.py b/research/service.py
+index 4c81381..bb4133f 100644
+--- a/research/service.py
++++ b/research/service.py
+@@ -26,7 +26,7 @@ from .validation import check_profile, leverage_terms, text_guard
+ 
+ def comparable_profile(profile):
+     return (
+-        {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, **profile}
++        {"fixedQuoteUsdt": 250, "oosDays": 30, "entryWindowSeconds": 30, "timeframe": "15m", **profile}
+         if isinstance(profile, dict)
+         else None
+     )
+@@ -36,6 +36,10 @@ def paper_destination(row):
+     return (json.loads(row["resolved_target"] or "null") or PAPER)["venue"] == "paper"
+ 
+ 
++def needs_paper_wallet(profile):
++    return "paperExecution" in profile or profile.get("timeframe") == "2h"
++
++
+ def receipt_info(body, ident, revision, period, profile, *, paper=True, wallet_id=None):
+     last = body.get("lastCommand") or {}
+     if (
+@@ -48,7 +52,7 @@ def receipt_info(body, ident, revision, period, profile, *, paper=True, wallet_i
+         or last.get("periodEnd") != period
+         or comparable_profile(body.get("researchProfile")) != comparable_profile(profile)
+         or body.get("paperEntries", True) is not paper
+-        or ("paperExecution" in profile and (not paper or not wallet_id or body.get("paperWalletId") != wallet_id))
++        or (needs_paper_wallet(profile) and (not paper or not wallet_id or body.get("paperWalletId") != wallet_id))
+     ):
+         return None
+     return {"requestId": ident, "revision": last["revision"], "campaignId": body.get("campaignId")}
+@@ -100,7 +104,7 @@ def recover(root, row, controller, *, before_retry=False):
+                 json.loads(row["profile"]),
+                 paper=paper_destination(row),
+                 wallet_id=(json.loads(row["resolved_target"])["accountId"]
+-                           if "paperExecution" in json.loads(row["profile"]) and row["resolved_target"] else None),
++                           if row["resolved_target"] else None),
+             )
+             if type(revision) is int and revision - 1 in revisions
+             else None
+@@ -172,6 +176,7 @@ def dispatch_research(root, row, controller, manifest, profile, explicit, eviden
+         exit_spec = manifest["profileSchema"]["properties"].get("exitMode", {})
+         guard = text_guard(
+             row["body"], answers, profile,
++            timeframes=manifest["profileSchema"]["properties"].get("timeframe", {}).get("enum", ("15m",)),
+             supports_strict_dd="drawdownComparison" in manifest["profileSchema"]["properties"],
+             supports_max_positions="maxPositions" in manifest["profileSchema"]["properties"],
+             supports_wick_exit=(exit_spec.get("const") == "sweep_wick_3r" or
+@@ -192,6 +197,8 @@ def dispatch_research(root, row, controller, manifest, profile, explicit, eviden
+             except AdmissionNotice as notice:
+                 raise TargetIssue("blocked", str(notice), target) from None
+             paper = target["venue"] == "paper"
++            if profile.get("timeframe") == "2h" and not paper:
++                raise TargetIssue("unsupported", "O sweep em 2h está disponível para campanhas Paper.", target)
+             simulated = paper and supports_paper
+             maximum = (fields["paperExecution"].get("properties", {}).get("leverage", {}).get("maximum")
+                        if simulated else manifest.get("inherited", {}).get("maxLeverage"))
+@@ -213,7 +220,7 @@ def dispatch_research(root, row, controller, manifest, profile, explicit, eviden
+                 raise
+             except ValueError as exc:
+                 raise TargetIssue("clarification", str(exc), target) from None
+-            if simulated and "paperExecution" in profile:
++            if simulated and needs_paper_wallet(profile):
+                 if profile.get("requireLeverage10x"):
+                     raise ResearchError("Use paperExecution.leverage para a carteira simulada e remova requireLeverage10x.")
+                 if not target["accountId"]:
+@@ -342,7 +349,7 @@ def dispatch_research(root, row, controller, manifest, profile, explicit, eviden
+     paper = target["venue"] == "paper"
+     if not paper:
+         cmd["paperEntries"] = False
+-    elif "paperExecution" in selection:
++    elif needs_paper_wallet(selection):
+         cmd["paperWalletId"] = target["accountId"]
+     try:
+         if "paperWalletId" in cmd:
+diff --git a/research/tests/test_targets.py b/research/tests/test_targets.py
+index c2be6f8..b79c8b0 100644
+--- a/research/tests/test_targets.py
++++ b/research/tests/test_targets.py
+@@ -49,6 +49,51 @@ def research_example():
+ 
+ 
+ class ResearchRoutingTests(unittest.TestCase):
++    def test_two_hour_sweep_binds_the_paper_wallet_even_with_default_order_methods(self):
++        self.schema["profileSchema"]["properties"].update(timeframe={"enum": ["15m", "2h"]},
++                                                         paperExecution={"type": "object"})
++        self.profile["timeframe"] = "2h"
++        wallet = "00-paper-wallet"
++        (self.root / "monitor").mkdir(exist_ok=True)
++        with closing(sqlite3.connect(self.root / "monitor" / "wallet-registry.sqlite3")) as db:
++            db.execute("CREATE TABLE selection(id INTEGER PRIMARY KEY, active TEXT)")
++            db.execute("INSERT INTO selection VALUES(1,?)", (wallet,))
++            db.commit()
++        cmd = dict(text="Use o Liquidity Sweep em candles fechados de 2 horas.",
++                   requestId=str(uuid4()), expectedRevision=0, target={"venue": "paper", "accountId": wallet})
++        journal.submit(self.root, cmd)
++        result = self.dispatch(cmd)
++        self.assertEqual(result["status"], "accepted", result)
++        self.assertEqual(self.ctrl.calls[-1]["paperWalletId"], wallet)
++        self.assertEqual(self.ctrl.calls[-1]["profile"]["timeframe"], "2h")
++        restore = dict(sourceId=cmd["requestId"], resetId=str(uuid4()), requestId=str(uuid4()),
++                       expectedRevision=self.ctrl.revision)
++        queue_restore(self.root, restore)
++        self.assertEqual(interpret(self.root, restore["requestId"], 1, self.ctrl)["status"], "accepted")
++        self.assertEqual(self.restore_with_legacy_model(cmd["requestId"])["status"], "blocked")
++        live = dict(cmd, requestId=str(uuid4()), expectedRevision=self.ctrl.revision, target=self.bingx)
++        journal.submit(self.root, live)
++        self.assertEqual(self.dispatch(live)["status"], "unsupported")
++        self.assertEqual(len(self.ctrl.calls), 2)
++
++    def restore_with_legacy_model(self, source):
++        def controller(verb, payload=None):
++            code, result = self.ctrl(verb, payload)
++            if verb == "prepare":
++                result["compatibleModels"] = [result["model"]]
++                result["model"] = {**result["model"], "modelsHash": "f" * 64}
++            return code, result
++
++        restore = dict(sourceId=source, resetId=str(uuid4()), requestId=str(uuid4()),
++                       expectedRevision=self.ctrl.revision)
++        queue_restore(self.root, restore)
++        return interpret(self.root, restore["requestId"], 1, controller)
++
++    def test_saved_15m_model_can_be_restored_after_compatible_worker_update(self):
++        original = self.dispatch(self.submit(PAPER))
++        restored = self.restore_with_legacy_model(original["requestId"])
++        self.assertEqual(restored["status"], "accepted", restored)
++
+     def test_identical_new_theses_have_distinct_runs_while_saved_selection_keeps_its_run(self):
+         self.schema["campaignRunVersion"] = 1
+         first = self.dispatch(self.submit(PAPER))
+diff --git a/research/tests/test_validation.py b/research/tests/test_validation.py
+index 3090fb3..583e4b0 100644
+--- a/research/tests/test_validation.py
++++ b/research/tests/test_validation.py
+@@ -13,6 +13,23 @@ DEFAULT = {
+ 
+ 
+ class ResearchValidationTests(unittest.TestCase):
++    def test_sweep_timeframe_is_independent_of_the_entry_deadline(self):
++        frames = ("15m", "2h")
++        for duration in ("2h", "duas horas", "120 minutos"):
++            text = f"Use candles fechados de {duration}. Avalie a entrada até 120 segundos após o fechamento."
++            profile = {**DEFAULT, "entryWindowSeconds": 120}
++            with self.subTest(duration=duration):
++                with self.assertRaisesRegex(ResearchError, "timeframe=2h"):
++                    text_guard(text, [], profile, timeframes=frames)
++                self.assertIsNone(text_guard(text, [], {**profile, "timeframe": "2h"}, timeframes=frames))
++        self.assertIsNone(text_guard("Use candles de 15m. Prazo de entrada de 2 horas.",
++                                     [], {**DEFAULT, "entryWindowSeconds": 7200}, timeframes=frames))
++        self.assertIsNone(text_guard("Use candles de 2h para o sinal e candles de 1m para simular os fills.",
++                                     [], {**DEFAULT, "timeframe": "2h"}, timeframes=frames))
++        answer = [{"question": "Qual timeframe confirma o sweep?", "answer": "2h"}]
++        self.assertIsNone(text_guard("Use candles de 15m.", answer, {**DEFAULT, "timeframe": "2h"}, timeframes=frames))
++        self.assertEqual(text_guard("Use candles de 2h.", [], DEFAULT)[0], "unsupported")
++
+     def test_paper_modes_bind_each_leg_and_preserve_explicit_reward(self):
+         for name, mode in (("Market Order", "market"), ("Limit Order GTC", "limit_gtc"),
+                            ("Chase Order único", "chase_once"), ("Chase Order contínuo", "chase_continuous")):
+diff --git a/research/validation.py b/research/validation.py
+index 030611e..c2b6368 100644
+--- a/research/validation.py
++++ b/research/validation.py
+@@ -75,6 +75,12 @@ TIME_VALUE = rf"(?P<duration>{TIME_PART}(?:(?:\s*e\s+|\s+and\s+|\s*,\s*|\s*){TIM
+ ENTRY_TIME = rf"\b(?:entradas?|sinal|prazo)(?:\s+(?:de entrada|em|de|ate|no maximo))*\s*[:=]?\s*{TIME_VALUE}"
+ DURATION_END = r"(?=\s*(?:$|[.!?;\n]|,\s*(?!\s*\d)|apos\b|depois\b|a partir\b))"
+ TIME_REPLY = re.compile(rf"\s*(?:(?:use|utilize|prefiro|quero)\s+)?{TIME_VALUE}\s*[.!]?\s*")
++BAR_LABEL = r"(?:candles?|velas?|barras?|time[ -]?frame|periodicidade)"
++BAR_DURATION = r"(?P<count>\d{1,6}|duas|dois)\s*(?P<unit>minutos?|minutes?|mins?|m|horas?|hours?|hrs?|h)\b"
++BAR_REQUEST = re.compile(
++    rf"\b{BAR_LABEL}\s+(?:(?:fechad[oa]s?|closed)\s+)?(?:(?:de|em|no)\s+)?{BAR_DURATION}"
++)
++BAR_BEFORE_LABEL = re.compile(rf"\b{BAR_DURATION}\s+(?:como\s+(?:o\s+)?)?{BAR_LABEL}\b")
+ CLAUSES = {
+     "maxPositions": SLOT_PREFIX,
+     "initialCapitalUsdt": rf"\bcapital(?:\s+inicial)?(?:\s+por\s+backtest)?(?:\s+(?:de|em))?\s*[:=]?\s*{MONEY}",
+@@ -241,9 +247,46 @@ def _profile_literals(key, patterns, line):
+     return [m for clause in clauses for p in patterns for m in re.finditer(p, clause)]
+ 
+ 
+-def text_guard(text, answers, profile, *, supports_strict_dd=False, supports_max_positions=False, supports_wick_exit=False):
++def sweep_timeframe_guard(text, answers, profile, supported):
++    def durations(message):
++        matches = [*BAR_REQUEST.finditer(message), *BAR_BEFORE_LABEL.finditer(message)]
++        # The execution simulator can price fills on finer bars than the signal.
++        return [m for m in matches if not re.match(
++            r"\s+para\s+(?:(?:simular|simulacao d[ae]|precificar)\s+)?"
++            r"(?:(?:a|os|as)\s+)?(?:execucao|execucoes|fills?|preenchimentos?)\b",
++            message[m.end():],
++        )]
++
++    matches = durations(text)
++    for item in answers:
++        answer = plain(item["answer"])
++        revised = durations(answer)
++        if not revised and re.search(rf"\b{BAR_LABEL}\b", plain(item["question"])):
++            choice = re.fullmatch(rf"\s*{BAR_DURATION}\s*[.!]?\s*", answer)
++            revised = [choice] if choice else []
++        if revised:
++            matches = revised
++    minutes = {(2 if m["count"] in ("duas", "dois") else int(m["count"])) *
++               (60 if m["unit"].startswith("h") else 1) for m in matches}
++    if len(minutes) > 1:
++        return "clarification", "Qual timeframe deve confirmar o Liquidity Sweep?"
++    if minutes:
++        value = minutes.pop()
++        label = f"{value // 60}h" if value and value % 60 == 0 else f"{value}m"
++        if label not in supported:
++            return "unsupported", f"O manifesto do Factory oferece {', '.join(supported)} para o sweep solicitado em {label}."
++        if profile.get("timeframe", "15m") != label:
++            raise ResearchError(f"Envie timeframe={label} no perfil para preservar o candle de sinal solicitado.")
++    return None
++
++
++def text_guard(text, answers, profile, *, supports_strict_dd=False, supports_max_positions=False,
++               supports_wick_exit=False, timeframes=("15m",)):
+     """Backstop unambiguous profile limits. Live leverage is bound separately to its destination."""
+     original = plain(text)
++    frame_issue = sweep_timeframe_guard(original, answers, profile, timeframes)
++    if frame_issue:
++        return frame_issue
+     messages = [original, *(plain(a["answer"]) for a in answers)]
+     # A missing field would silently turn an explicit wick stop back into a timed exit.
+     if (any(re.search(r"\b(?:1\s*:\s*3|3\s*r)\b", line) and "stop" in line and "sweep" in line for line in messages)
