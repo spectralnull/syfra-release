@@ -12,9 +12,9 @@ O Syfra nasceu no **Linux**. As versões nativas para **Windows** e **macOS** us
 
 | Sistema | Pacote da versão | Comece por aqui |
 | --- | --- | --- |
-| Linux | `*-linux.zip` | [Instalar as dependências e abrir o terminal](docs/instalacao.md#linux) |
-| Windows Server x64 | `*-windows-x64.zip` | [Instalar os serviços Windows](docs/instalacao.md#windows-server-x64) |
-| macOS 13 ou superior, Intel e Apple Silicon | `*-macos.zip` | [Instalar o Syfra.app](docs/instalacao.md#macos) |
+| Linux | `syfra-linux-*.zip` | [Instalar as dependências e abrir o terminal](docs/instalacao.md#linux) |
+| Windows Server x64 | `syfra-windows-x64-*.zip` | [Instalar os serviços Windows](docs/instalacao.md#windows-server-x64) |
+| macOS 13 ou superior, Intel e Apple Silicon | `syfra-macos-*.zip` | [Instalar o Syfra.app](docs/instalacao.md#macos) |
 
 O arquivo [VERSION](VERSION) identifica o conjunto. O sufixo `rc` indica uma versão candidata. A verificação no Linux usa simulações. Consulte o [histórico de versões](CHANGELOG.md) antes de atualizar uma instalação em uso.
 

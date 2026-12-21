@@ -91,6 +91,14 @@ def replace_sources(root, items, release, deny):
     exported = {n for n in tracked(root) if n.split("/")[0] in PROJECTS}
     if exported != wanted:
         raise ValueError("O índice difere da seleção. Confira as exclusões de Git.")
+    notes = root/"CHANGELOG.md"
+    text = notes.read_text()
+    if not any(line.startswith(f"## {release} ") or line == f"## {release}" for line in text.splitlines()):
+        title, _, rest = text.partition("\n")
+        count = len(git(root, "diff", "--cached", "--name-only", "-z", "--", *PROJECTS).split(b"\0")) - 1
+        notes.write_text(f"{title}\n\n## {release}\n\nA preparação atualizou {count} arquivos dos componentes. "
+                         f"Confira o manifesto desta versão e as validações de plataforma.\n{rest}")
+        git(root, "add", "--", "CHANGELOG.md")
     inspect(root, deny)
     checkpoint(root, f"Sincroniza os fontes públicos do Syfra {release}")
     return True
@@ -188,12 +196,20 @@ def prepare(root, out, release, sync, deny):
     out.mkdir()
     stem = "syfra-" + release
     linux = [k for k in names if k.split("/")[0] in LINUX]
-    source_zip(root, names, out/f"{stem}-sources.zip", stem)
-    source_zip(root, linux, out/f"{stem}-linux.zip", stem)
+    source_zip(root, names, out/f"syfra-sources-{release}.zip", stem)
+    source_zip(root, linux, out/f"syfra-linux-{release}.zip", stem)
     for kit, platform in ((mac, "macos"), (win, "windows-x64")):
-        target = out/f"{stem}-{platform}.zip"
+        target = out/f"syfra-{platform}-{release}.zip"
         shutil.copyfile(kit, target)
         scan(target.name, target.read_bytes(), deny)
+    # The shared validator dispatches Windows checks by file name and verifies
+    # the archive against this exact checkout. Check the exported copy too.
+    evidence = json.loads(subprocess.check_output(
+        [sys.executable, "-B", "-m", "validation", "run", "--base", "HEAD", "--fresh",
+         "--json", "--archive", out/f"syfra-windows-x64-{release}.zip"], cwd=syfra))
+    if evidence["verdict"]["technical"] != "pass" or not any(
+            r["check"] == "distribution" and r["status"] == "pass" for r in evidence["results"]):
+        raise ValueError("A cópia Windows não passou na validação de distribuição")
     with ZipFile(mac) as kit:
         mac_hash = sha(kit.read("syfra-mac/runtime.zip"))
     record = dict(schema=1, version=release, commit=revision, files=len(names),
@@ -201,6 +217,7 @@ def prepare(root, out, release, sync, deny):
                   macRuntimeSha256=mac_hash,
                   macEngine=m["engine"]["version"], windowsEngine=w["runtime"]["algomaker"],
                   validation="Linux, simulated services", nativeInstallation="pending", authorization="none",
+                  windowsVerification=evidence["resultHash"],
                   packages={p.name:sha(p.read_bytes()) for p in sorted(out.glob("*.zip"))})
     (out/"release.json").write_text(json.dumps(record, indent=2, sort_keys=True)+"\n")
     lines = [f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(out.iterdir())]
@@ -230,14 +247,12 @@ def main():
         else:
             inspect(ROOT, deny)
         return
-    if not any(line.startswith(f"## {release} ") or line == f"## {release}"
-               for line in (ROOT/"CHANGELOG.md").read_text().splitlines()):
-        raise ValueError("Registre a versão em CHANGELOG.md antes de empacotar")
     old = clean(ROOT)
     dest = ROOT/"dist"/("v" + release)
     dest.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=dest, prefix=".preparacao-") as tmp:
-        stage, out = Path(tmp)/"repo", Path(tmp)/"packages"
+    with (TemporaryDirectory(prefix="syfra-build-") as workspace_dir,
+          TemporaryDirectory(dir=dest, prefix=".preparacao-") as tmp):
+        stage, out = Path(workspace_dir)/"repo", Path(tmp)/"packages"
         run(ROOT, "git", "clone", "-q", "--no-hardlinks", "--single-branch", "--no-tags", ROOT, stage)
         changed = False
         if items:

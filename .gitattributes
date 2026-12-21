@@ -5,3 +5,6 @@
 *.ttf binary
 *.webp binary
 *.gz binary
+
+# Patch context lines preserve significant whitespace.
+*.patch -text -whitespace

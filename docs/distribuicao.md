@@ -17,7 +17,7 @@ O primeiro comando verifica o inventário local. O segundo recompila a versão d
 
 ## Atualizar a partir dos projetos de desenvolvimento
 
-Mantenha `syfra`, `syfra-mac`, `syfra-windows`, `quantinsight-lite`, `zustmme` e o clone de `syfra-release` como diretórios irmãos. Prepare as notas da próxima versão em `syfra-release/CHANGELOG.md` e salve as alterações de manutenção em um commit local. Antes de sincronizar, incorpore nas origens eventuais contribuições recebidas nos cinco diretórios públicos.
+Mantenha `syfra`, `syfra-mac`, `syfra-windows`, `quantinsight-lite`, `zustmme` e o clone de `syfra-release` como diretórios irmãos. Registre as novidades em `syfra-release/CHANGELOG.md` e salve as alterações de manutenção em um commit local. Quando a versão ainda não tem notas, o comando registra a contagem de arquivos atualizados. Antes de sincronizar, incorpore nas origens eventuais contribuições recebidas nos cinco diretórios públicos.
 
 Na raiz do **Syfra de desenvolvimento**, confira os diffs dos cinco projetos. O exportador usa os arquivos rastreados com as alterações locais, inclusive exclusões. Registre os novos fontes no índice de cada projeto. Os dois comandos abaixo usam uma versão de exemplo.
 
@@ -36,10 +36,10 @@ Cada preparação gera uma pasta em `dist/v<VERSÃO>/<ID_WINDOWS>/`. Entre nela 
 
 | Arquivo | Conteúdo |
 | --- | --- |
-| `*-sources.zip` | Monorepo completo da revisão pública, sem histórico Git |
-| `*-linux.zip` | Syfra, QuantInsight Lite e zustmme, com fontes e dependências declaradas |
-| `*-windows-x64.zip` | Pacote nativo do Windows Server com os instaladores e o Node verificado |
-| `*-macos.zip` | Kit do Mac com o runtime compilado e o instalador para o usuário |
+| `syfra-sources-*.zip` | Monorepo completo da revisão pública, sem histórico Git |
+| `syfra-linux-*.zip` | Syfra, QuantInsight Lite e zustmme, com fontes e dependências declaradas |
+| `syfra-windows-x64-*.zip` | Pacote nativo do Windows Server com os instaladores e o Node verificado |
+| `syfra-macos-*.zip` | Kit do Mac com o runtime compilado e o instalador para o usuário |
 | `release.json` | Versão do conjunto, commit, identificação interna do Windows, motor e hashes |
 | `SHA256SUMS` | SHA-256 dos quatro pacotes e do manifesto |
 

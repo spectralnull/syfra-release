@@ -99,6 +99,18 @@ class Safety(unittest.TestCase):
             with self.assertRaises(ValueError):
                 collect(parent)
 
+    def test_versioned_source_must_match_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            (base/"syfra").mkdir()
+            target = base/"syfra/example.py"
+            target.write_bytes(b"one")
+            manifest = {"sources": {"syfra": {"inputs": {"example.py": sha(b"one")}}}}
+            inputs_match(base, manifest)
+            target.write_bytes(b"two")
+            with self.assertRaises(ValueError):
+                inputs_match(base, manifest)
+
     def test_archive_exec_bits_and_selected_inputs(self):
         with tempfile.TemporaryDirectory() as d:
             directory = Path(d)

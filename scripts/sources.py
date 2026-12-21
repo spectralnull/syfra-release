@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import io
 import ipaddress
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import stat
 import subprocess
@@ -138,7 +138,7 @@ def collect(workspace, deny=()):
             if (not p.is_file() or (p.suffix.lower() not in ALLOWED_TYPES
                     and p.name not in (".gitignore", ".gitattributes", "LICENSE") and rel != "bin/syfra")
                     or any(part.startswith(".") and part not in (".gitignore", ".gitattributes")
-                           for part in PurePosixPath(rel).parts)):
+                           for part in Path(rel).parts)):
                 raise ValueError(f"Revise o tipo de arquivo antes de exportar: {name}")
             data = p.read_bytes()
             if name.endswith(".md"):
